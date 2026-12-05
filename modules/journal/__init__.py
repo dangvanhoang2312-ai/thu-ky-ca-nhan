@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -331,6 +331,103 @@ class JournalService:
             ).fetchall()
         return self.ctx.db.rows_to_dicts(rows)
 
+    def compute_comparative_stats(self, resolved_date: str) -> dict[str, Any]:
+        """Compare today vs yesterday, last week, monthly progress, and task repetition frequency."""
+        anchor = date.fromisoformat(resolved_date)
+        yesterday_str = (anchor - timedelta(days=1)).isoformat()
+        yesterday_analytics = self.compute_daily_time_analytics(yesterday_str, now_dt=datetime.combine(anchor - timedelta(days=1), datetime.max.time()))
+
+        # Last week same-length 7-day window average (days -7..-1)
+        prev_week_pcts: list[float] = []
+        prev_week_mins: list[int] = []
+        for offset in range(1, 8):
+            d_obj = anchor - timedelta(days=offset)
+            d_str = d_obj.isoformat()
+            da = self.compute_daily_time_analytics(d_str, now_dt=datetime.combine(d_obj, datetime.max.time()))
+            prev_week_pcts.append(float(da["percentages"]["work_vs_8h"]))
+            prev_week_mins.append(int(da["actual_work_minutes"]))
+        avg_week_pct = round(sum(prev_week_pcts) / 7.0, 1) if prev_week_pcts else 0.0
+        avg_week_mins = round(sum(prev_week_mins) / 7.0) if prev_week_mins else 0
+
+        # Monthly cumulative stats
+        month_prefix = resolved_date[:7]
+        month_start = f"{month_prefix}-01"
+        thirty_days_ago = (anchor - timedelta(days=30)).isoformat()
+
+        with self.ctx.db.session() as conn:
+            month_items = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT title, status, duration_minutes, target_date
+                    FROM schedule_items
+                    WHERE status != 'cancelled' AND target_date >= ? AND target_date <= ?
+                    """,
+                    (month_start, resolved_date),
+                ).fetchall()
+            )
+            month_checkins = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT duration_minutes, log_date FROM time_checkins
+                    WHERE category = 'work' AND log_date >= ? AND log_date <= ?
+                    """,
+                    (month_start, resolved_date),
+                ).fetchall()
+            )
+            recent_30_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT title FROM schedule_items
+                    WHERE status != 'cancelled' AND target_date >= ? AND target_date <= ?
+                    """,
+                    (thirty_days_ago, resolved_date),
+                ).fetchall()
+            )
+            active_routines = self.ctx.db.rows_to_dicts(
+                conn.execute("SELECT title, days_of_week FROM fixed_routines WHERE is_active = 1").fetchall()
+            )
+
+        month_done = [it for it in month_items if it["status"] == "done"]
+        month_work_mins = sum(max(5, int(it.get("duration_minutes") or 60)) for it in month_done) + sum(
+            max(5, int(c.get("duration_minutes") or 30)) for c in month_checkins
+        )
+        active_days = len({it["target_date"] for it in month_done} | {c["log_date"] for c in month_checkins}) or 1
+
+        # Task & fixed routine repetition frequencies
+        freq_map: dict[str, dict[str, Any]] = {}
+        for r in active_routines:
+            key = r["title"].strip().lower()
+            freq_map[key] = {"title": r["title"], "count": 30 if r.get("days_of_week", "daily") == "daily" else 12, "kind": "Cố định"}
+        for it in recent_30_rows:
+            key = it["title"].strip().lower()
+            if key in freq_map:
+                freq_map[key]["count"] += 1
+            else:
+                freq_map[key] = {"title": it["title"], "count": 1, "kind": "Phát sinh"}
+
+        top_recurring = sorted(freq_map.values(), key=lambda x: -x["count"])[:5]
+
+        return {
+            "yesterday": {
+                "date": yesterday_str,
+                "work_minutes": yesterday_analytics["actual_work_minutes"],
+                "work_vs_8h": yesterday_analytics["percentages"]["work_vs_8h"],
+            },
+            "last_week_avg": {
+                "work_minutes": avg_week_mins,
+                "work_vs_8h": avg_week_pct,
+            },
+            "month_progress": {
+                "month": month_prefix,
+                "completed_tasks": len(month_done),
+                "total_tasks": len(month_items),
+                "total_work_hours": round(month_work_mins / 60.0, 1),
+                "avg_daily_work_hours": round((month_work_mins / 60.0) / active_days, 1),
+                "completion_rate_pct": round(len(month_done) * 100.0 / max(1, len(month_items)), 1),
+            },
+            "top_recurring": top_recurring,
+        }
+
     def generate_daily_summary(self, target_date: str | None = None) -> dict[str, Any]:
         """Aggregate completed tasks, pending tasks, duration, notes, captures, Q&As, and logs for a date."""
         resolved_date = target_date or date.today().isoformat()
@@ -381,6 +478,7 @@ class JournalService:
         pending_tasks = [t for t in schedule_rows if t["status"] != "done"]
         total_completed_minutes = sum(int(t.get("duration_minutes") or 0) for t in completed_tasks)
         analytics = self.compute_daily_time_analytics(resolved_date)
+        comparative = self.compute_comparative_stats(resolved_date)
         pcts = analytics["percentages"]
 
         # Task-type share breakdown (%)
@@ -467,6 +565,7 @@ class JournalService:
             "total_completed_minutes": total_completed_minutes,
             "time_analytics": analytics,
             "type_percentages": type_percentages,
+            "comparative_stats": comparative,
         }
 
         now = utc_now_iso()

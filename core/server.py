@@ -26,7 +26,7 @@ class PinChangePayload(BaseModel):
     new_pin: str = Field(..., min_length=4, max_length=64)
 
 
-def _create_auth_router(security: SecurityManager, registry: ModuleRegistry) -> APIRouter:
+def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, context: AppContext) -> APIRouter:
     router = APIRouter(prefix="/api", tags=["core"])
 
     @router.get("/health")
@@ -35,6 +35,7 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry) -> 
             "status": "ok",
             "host": ALLOWED_HOST,
             "local_only": True,
+            "app_birthday": getattr(context.config, "app_birthday", "05/12/2026"),
             "modules": [m.health() for m in registry.modules],
         }
 
@@ -134,7 +135,7 @@ def create_app(
     app.state.registry = registry
 
     app.add_middleware(LocalhostAndAuthMiddleware, security=security)
-    app.include_router(_create_auth_router(security, registry))
+    app.include_router(_create_auth_router(security, registry, context))
 
     for mod in registry.modules:
         router = mod.get_router()

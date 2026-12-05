@@ -34,6 +34,7 @@ class AppConfig:
     hotkey: str = "<ctrl>+<shift>+s"
     app_name: str = "Thư ký của Hoàng"
     app_id: str = "hoang.local.assistant.v2"
+    app_birthday: str = "05/12/2026"
 
     def __post_init__(self) -> None:
         if self.host != ALLOWED_HOST:

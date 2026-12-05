@@ -193,6 +193,10 @@
           <span>Thử thông báo</span>
         </button>
       </div>
+      <div class="settings-row muted-xs" style="margin-top:8px;">
+        <span>Thư ký của Hoàng</span>
+        <span>Sinh nhật: <strong id="app-birthday-val">05/12/2026</strong></span>
+      </div>
     </div>
   </div>
 
@@ -318,6 +322,11 @@
             </div>
             <div id="day-ruler-track" class="day-ruler-track"></div>
           </div>
+
+          <div id="left-fixed-widget" class="left-widget-footer">
+            <span class="muted-xs" id="left-fixed-summary">0 việc cố định</span>
+            <span class="muted-xs" title="Sinh nhật Thư ký">Sinh nhật: 05/12</span>
+          </div>
         </div>
       </aside>
 
@@ -363,13 +372,20 @@
             <div id="day-goals-strip" class="period-goals-strip hidden"></div>
 
             <div class="legend">
-              <span><i class="dot dot-fixed"></i>Cố định</span>
-              <span><i class="dot dot-deadline"></i>Deadline</span>
-              <span><i class="dot dot-task"></i>Việc</span>
-              <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
+              <span><i class="dot dot-fixed"></i>Cố định (Tím)</span>
+              <span><i class="dot dot-deadline"></i>Deadline (Đỏ)</span>
+              <span><i class="dot dot-prio1"></i>M1</span>
+              <span><i class="dot dot-prio2"></i>M2</span>
+              <span><i class="dot dot-prio3"></i>M3</span>
+              <span><i class="dot dot-prio4"></i>M4</span>
             </div>
 
-            <div id="timeline-list" class="timeline-list"></div>
+            <div id="timeline-list" class="timeline-grid"></div>
+
+            <div id="fixed-routines-section" class="fixed-section hidden">
+              <div class="untimed-label">Việc cố định hàng ngày</div>
+              <div id="fixed-routines-grid" class="fixed-routines-grid"></div>
+            </div>
 
             <!-- Compact Inline Task Adder -->
             <form id="quick-task-form" class="inline-task-form">
@@ -476,6 +492,11 @@
             </form>
             <input type="search" id="notes-search" placeholder="Tìm nhanh ghi chú..." class="search-input" />
             <div id="notes-list" class="notes-list"></div>
+          </div>
+
+          <div id="right-summary-strip" class="right-summary-strip">
+            <span class="muted-xs" id="right-stats-text">0 ghi chú • 0 hỏi đáp</span>
+            <span class="muted-xs" id="right-date-short">--/--</span>
           </div>
         </div>
       </aside>

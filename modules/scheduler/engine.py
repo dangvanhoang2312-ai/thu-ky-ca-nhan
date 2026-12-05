@@ -188,12 +188,15 @@ class SchedulerService:
                 ).fetchall()
             )
         goals_svc = self.ctx.get_service("goals") if self.ctx else None
-        goals = goals_svc.get_current_context(scope=scope).get("goals", []) if goals_svc else []
+        goals_ctx = goals_svc.get_current_context(scope=scope) if goals_svc else {"goals": [], "fixed_routines": []}
+        goals = goals_ctx.get("goals", [])
+        routines = goals_ctx.get("fixed_routines", [])
         return {
             "scope": scope,
             "start_date": start_s,
             "end_date": end_s,
             "goals": goals,
+            "fixed_routines": routines,
             "items": items,
             "stats": {
                 "total_tasks": len(items),

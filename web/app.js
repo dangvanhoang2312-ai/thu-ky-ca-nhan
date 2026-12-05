@@ -65,6 +65,13 @@ function priorityLabel(p) {
   return `Ưu tiên mức ${n}`;
 }
 
+function formatDayMonth(val) {
+  const raw = String(val || "").trim();
+  const m = raw.match(/(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}))?/);
+  if (!m) return raw;
+  return m[4] ? `${m[3]}/${m[2]} • ${m[4]}` : `${m[3]}/${m[2]}`;
+}
+
 function stitchSpokenTranscript(partsOrText) {
   const raw = Array.isArray(partsOrText) ? partsOrText.filter(Boolean).join(" ") : String(partsOrText || "");
   return raw
@@ -978,9 +985,10 @@ function renderTimeAnalytics(data) {
     sleepInput.value = data.sleep_hours;
   }
 
+  // Ordered strictly from 12 o'clock North clockwise: (1) Fixed/Sleep -> (2) Work/Study -> (3) Free/Leisure
   const groups = [
-    { key: "work", label: "Học / Làm (8h)", mins: data.actual_work_minutes || data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
-    { key: "sleep", label: "Ngủ (8h)", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
+    { key: "sleep", label: "Cố định / Ngủ (8h)", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
+    { key: "work", label: "Học tập & Làm việc", mins: data.actual_work_minutes || data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
     { key: "free", label: "Sinh hoạt & Rảnh", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
   ];
 
@@ -1128,9 +1136,11 @@ async function reloadCurrentScheduleScope() {
 async function loadPeriodView(scope) {
   const data = await api(`/api/scheduler/period?scope=${scope}&target_date=${state.selectedDate}`);
   document.getElementById("period-goals-heading").textContent =
-    scope === "week" ? `Mục tiêu tuần (${data.start_date} – ${data.end_date})` : `Mục tiêu tháng (${data.start_date.slice(0, 7)})`;
+    scope === "week"
+      ? `Mục tiêu tuần (${formatDayMonth(data.start_date)} – ${formatDayMonth(data.end_date)})`
+      : `Mục tiêu tháng ${data.start_date.slice(5, 7)}`;
   document.getElementById("period-tasks-heading").textContent =
-    scope === "week" ? "Việc cần làm trong tuần" : "Việc cần làm trong tháng";
+    scope === "week" ? "Bảng lịch tuần (T2 – CN)" : `Bảng lịch tháng ${data.start_date.slice(5, 7)}`;
 
   const ptDate = document.getElementById("pt-date");
   if (ptDate && !ptDate.value) ptDate.value = state.selectedDate || getLocalDateStr();
@@ -1145,7 +1155,7 @@ async function loadPeriodView(scope) {
         .map(
           (g) => `
           <div class="editor-row" data-ctx-type="goal" data-ctx-id="${g.id}">
-            <span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span>
+            <span><span class="prio-pill prio-${Math.max(1, Math.min(4, Number(g.priority) || 3))}">${esc(priorityLabel(g.priority))}</span> ${esc(g.title)}</span>
             <button class="btn-icon" onclick="deleteGoalItem(${g.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
           </div>`
         )
@@ -1153,26 +1163,62 @@ async function loadPeriodView(scope) {
     : `<div class="empty-state">Chưa có mục tiêu ${scope === "week" ? "tuần này" : "tháng này"}.</div>`;
 
   const ptList = document.getElementById("period-tasks-list");
-  ptList.innerHTML = (data.items || []).length
-    ? data.items
-        .map((it) => {
-          const isDone = it.status === "done";
-          const nextStatus = isDone ? "pending" : "done";
-          const timeStr = it.start_time ? `${it.start_time} - ${it.end_time || ""}` : "Linh hoạt";
-          return `
-            <div class="tl-item ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}">
-              <div class="tl-body">
-                <div class="tl-title">${esc(it.title)}</div>
-                <div class="tl-sub"><span class="tl-est-time">${esc(it.target_date)} • ${esc(timeStr)}</span><span>[${esc(priorityLabel(it.priority))}]</span></div>
-              </div>
-              <div class="tl-actions">
-                <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${it.id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
-                <button class="btn-icon" onclick="deleteScheduleItem(${it.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
-              </div>
-            </div>`;
-        })
-        .join("")
-    : `<div class="empty-state">Chưa có việc nào trong khung thời gian này.</div>`;
+  const todayIso = getLocalDateStr();
+  const itemsByDate = {};
+  for (const it of data.items || []) {
+    (itemsByDate[it.target_date] ||= []).push(it);
+  }
+  const fixedCount = (data.fixed_routines || []).length;
+
+  const buildCellHtml = (isoStr, dayNumLabel) => {
+    const dayItems = itemsByDate[isoStr] || [];
+    const itemsHtml = dayItems
+      .map((it) => {
+        const isDone = it.status === "done";
+        const prio = Math.max(1, Math.min(4, Number(it.priority) || 3));
+        const cls = it.item_type === "deadline" || it.item_type === "exam" ? "cg-deadline" : `prio-${prio}`;
+        const tLabel = it.start_time ? `${it.start_time}` : "";
+        return `
+          <div class="cal-mini-task ${cls} ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}" title="${esc(it.title)} (${formatDayMonth(isoStr)}${tLabel ? ` • ${tLabel}` : ""})">
+            <span class="cal-mini-title">${tLabel ? `<b>${esc(tLabel)}</b> ` : ""}${esc(it.title)}</span>
+            <button class="check-btn ${isDone ? "checked" : ""}" style="width:16px;height:16px;border-radius:4px;" onclick="markItemDone(${it.id}, '${isDone ? "pending" : "done"}')">${svgIcon("check", true)}</button>
+          </div>`;
+      })
+      .join("");
+    const fixedBadge = fixedCount ? `<div class="cal-mini-task cg-fixed"><span class="cal-mini-title">${fixedCount} cố định</span></div>` : "";
+    return `
+      <div class="cal-cell ${isoStr === todayIso ? "is-today" : ""}">
+        <div class="cal-cell-date">${dayNumLabel}</div>
+        ${fixedBadge}
+        ${itemsHtml}
+      </div>`;
+  };
+
+  const weekdayHeaders = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].map((d) => `<div class="cal-day-head">${d}</div>`).join("");
+  const [sy, sm, sd] = data.start_date.split("-").map(Number);
+  const [ey, em, ed] = data.end_date.split("-").map(Number);
+  const startDt = new Date(sy, sm - 1, sd);
+  const endDt = new Date(ey, em - 1, ed);
+
+  if (scope === "week") {
+    let cells = "";
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(sy, sm - 1, sd + i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      cells += buildCellHtml(iso, formatDayMonth(iso));
+    }
+    ptList.className = "cal-week-grid";
+    ptList.innerHTML = weekdayHeaders + cells;
+  } else {
+    const firstPad = (startDt.getDay() + 6) % 7;
+    let cells = `<div class="cal-cell is-empty"></div>`.repeat(firstPad);
+    for (let d = new Date(startDt); d <= endDt; d.setDate(d.getDate() + 1)) {
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      cells += buildCellHtml(iso, formatDayMonth(iso));
+    }
+    ptList.className = "cal-month-grid";
+    ptList.innerHTML = weekdayHeaders + cells;
+  }
 
   const s = data.stats || {};
   document.getElementById("mini-stats").textContent = `${s.done_tasks || 0}/${s.total_tasks || 0} xong`;
@@ -1245,32 +1291,56 @@ function renderConflicts(conflicts) {
 
 function renderTimeline(blocks) {
   const el = document.getElementById("timeline-list");
-  if (!blocks.length) {
-    el.innerHTML = `<div class="empty-state">Chưa có lịch trình trong ngày này.</div>`;
+  const fixedSec = document.getElementById("fixed-routines-section");
+  const fixedGrid = document.getElementById("fixed-routines-grid");
+  const leftFixedSummary = document.getElementById("left-fixed-summary");
+
+  const fixedBlocks = blocks.filter((b) => b.item_type === "fixed_routine");
+  const dayBlocks = blocks.filter((b) => b.item_type !== "fixed_routine");
+  const shortDate = formatDayMonth(state.selectedDate);
+
+  if (leftFixedSummary) leftFixedSummary.textContent = `${fixedBlocks.length} việc cố định • ${shortDate}`;
+  const rightDateEl = document.getElementById("right-date-short");
+  if (rightDateEl) rightDateEl.textContent = shortDate;
+
+  if (fixedSec && fixedGrid) {
+    fixedSec.classList.toggle("hidden", fixedBlocks.length === 0);
+    fixedGrid.innerHTML = fixedBlocks
+      .map(
+        (b) => `
+        <div class="tl-item cg-fixed">
+          <div class="tl-body">
+            <div class="tl-title">${esc(b.title)}</div>
+            <div class="tl-sub"><span class="tl-est-time">${esc(b.start_time)} - ${esc(b.end_time)}</span></div>
+          </div>
+        </div>`
+      )
+      .join("");
+  }
+
+  if (!dayBlocks.length) {
+    el.innerHTML = `<div class="empty-state">Chưa có việc phát sinh trong ngày ${shortDate}.</div>`;
     return;
   }
-  el.innerHTML = blocks
+  el.innerHTML = dayBlocks
     .map((b) => {
       const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
+      const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
+      const colorCls = b.color_group === "deadline" ? "cg-deadline" : (b.color_group === "free_optimized" ? "cg-free_optimized" : `prio-${normPrio}`);
+
       const subParts = [
-        `<span class="tl-est-time">${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
+        `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
       ];
-      if (b.goal_title) subParts.push(`<span class="icon-heading">${svgIcon("target", true)} ${esc(b.goal_title)}</span>`);
-      if (b.location) subParts.push(`<span class="icon-heading">${svgIcon("pin", true)} ${esc(b.location)}</span>`);
-      if (b.item_type === "free_optimized" && b.suggestion) {
-        subParts.push(`<span>Gợi ý: ${esc(b.suggestion.goal_title)}</span>`);
+      if (isItem) {
+        subParts.push(`<span class="prio-pill prio-${normPrio}">Mức ${normPrio}</span>`);
       }
 
       let rightControls = "";
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
-        const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
         rightControls = `
           <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
-          <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Mức ưu tiên">
-            ${[4, 3, 2, 1].map((p) => `<option value="${p}" ${normPrio === p ? "selected" : ""}>Ưu tiên mức ${p}</option>`).join("")}
-          </select>
           <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         `;
       } else if (b.item_type === "free_optimized" && b.suggestion) {
@@ -1278,7 +1348,7 @@ function renderTimeline(blocks) {
       }
 
       return `
-        <div class="tl-item cg-${esc(b.color_group)} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
+        <div class="tl-item ${colorCls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
             <div class="tl-sub">${subParts.join("")}</div>
@@ -1470,36 +1540,78 @@ async function generateAndShowDailySummary() {
 }
 
 function renderSummaryDetail(s) {
-  document.getElementById("summary-modal-subtitle").textContent = `Cập nhật lúc ${s.updated_at}`;
+  document.getElementById("summary-modal-subtitle").textContent = `Tổng kết ${formatDayMonth(s.summary_date)} • Cập nhật ${formatDayMonth(s.updated_at)}`;
   const d = s.details || {};
   const pcts = d.time_analytics?.percentages || {};
-  const typePcts = d.type_percentages || {};
+  const cmp = d.comparative_stats || {};
+  const yday = cmp.yesterday || {};
+  const lweek = cmp.last_week_avg || {};
+  const mon = cmp.month_progress || {};
+  const recurring = cmp.top_recurring || [];
+
+  const todayPct = Math.min(100, Number(pcts.work_vs_8h || 0));
+  const ydayPct = Math.min(100, Number(yday.work_vs_8h || 0));
+  const weekPct = Math.min(100, Number(lweek.work_vs_8h || 0));
+
+  const recurHtml = recurring.length
+    ? recurring
+        .map(
+          (r) => `
+          <div class="perf-bar-row">
+            <span class="tl-title" title="${esc(r.title)}">${esc(r.title)}</span>
+            <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${Math.min(100, r.count * 10)}%;background:${r.kind === "Cố định" ? "#a78bfa" : "#38bdf8"};"></div></div>
+            <span class="muted-xs">${r.count}x (${esc(r.kind)})</span>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted-xs">Chưa có dữ liệu lặp lại.</div>`;
+
   const completedList = (d.completed_tasks || [])
     .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)}</span></div>`)
-    .join("");
-  const pendingList = (d.pending_tasks || [])
-    .map((t) => `<div class="editor-row"><span>[${esc(priorityLabel(t.priority))}] ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || "Linh hoạt")}</span></div>`)
-    .join("");
-
-  const typeChips = Object.entries(typePcts)
-    .map(([k, v]) => `<div class="pct-chip"><span>${esc(k)}</span><strong>${v}%</strong></div>`)
     .join("");
 
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
-      <div class="kpi-box"><div class="kpi-val">${s.completed_count}</div><div class="kpi-lbl">Đã hoàn thành</div></div>
-      <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Đạt chuẩn 8h Làm</div></div>
-      <div class="kpi-box"><div class="kpi-val">${pcts.useful_tasks ?? 0}%</div><div class="kpi-lbl">Việc có ích</div></div>
+      <div class="kpi-box"><div class="kpi-val">${s.completed_count}/${s.completed_count + s.pending_count}</div><div class="kpi-lbl">Việc xong hôm nay</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Hiệu suất chuẩn 8h</div></div>
+      <div class="kpi-box"><div class="kpi-val">${mon.total_work_hours ?? 0}h</div><div class="kpi-lbl">Tổng tháng (${mon.completion_rate_pct ?? 0}%)</div></div>
     </div>
-    <div class="pct-summary-grid">
-      <div class="pct-chip"><span>Học / Làm (8h)</span><strong>${pcts.work ?? 0}%</strong></div>
-      <div class="pct-chip"><span>Ngủ (8h)</span><strong>${pcts.sleep ?? pcts.hygiene ?? 33.3}%</strong></div>
-      <div class="pct-chip"><span>Sinh hoạt &amp; Rảnh</span><strong>${pcts.free ?? 0}%</strong></div>
-      ${typeChips}
+
+    <div class="summary-chart-card">
+      <strong>Biểu đồ so sánh hiệu suất Học/Làm (mục tiêu 8h)</strong>
+      <div class="perf-bar-row">
+        <span>Hôm nay (${formatDayMonth(s.summary_date)})</span>
+        <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${todayPct}%;background:#38bdf8;"></div></div>
+        <strong>${pcts.work_vs_8h ?? 0}%</strong>
+      </div>
+      <div class="perf-bar-row">
+        <span>Hôm qua (${formatDayMonth(yday.date)})</span>
+        <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${ydayPct}%;background:#2dd4bf;"></div></div>
+        <strong>${yday.work_vs_8h ?? 0}%</strong>
+      </div>
+      <div class="perf-bar-row">
+        <span>TB Tuần trước</span>
+        <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${weekPct}%;background:#a78bfa;"></div></div>
+        <strong>${lweek.work_vs_8h ?? 0}%</strong>
+      </div>
     </div>
-    <div class="summary-text-pre">${esc(s.summary_text)}</div>
-    ${completedList ? `<div><strong>Chi tiết đã xong</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
-    ${pendingList ? `<div><strong>Cần lưu ý tiếp</strong><div class="qa-items-stack">${pendingList}</div></div>` : ""}
+
+    <div class="summary-chart-card">
+      <strong>Phân bổ 8-8-8 &amp; Tiến bộ tháng</strong>
+      <div class="pct-summary-grid" style="margin-bottom:0;">
+        <div class="pct-chip"><span>Cố định / Ngủ</span><strong>${pcts.sleep ?? pcts.hygiene ?? 33.3}%</strong></div>
+        <div class="pct-chip"><span>Học tập &amp; Làm</span><strong>${pcts.work ?? 0}%</strong></div>
+        <div class="pct-chip"><span>Sinh hoạt &amp; Rảnh</span><strong>${pcts.free ?? 0}%</strong></div>
+        <div class="pct-chip"><span>TB ngày trong tháng</span><strong>${mon.avg_daily_work_hours ?? 0}h/ngày</strong></div>
+      </div>
+    </div>
+
+    <div class="summary-chart-card">
+      <strong>Tần suất lặp lại công việc</strong>
+      ${recurHtml}
+    </div>
+
+    ${completedList ? `<div><strong>Đã hoàn thành (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
   `;
 }
 
@@ -1513,8 +1625,8 @@ function renderSummaryHistory(list, activeDate) {
     .map(
       (item) => `
       <button type="button" class="summary-hist-item ${item.summary_date === activeDate ? "active" : ""}" onclick="viewSavedSummary('${esc(item.summary_date)}')">
-        <strong>${esc(item.summary_date)}</strong>
-        <div class="muted-xs">${item.completed_count} xong • ${item.pending_count} dang dở • ${item.total_completed_minutes}p</div>
+        <strong>${esc(formatDayMonth(item.summary_date))}</strong>
+        <div class="muted-xs">${item.completed_count} xong • ${item.pending_count} dở • ${item.total_completed_minutes}p</div>
       </button>`
     )
     .join("");
@@ -1911,8 +2023,8 @@ function renderVoiceProposalInFeed(p, appliedIds = []) {
   liveBox.classList.remove("hidden", "assistant-diag-box");
 
   const statusText = appliedIds.length
-    ? `Đã tự xếp ${appliedIds.length} việc vào lịch hôm nay (${esc(p.target_date)})`
-    : `Kế hoạch hôm nay (${esc(p.target_date)})`;
+    ? `Đã tự xếp ${appliedIds.length} việc vào lịch (${esc(formatDayMonth(p.target_date))})`
+    : `Kế hoạch (${esc(formatDayMonth(p.target_date))})`;
 
   let html = `
     <div class="section-row">
@@ -2122,6 +2234,8 @@ async function loadQACategories() {
   state.qaCategories = await api("/api/qa/categories");
   const totalItems = state.qaCategories.reduce((acc, c) => acc + (c.item_count || 0), 0);
   document.getElementById("qa-count").textContent = totalItems;
+  const rStats = document.getElementById("right-stats-text");
+  if (rStats) rStats.textContent = `${state.notes.length} ghi chú • ${totalItems} hỏi đáp`;
   renderQACategories();
 }
 
@@ -2163,7 +2277,7 @@ function renderQACategories() {
                 <div class="section-row">
                   <div>
                     ${it.subtopic ? `<span class="badge">${esc(it.subtopic)}</span>` : ""}
-                    <span class="muted-xs">${esc(it.created_at)}</span>
+                    <span class="muted-xs">${esc(formatDayMonth(it.created_at))}</span>
                   </div>
                   <button class="btn-icon" onclick="deleteQAItem(${it.id}, this)" title="Xóa câu hỏi">${svgIcon("x", true)}</button>
                 </div>
@@ -2330,6 +2444,9 @@ async function loadNotes() {
   state.notesById = {};
   for (const n of state.notes) state.notesById[n.id] = n;
   document.getElementById("notes-count").textContent = state.notes.length;
+  const qaCount = Number(document.getElementById("qa-count")?.textContent || 0);
+  const rStats = document.getElementById("right-stats-text");
+  if (rStats) rStats.textContent = `${state.notes.length} ghi chú • ${qaCount} hỏi đáp`;
   renderNotes();
 }
 
@@ -2350,7 +2467,7 @@ function renderNotes() {
         <button class="btn-icon" onclick="deleteNote(${n.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
       </div>
       <div class="muted">${esc(n.summary || n.content)}</div>
-      <div class="muted-xs">${esc(n.tags)} • ${esc(n.created_at)}</div>
+      <div class="muted-xs">${esc(n.tags)} • ${esc(formatDayMonth(n.created_at))}</div>
     </div>`
     )
     .join("");

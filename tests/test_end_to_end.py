@@ -1129,3 +1129,86 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert 'id="ctx-menu"' in html
     assert 'id="morning-modal"' not in html
     assert 'id="corner-checkin-card"' not in html
+
+
+def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(client_and_ctx):
+    client, ctx, tmp = client_and_ctx
+
+    # 1. App birthday exposed in /api/health & Settings HTML
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["app_birthday"] == "05/12/2026"
+
+    # 2. Fixed routine + daily task + comparative stats across yesterday & today
+    r_res = client.post(
+        "/api/goals/routines",
+        json={"title": "Ngủ & thể dục cố định", "start_time": "23:00", "end_time": "06:30", "days_of_week": "daily", "category": "routine"},
+    )
+    assert r_res.status_code == 200
+    y_res = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Ôn tập ngày hôm qua",
+            "target_date": "2026-12-04",
+            "start_time": "10:00",
+            "end_time": "11:00",
+            "priority": 2,
+            "item_type": "task",
+        },
+    )
+    assert y_res.status_code == 200
+    y_item = y_res.json()
+    client.patch(f"/api/scheduler/items/{y_item['id']}", json={"status": "done"})
+
+    t_res = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Nộp bài kiểm tra",
+            "target_date": "2026-12-05",
+            "start_time": "20:00",
+            "end_time": "21:30",
+            "priority": 4,
+            "item_type": "deadline",
+        },
+    )
+    assert t_res.status_code == 200
+    t_item = t_res.json()
+    client.patch(f"/api/scheduler/items/{t_item['id']}", json={"status": "done"})
+
+    wk = client.get("/api/scheduler/period?scope=week&target_date=2026-12-05").json()
+    assert "fixed_routines" in wk
+    assert len(wk["fixed_routines"]) == 1
+
+    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    comp = summary["details"]["comparative_stats"]
+    assert comp["yesterday"]["date"] == "2026-12-04"
+    assert comp["yesterday"]["work_minutes"] == 60
+    assert comp["yesterday"]["work_vs_8h"] == 12.5
+    assert "last_week_avg" in comp
+    assert "month_progress" in comp
+    assert "top_recurring" in comp
+
+    # 3. Verify frontend assets for clockwise 12h pie, yearless DD/MM formatting, grids, colors, side fillers & chart summary
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="app-birthday-val"' in index_html
+    assert "05/12/2026" in index_html
+    assert 'id="left-fixed-widget"' in index_html
+    assert 'id="right-summary-strip"' in index_html
+    assert 'id="fixed-routines-grid"' in index_html
+
+    assert "--fixed: #a78bfa" in styles_css
+    assert "--deadline: #ef4444" in styles_css
+    assert ".prio-1" in styles_css and ".prio-4" in styles_css
+    assert ".timeline-grid" in styles_css
+    assert ".cal-week-grid" in styles_css
+    assert ".cal-month-grid" in styles_css
+    assert ".perf-bar-row" in styles_css
+
+    assert "formatDayMonth" in app_js
+    assert "Sinh hoạt & Rảnh" in app_js
+    assert app_js.index("Cố định / Ngủ") < app_js.index("Học tập & Làm việc") < app_js.index("Sinh hoạt & Rảnh")
+    assert "summary-chart-card" in app_js
