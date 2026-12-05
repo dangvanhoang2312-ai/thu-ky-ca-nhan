@@ -35,21 +35,9 @@ Chạy kiểm thử tự động:
 
 ---
 
-## 3. Hướng dẫn kết nối luồng xử lý ảnh/văn bản với mô hình Gemini trong Antigravity
+## 3. Dùng Gemini API đọc ảnh ngay trên giao diện
 
-Mặc định ứng dụng sử dụng `LocalAutoInferenceAnalyzer` (hoạt động 100% offline bằng RapidOCR/WinRT OCR + BeautifulSoup + NLP quy tắc). Khi bạn muốn nâng cấp khả năng suy luận bằng **Gemini trong Antigravity** (hoặc Gemini API cá nhân do bạn chủ động cấu hình):
-
-1. Mở `modules/capture/analyzer.py`, tạo lớp kế thừa `BaseCaptureAnalyzer`:
-   ```python
-   class GeminiAntigravityAdapter(BaseCaptureAnalyzer):
-       def analyze(self, raw_text, user_prompt, goals_ctx, existing_items, table_rows=None):
-           # Gửi raw_text + user_prompt + goals_ctx["goals"] tới Gemini
-           # (hoặc truyền đường dẫn file ảnh chụp từ data/captures/ cho model đa phương thức)
-           # Trả về dict chuẩn: {"category": "schedule|exercise|note|unclear", ...}
-           ...
-   ```
-2. Trong `modules/capture/__init__.py` (hàm `on_register`), gọi:
-   ```python
-   self.service.set_analyzer(GeminiAntigravityAdapter())
-   ```
-3. Với **Antigravity IDE / Agent**: bạn có thể trỏ workspace vào thư mục dự án này; Antigravity có thể đọc trực tiếp ảnh chụp mới nhất trong `data/captures/` hoặc gọi API cục bộ `http://127.0.0.1:8765/api/capture/recent` và ghi ngược kết quả phân tích thông qua `POST /api/capture/{id}/confirm` hoặc `POST /api/scheduler/items` mà không cần mở cổng mạng ra ngoài.
+1. Mở tab **🖼️ Smart Capture & Portal**.
+2. Dán **Gemini API Key** của bạn vào ô **✨ Kết nối Gemini API**, chọn model (`gemini-2.5-flash` mặc định) rồi bấm **💾 Lưu Key cục bộ** (hoặc **🧪 Kiểm tra**).
+3. Key được lưu cục bộ tại `data/gemini_secret.json` — đường dẫn này đã được thêm vào `.gitignore` nên không bao giờ bị commit lên Git.
+4. Khi bật Gemini, ảnh chụp từ `Ctrl + Shift + S` hoặc kéo-thả sẽ được gửi kèm `Mục tiêu hiện tại` tới Gemini Vision để đọc bảng biểu/chữ viết tay và phân loại 4 ngữ cảnh; nếu mất mạng hoặc hết quota, hệ thống tự động quay về OCR cục bộ (`local_ocr`).

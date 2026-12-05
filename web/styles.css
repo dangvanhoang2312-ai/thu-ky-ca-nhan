@@ -335,6 +335,12 @@ textarea { width: 100%; resize: vertical; }
 .status-banner { margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(16, 185, 129, 0.15); border: 1px solid var(--free); }
 .empty-state { color: var(--muted); padding: 16px; text-align: center; border: 1px dashed var(--border); border-radius: 10px; }
 
+.gemini-config-card { border-color: #3b4f7a; background: linear-gradient(135deg, #111a2e, #15223d); }
+.gemini-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.gemini-key-wrap { display: flex; gap: 6px; flex: 1; min-width: 260px; }
+.gemini-key-wrap input { flex: 1; }
+.checkbox-inline { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; cursor: pointer; }
+
 @media (max-width: 920px) {
   .dash-grid, .goals-grid, .stats-grid { grid-template-columns: 1fr; }
 }

@@ -269,6 +269,34 @@
 
       <!-- TAB 4: SMART REGION CAPTURE & PORTAL DROP -->
       <section id="tab-capture" class="tab-panel">
+        <div class="card gemini-config-card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div>
+              <h3>✨ Kết nối Gemini API (Đọc ảnh & Suy luận thông minh)</h3>
+              <p class="muted">API Key chỉ lưu cục bộ tại <code>data/gemini_secret.json</code> (đã nằm trong <code>.gitignore</code>, không bao giờ đẩy lên Git).</p>
+            </div>
+            <span id="gemini-status-pill" class="badge">⚪ Đang dùng OCR cục bộ offline</span>
+          </div>
+          <div class="gemini-controls">
+            <div class="gemini-key-wrap">
+              <input type="password" id="gemini-api-key" placeholder="Dán Gemini API Key (AIza...) vào đây..." autocomplete="off" />
+              <button type="button" id="btn-toggle-gemini-key" class="btn btn-secondary btn-sm" title="Hiện/ẩn API Key">👁️</button>
+            </div>
+            <select id="gemini-model-select" title="Chọn model Gemini">
+              <option value="gemini-2.5-flash" selected>gemini-2.5-flash (Nhanh & Đọc ảnh tốt)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (Suy luận sâu)</option>
+              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+            </select>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="gemini-enabled-toggle" checked />
+              <span>Bật Gemini đọc ảnh</span>
+            </label>
+            <button type="button" id="btn-save-gemini" class="btn btn-primary btn-sm">💾 Lưu Key cục bộ</button>
+            <button type="button" id="btn-test-gemini" class="btn btn-secondary btn-sm">🧪 Kiểm tra</button>
+            <button type="button" id="btn-clear-gemini" class="btn btn-danger btn-sm hidden">🗑️ Xóa Key</button>
+          </div>
+        </div>
+
         <div class="dash-grid">
           <div class="card">
             <div class="card-header">

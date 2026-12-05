@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -26,6 +28,7 @@ def client_and_ctx(tmp_path: Path):
         port=8799,
         db_path=db_path,
         captures_dir=tmp_path / "captures",
+        gemini_secret_path=tmp_path / "gemini_secret.json",
     )
     modules = build_default_modules(
         enable_desktop_hotkey=False,
@@ -259,3 +262,87 @@ def test_notifier_dedup_and_timeline_actions(client_and_ctx):
     assert patch_res.status_code == 200
     assert patch_res.json()["status"] == "done"
     assert patch_res.json()["priority"] == 4
+
+
+def test_gemini_config_secret_storage_vision_and_fallback(client_and_ctx):
+    client, ctx, tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    # 1. Verify .gitignore protects data/gemini_secret.json
+    gitignore_text = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
+    assert "data/gemini_secret.json" in gitignore_text
+
+    # 2. Save Gemini API Key -> saved locally & NEVER exposed unmasked by GET
+    save_res = client.post(
+        "/api/capture/gemini-config",
+        json={"api_key": "AIzaSyTestSecretKey9876", "model": "gemini-2.5-flash", "enabled": True},
+    )
+    assert save_res.status_code == 200
+    status = client.get("/api/capture/gemini-config").json()
+    assert status["configured"] is True
+    assert status["enabled"] is True
+    assert "AIzaSyTestSecretKey9876" not in json.dumps(status)
+    assert status["masked_key"].endswith("9876")
+    assert (tmp / "gemini_secret.json").exists()
+
+    # 3. Mock Gemini Vision REST transport (offline) and verify image upload uses inlineData + header
+    captured_requests = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        assert request.headers.get("x-goog-api-key") == "AIzaSyTestSecretKey9876"
+        payload = json.loads(request.content.decode("utf-8"))
+        parts = payload["contents"][0]["parts"]
+        assert any("inlineData" in p for p in parts)
+
+        gemini_json = {
+            "category": "schedule",
+            "headline": "Gemini bóc tách 1 lịch thi từ ảnh chụp",
+            "extracted_text": "Thi Giải tích 2 ngày 2026-12-20 lúc 08:30-10:30 tại A101",
+            "events": [
+                {
+                    "title": "Thi Giải tích 2",
+                    "target_date": "2026-12-20",
+                    "start_time": "08:30",
+                    "end_time": "10:30",
+                    "item_type": "exam",
+                    "priority": 5,
+                    "location": "A101",
+                }
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(gemini_json, ensure_ascii=False)}]}}
+                ]
+            },
+        )
+
+    gemini_analyzer = ctx.get_service("gemini_analyzer")
+    gemini_analyzer.transport = httpx.MockTransport(_mock_handler)
+
+    img_path = create_mock_capture_image(tmp / "gemini_test.png", ["Calculus Final Exam 2026-12-20 08:30"])
+    with img_path.open("rb") as f:
+        res = client.post("/api/capture/upload", files={"file": ("gemini_test.png", f, "image/png")}, data={"user_prompt": ""})
+    assert res.status_code == 200
+    body = res.json()
+    assert len(captured_requests) == 1
+    assert body["inferred_category"] == "schedule"
+    assert body["analysis"]["engine_used"] == "gemini:gemini-2.5-flash"
+    assert body["analysis"]["events"][0]["title"] == "Thi Giải tích 2"
+
+    # 4. Verify graceful fallback to local OCR when Gemini returns HTTP 503
+    gemini_analyzer.transport = httpx.MockTransport(lambda _req: httpx.Response(503, text="Unavailable"))
+    with img_path.open("rb") as f:
+        fb_res = client.post("/api/capture/upload", files={"file": ("gemini_test.png", f, "image/png")}, data={"user_prompt": ""})
+    assert fb_res.status_code == 200
+    fb_body = fb_res.json()
+    assert fb_body["analysis"]["engine_used"] == "local_ocr"
+    assert "fallback_notice" in fb_body["analysis"]
+
+    # 5. Clear key
+    del_res = client.delete("/api/capture/gemini-config").json()
+    assert del_res["configured"] is False
+    assert not (tmp / "gemini_secret.json").exists()

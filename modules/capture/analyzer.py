@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from abc import ABC, abstractmethod
 from datetime import date, datetime
@@ -18,6 +19,8 @@ from modules.capture.ocr_engine import (
 )
 from modules.scheduler.engine import make_fingerprint
 
+logger = logging.getLogger(__name__)
+
 
 class BaseCaptureAnalyzer(ABC):
     """Extensible strategy interface so local heuristics or Gemini/Antigravity can power inference."""
@@ -30,6 +33,7 @@ class BaseCaptureAnalyzer(ABC):
         goals_ctx: dict[str, Any],
         existing_items: list[dict[str, Any]],
         table_rows: list[list[str]] | None = None,
+        file_path: Path | None = None,
     ) -> dict[str, Any]:
         """Classify and extract actionable insights from captured text/image."""
 
@@ -255,6 +259,7 @@ class LocalAutoInferenceAnalyzer(BaseCaptureAnalyzer):
         goals_ctx: dict[str, Any],
         existing_items: list[dict[str, Any]],
         table_rows: list[list[str]] | None = None,
+        file_path: Path | None = None,
     ) -> dict[str, Any]:
         text = (raw_text or "").strip()
         prompt = (user_prompt or "").strip()
@@ -338,15 +343,25 @@ class LocalAutoInferenceAnalyzer(BaseCaptureAnalyzer):
 
 
 class CaptureService:
-    """Coordinates OCR, HTML/Text parsing, Auto-Inference, DB storage, and confirmation actions."""
+    """Coordinates OCR, HTML/Text parsing, Gemini Vision / Local Auto-Inference, DB storage, and confirmations."""
 
-    def __init__(self, ctx: AppContext, analyzer: BaseCaptureAnalyzer | None = None) -> None:
+    def __init__(
+        self,
+        ctx: AppContext,
+        analyzer: BaseCaptureAnalyzer | None = None,
+        gemini_analyzer: Any = None,
+    ) -> None:
         self.ctx = ctx
         self.analyzer: BaseCaptureAnalyzer = analyzer or LocalAutoInferenceAnalyzer()
+        self.gemini_analyzer = gemini_analyzer
 
     def set_analyzer(self, analyzer: BaseCaptureAnalyzer) -> None:
         """Swap analyzer at runtime (e.g., plug in GeminiAntigravityAdapter)."""
         self.analyzer = analyzer
+
+    def set_gemini_analyzer(self, gemini_analyzer: Any) -> None:
+        """Attach or replace the Gemini Vision analyzer."""
+        self.gemini_analyzer = gemini_analyzer
 
     def process_input(
         self,
@@ -355,9 +370,10 @@ class CaptureService:
         file_path: Path | None = None,
         user_prompt: str = "",
     ) -> dict[str, Any]:
-        """Run extraction + auto-inference + persist capture record."""
+        """Run extraction + Gemini Vision (if enabled) or local OCR auto-inference + persist capture record."""
         table_rows: list[list[str]] | None = None
         extracted = raw_text
+        is_image_file = False
 
         if file_path is not None:
             suffix = file_path.suffix.lower()
@@ -369,7 +385,7 @@ class CaptureService:
             elif suffix in (".txt", ".md", ".csv"):
                 extracted = read_text_file_safe(file_path)
             else:
-                extracted = extract_text_from_image(file_path)
+                is_image_file = True
         elif input_type == "html" and raw_text:
             parsed = extract_text_from_html(raw_text)
             extracted = parsed["raw_text"]
@@ -380,13 +396,40 @@ class CaptureService:
         goals_ctx = goals_svc.get_current_context() if goals_svc else {"goals": []}
         existing_items = scheduler_svc.list_items() if scheduler_svc else []
 
-        analysis = self.analyzer.analyze(
-            raw_text=extracted,
-            user_prompt=user_prompt,
-            goals_ctx=goals_ctx,
-            existing_items=existing_items,
-            table_rows=table_rows,
-        )
+        analysis: dict[str, Any] | None = None
+        gemini_error: str | None = None
+
+        if self.gemini_analyzer is not None and self.gemini_analyzer.config_store.is_active():
+            try:
+                analysis = self.gemini_analyzer.analyze(
+                    raw_text=extracted,
+                    user_prompt=user_prompt,
+                    goals_ctx=goals_ctx,
+                    existing_items=existing_items,
+                    table_rows=table_rows,
+                    file_path=file_path,
+                )
+                if not extracted and analysis.get("extracted_text"):
+                    extracted = str(analysis["extracted_text"])
+            except Exception as exc:
+                gemini_error = str(exc)
+                logger.warning("Gemini Vision failed (%s); falling back to local OCR analyzer.", exc)
+                analysis = None
+
+        if analysis is None:
+            if is_image_file and file_path is not None and not extracted:
+                extracted = extract_text_from_image(file_path)
+            analysis = self.analyzer.analyze(
+                raw_text=extracted,
+                user_prompt=user_prompt,
+                goals_ctx=goals_ctx,
+                existing_items=existing_items,
+                table_rows=table_rows,
+                file_path=file_path,
+            )
+            analysis.setdefault("engine_used", "local_ocr")
+            if gemini_error:
+                analysis["fallback_notice"] = f"Gemini lỗi ({gemini_error}), đã tự chuyển về bộ đọc cục bộ."
 
         now = utc_now_iso()
         with self.ctx.db.session() as conn:

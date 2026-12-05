@@ -11,6 +11,7 @@ DATA_DIR = BASE_DIR / "data"
 CAPTURES_DIR = DATA_DIR / "captures"
 WEB_DIR = BASE_DIR / "web"
 DEFAULT_DB_PATH = DATA_DIR / "assistant.db"
+DEFAULT_GEMINI_SECRET_PATH = DATA_DIR / "gemini_secret.json"
 
 # Absolute security constraint: local loopback ONLY.
 ALLOWED_HOST = "127.0.0.1"
@@ -27,6 +28,7 @@ class AppConfig:
     db_path: Path = DEFAULT_DB_PATH
     captures_dir: Path = CAPTURES_DIR
     web_dir: Path = WEB_DIR
+    gemini_secret_path: Path = DEFAULT_GEMINI_SECRET_PATH
     hotkey: str = "<ctrl>+<shift>+s"
     app_name: str = "Trợ Lý Lịch Trình Cục Bộ"
     app_id: str = "LocalPersonalAssistant.Windows"
@@ -42,6 +44,7 @@ class AppConfig:
         """Create local storage directories if they do not exist."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
+        self.gemini_secret_path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def load_config(port: int | None = None, db_path: Path | None = None) -> AppConfig:
@@ -53,6 +56,7 @@ def load_config(port: int | None = None, db_path: Path | None = None) -> AppConf
         )
     env_port = port if port is not None else int(os.environ.get("LPA_PORT", DEFAULT_PORT))
     resolved_db = db_path if db_path is not None else Path(os.environ.get("LPA_DB_PATH", str(DEFAULT_DB_PATH)))
-    cfg = AppConfig(host=ALLOWED_HOST, port=env_port, db_path=resolved_db)
+    secret_path = resolved_db.parent / "gemini_secret.json"
+    cfg = AppConfig(host=ALLOWED_HOST, port=env_port, db_path=resolved_db, gemini_secret_path=secret_path)
     cfg.ensure_dirs()
     return cfg

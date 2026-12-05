@@ -10,6 +10,13 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from modules.capture.analyzer import CaptureService
+from modules.capture.gemini_client import GeminiConfigStore, GeminiVisionAnalyzer
+
+
+class GeminiConfigPayload(BaseModel):
+    api_key: str | None = Field(default=None, max_length=256)
+    model: str | None = Field(default=None, max_length=100)
+    enabled: bool | None = None
 
 
 class TextCapturePayload(BaseModel):
@@ -35,8 +42,41 @@ def create_capture_router(
     service: CaptureService,
     captures_dir: Path,
     trigger_fn=None,
+    gemini_store: GeminiConfigStore | None = None,
+    gemini_analyzer: GeminiVisionAnalyzer | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/capture", tags=["capture"])
+
+    @router.get("/gemini-config")
+    def get_gemini_config() -> dict[str, Any]:
+        if gemini_store is None:
+            return {"configured": False, "enabled": False, "model": "", "masked_key": "", "secret_file": ""}
+        return gemini_store.get_public_status()
+
+    @router.post("/gemini-config")
+    def save_gemini_config(payload: GeminiConfigPayload) -> dict[str, Any]:
+        if gemini_store is None:
+            raise HTTPException(status_code=503, detail="Gemini config store chưa được khởi tạo.")
+        return gemini_store.save(
+            api_key=payload.api_key,
+            model=payload.model,
+            enabled=payload.enabled,
+        )
+
+    @router.delete("/gemini-config")
+    def clear_gemini_config() -> dict[str, Any]:
+        if gemini_store is None:
+            raise HTTPException(status_code=503, detail="Gemini config store chưa được khởi tạo.")
+        return gemini_store.clear()
+
+    @router.post("/gemini-test")
+    def test_gemini_connection() -> dict[str, Any]:
+        if gemini_analyzer is None:
+            raise HTTPException(status_code=503, detail="Gemini analyzer chưa sẵn sàng.")
+        try:
+            return gemini_analyzer.test_connection()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/upload")
     async def upload_capture(

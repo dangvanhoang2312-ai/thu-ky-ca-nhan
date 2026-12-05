@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from core.plugin_manager import AppContext, BaseModule
 from modules.capture.analyzer import CaptureService
 from modules.capture.desktop_capture import DesktopCaptureManager
+from modules.capture.gemini_client import GeminiConfigStore, GeminiVisionAnalyzer
 from modules.capture.router import create_capture_router
 
 
@@ -20,12 +21,18 @@ class CaptureModule(BaseModule):
     def __init__(self, enable_desktop_hotkey: bool = True) -> None:
         self.enable_desktop_hotkey = enable_desktop_hotkey
         self.service: CaptureService | None = None
+        self.gemini_store: GeminiConfigStore | None = None
+        self.gemini_analyzer: GeminiVisionAnalyzer | None = None
         self.desktop: DesktopCaptureManager | None = None
         self._router: APIRouter | None = None
 
     def on_register(self, ctx: AppContext) -> None:
-        self.service = CaptureService(ctx)
+        self.gemini_store = GeminiConfigStore(ctx.config.gemini_secret_path)
+        self.gemini_analyzer = GeminiVisionAnalyzer(self.gemini_store)
+        self.service = CaptureService(ctx, gemini_analyzer=self.gemini_analyzer)
         ctx.register_service("capture", self.service)
+        ctx.register_service("gemini_store", self.gemini_store)
+        ctx.register_service("gemini_analyzer", self.gemini_analyzer)
 
         def _url_provider() -> str:
             return f"http://{ctx.config.host}:{ctx.config.port}/"
@@ -40,6 +47,8 @@ class CaptureModule(BaseModule):
             service=self.service,
             captures_dir=ctx.config.captures_dir,
             trigger_fn=self.desktop.trigger_region_capture,
+            gemini_store=self.gemini_store,
+            gemini_analyzer=self.gemini_analyzer,
         )
 
     def get_router(self) -> APIRouter | None:

@@ -577,8 +577,91 @@ window.applyVoiceProposal = async () => {
   switchTab("dashboard");
 };
 
-/* ==================== SMART CAPTURE & PORTAL ==================== */
+/* ==================== SMART CAPTURE & PORTAL + GEMINI API ==================== */
+async function loadGeminiConfig() {
+  try {
+    const cfg = await api("/api/capture/gemini-config");
+    const pill = document.getElementById("gemini-status-pill");
+    const keyInput = document.getElementById("gemini-api-key");
+    const modelSelect = document.getElementById("gemini-model-select");
+    const toggle = document.getElementById("gemini-enabled-toggle");
+    const clearBtn = document.getElementById("btn-clear-gemini");
+
+    if (cfg.model) {
+      if (![...modelSelect.options].some((o) => o.value === cfg.model)) {
+        const opt = document.createElement("option");
+        opt.value = cfg.model;
+        opt.textContent = cfg.model;
+        modelSelect.appendChild(opt);
+      }
+      modelSelect.value = cfg.model;
+    }
+
+    toggle.checked = cfg.configured ? cfg.enabled : true;
+    clearBtn.classList.toggle("hidden", !cfg.configured);
+    keyInput.value = "";
+    keyInput.placeholder = cfg.configured
+      ? `Đã lưu key cục bộ (${cfg.masked_key}) — dán key mới nếu muốn đổi`
+      : "Dán Gemini API Key (AIza...) vào đây...";
+
+    if (cfg.enabled) {
+      pill.textContent = `🟢 Gemini đang bật (${cfg.model} • ${cfg.masked_key})`;
+      pill.className = "badge badge-note";
+    } else if (cfg.configured) {
+      pill.textContent = `🟡 Đã lưu Key (${cfg.masked_key}) nhưng đang tạm tắt`;
+      pill.className = "badge badge-unclear";
+    } else {
+      pill.textContent = "⚪ Đang dùng OCR cục bộ offline";
+      pill.className = "badge";
+    }
+  } catch (_) {}
+}
+
 function setupCaptureHandlers() {
+  document.getElementById("btn-toggle-gemini-key").addEventListener("click", () => {
+    const inp = document.getElementById("gemini-api-key");
+    inp.type = inp.type === "password" ? "text" : "password";
+  });
+
+  document.getElementById("btn-save-gemini").addEventListener("click", async () => {
+    const rawKey = document.getElementById("gemini-api-key").value.trim();
+    const model = document.getElementById("gemini-model-select").value;
+    const enabled = document.getElementById("gemini-enabled-toggle").checked;
+    const payload = { model, enabled };
+    if (rawKey) payload.api_key = rawKey;
+    try {
+      await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify(payload) });
+      await loadGeminiConfig();
+      showBanner("Đã lưu cấu hình Gemini API vào file cục bộ (gitignored)!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-test-gemini").addEventListener("click", async () => {
+    const rawKey = document.getElementById("gemini-api-key").value.trim();
+    const model = document.getElementById("gemini-model-select").value;
+    try {
+      if (rawKey) {
+        await api("/api/capture/gemini-config", {
+          method: "POST",
+          body: JSON.stringify({ api_key: rawKey, model, enabled: true }),
+        });
+        await loadGeminiConfig();
+      }
+      const res = await api("/api/capture/gemini-test", { method: "POST" });
+      showBanner(res.message || "Kết nối Gemini thành công!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-clear-gemini").addEventListener("click", async () => {
+    await api("/api/capture/gemini-config", { method: "DELETE" });
+    await loadGeminiConfig();
+    showBanner("Đã xóa Gemini API Key cục bộ.");
+  });
+
   const triggerRegion = async () => {
     try {
       await api("/api/capture/trigger-region", { method: "POST" });
@@ -667,10 +750,14 @@ async function loadRecentCaptures() {
       return `
         <div class="capture-card">
           <div class="card-header" style="margin-bottom:6px;">
-            <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
+            <div>
+              <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
+              ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
+            </div>
             <span class="muted">${esc(c.created_at)} • ${c.status === "confirmed" ? "✅ Đã xử lý" : "⏳ Chờ"}</span>
           </div>
           <strong>${esc(a.headline || "")}</strong>
+          ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
           <div style="margin-top:6px;">${details}</div>
         </div>
       `;
@@ -747,7 +834,7 @@ function setupNotesHandlers() {
 /* ==================== BOOTSTRAP ==================== */
 async function loadAllInitialData() {
   await loadGoalsContext();
-  await Promise.all([loadTimeline(), loadRecentCaptures(), loadNotes()]);
+  await Promise.all([loadTimeline(), loadRecentCaptures(), loadNotes(), loadGeminiConfig()]);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

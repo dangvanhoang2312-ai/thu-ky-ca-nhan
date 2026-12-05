@@ -50,9 +50,10 @@ local-personal-assistant/
 │   ├── capture/                # Module 4: Smart Region Capture (Ctrl+Shift+S), Portal HTML/Text & Auto-Inference
 │   │   ├── __init__.py
 │   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách bảng HTML/Text
-│   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + Gemini/Antigravity Bridge Interface
+│   │   ├── gemini_client.py    # Lưu API Key cục bộ (gitignored) & GeminiVisionAnalyzer đọc ảnh đa phương thức
+│   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + fallback an toàn về local OCR
 │   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Tkinter Snipping Overlay & Floating Popup
-│   │   └── router.py           # API /api/capture/*
+│   │   └── router.py           # API /api/capture/* & /api/capture/gemini-config
 │   └── notifier/               # Module 5: System Tray & Windows Toast Notification
 │       ├── __init__.py
 │       ├── toast.py            # Gửi thông báo Windows Toast (winotify / PowerShell fallback)

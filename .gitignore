@@ -7,11 +7,15 @@ __pycache__/
 venv/
 env/
 
-# Local runtime data & secrets
+# Local runtime data & secrets (NEVER commit API keys or local DB)
 data/
+data/gemini_secret.json
 *.db
 *.db-shm
 *.db-wal
+*.secret
+.env
+.env.*
 logs/
 *.log
 
