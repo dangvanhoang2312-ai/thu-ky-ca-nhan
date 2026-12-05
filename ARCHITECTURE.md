@@ -1,0 +1,203 @@
+# ARCHITECTURE — Trợ lý Cá nhân & Tối ưu Lịch trình Cục bộ (Local-Only)
+
+## 1. Mục tiêu & Nguyên tắc Thiết kế
+- **100% Local-Only & Zero External Exposure:**
+  - Server web cục bộ (FastAPI + Uvicorn) **chỉ được phép bind `127.0.0.1`** (tuyệt đối không bind `0.0.0.0`, không mở cổng LAN/Internet).
+  - Giao diện Web UI sử dụng tài nguyên tĩnh cục bộ (`web/`), **không phụ thuộc CDN bên ngoài**.
+  - Toàn bộ dữ liệu (mục tiêu, lịch cố định, công việc, lịch thi/deadline, ghi chú, ảnh chụp tạm, cấu hình PIN) được lưu hoàn toàn cục bộ trong thư mục `data/` bằng **SQLite** (`data/assistant.db`) và thư mục ảnh tạm `data/captures/`.
+- **Bảo mật truy cập cục bộ:**
+  - Tùy chọn khóa ứng dụng bằng **mã PIN / mật khẩu cục bộ** (băm bằng `PBKDF2-HMAC-SHA256` + muối ngẫu nhiên 16-byte cho từng máy, phiên đăng nhập ký bằng `HMAC-SHA256` trong cookie `HttpOnly` + `SameSite=Strict`).
+  - Middleware kiểm tra địa chỉ client (`127.0.0.1` / `::1`) trên mọi request.
+- **Suy luận chỉ dựa trên "Mục tiêu hiện tại" (Strict Current-Goals Grounding):**
+  - Mọi gợi ý tối ưu thời gian rảnh, sắp xếp thứ tự ưu tiên từ giọng nói, hay nhắc việc đều **chỉ đối chiếu** với các bản ghi đang kích hoạt (`is_active = 1`) trong bảng `goals`, `fixed_routines`, `free_time_activities` và dữ liệu mới người dùng vừa cung cấp. Không tự suy diễn từ dữ liệu cũ đã lưu trữ/vô hiệu hóa.
+- **Kiến trúc Mô-đun (Modular / Plugin Architecture):**
+  - `core/` chứa phần lõi ổn định (cấu hình, SQLite, bảo mật, hệ thống đăng ký module, FastAPI shell).
+  - `modules/` chứa các tính năng độc lập kế thừa `BaseModule`. Để thêm tính năng mới, chỉ cần tạo gói mới trong `modules/` và đăng ký vào `modules/__init__.py` (`MODULES_REGISTRY`) mà không cần sửa lõi.
+
+---
+
+## 2. Cấu trúc Thư mục Dự án
+
+```text
+local-personal-assistant/
+├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + Tray + Hotkey + Notifier)
+├── start_assistant.bat         # Script khởi động nhanh trên Windows
+├── requirements.txt            # Danh sách thư viện Python
+├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
+├── README.md                   # Hướng dẫn khởi động nhanh & tích hợp Gemini/Antigravity
+├── .gitignore                  # Loại trừ venv, data/, __pycache__, logs
+├── core/
+│   ├── __init__.py
+│   ├── config.py               # Cấu hình bảo mật 127.0.0.1, đường dẫn local, hằng số
+│   ├── database.py             # Quản lý SQLite, schema, migrations & kết nối an toàn
+│   ├── security.py             # Mã hóa PIN (PBKDF2), session token (HMAC), IP guard middleware
+│   ├── plugin_manager.py       # BaseModule interface & ModuleRegistry
+│   └── server.py               # FastAPI app shell, gắn router từ các module & static web UI
+├── modules/
+│   ├── __init__.py             # Đăng ký danh sách module hoạt động (MODULES_REGISTRY)
+│   ├── goals/                  # Module 1: Onboarding & Tab "Mục tiêu hiện tại"
+│   │   ├── __init__.py
+│   │   ├── service.py          # CRUD mục tiêu, khung giờ cố định, việc làm khi rảnh
+│   │   └── router.py           # API /api/goals/*
+│   ├── scheduler/              # Module 2: Bộ lập lịch, Timeline, Next Action & Phát hiện xung đột
+│   │   ├── __init__.py
+│   │   ├── engine.py           # Thuật toán dựng timeline ngày, phát hiện trùng giờ, tối ưu khoảng trống
+│   │   └── router.py           # API /api/scheduler/*
+│   ├── voice/                  # Module 3: Voice-to-Plan (tiếng Việt)
+│   │   ├── __init__.py
+│   │   ├── parser.py           # Trích xuất đầu việc & ràng buộc thời gian tiếng Việt, đối chiếu mục tiêu
+│   │   └── router.py           # API /api/voice/*
+│   ├── capture/                # Module 4: Smart Region Capture (Ctrl+Shift+S), Portal HTML/Text & Auto-Inference
+│   │   ├── __init__.py
+│   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách bảng HTML/Text
+│   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + Gemini/Antigravity Bridge Interface
+│   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Tkinter Snipping Overlay & Floating Popup
+│   │   └── router.py           # API /api/capture/*
+│   └── notifier/               # Module 5: System Tray & Windows Toast Notification
+│       ├── __init__.py
+│       ├── toast.py            # Gửi thông báo Windows Toast (winotify / PowerShell fallback)
+│       ├── tray.py             # Biểu tượng System Tray (pystray) với menu nhanh
+│       └── service.py          # Vòng lặp nền kiểm tra lịch sắp tới & khoảng trống để nhắc việc
+├── web/                        # Giao diện Dashboard thuần cục bộ (HTML/CSS/Vanilla JS)
+│   ├── index.html
+│   ├── styles.css
+│   └── app.js
+├── data/                       # Dữ liệu cục bộ runtime (gitignored)
+│   ├── assistant.db            # Cơ sở dữ liệu SQLite
+│   └── captures/               # Ảnh chụp vùng màn hình tạm thời
+└── tests/                      # Bộ kiểm thử tự động & Mock Data sát thực tế
+    ├── mock_data.py            # Dữ liệu giả lập: Mục tiêu, Portal HTML, Voice transcript, Ảnh chụp giả lập
+    └── test_end_to_end.py      # Kiểm thử đơn vị & tích hợp toàn bộ luồng (DB, bảo mật, scheduler, voice, capture, API)
+```
+
+---
+
+## 3. Sơ đồ Cơ sở dữ liệu SQLite (`data/assistant.db`)
+
+```mermaid
+erDiagram
+    app_settings {
+        TEXT key PK
+        TEXT value
+        TEXT updated_at
+    }
+    goals {
+        INTEGER id PK
+        TEXT title
+        TEXT description
+        INTEGER priority
+        TEXT keywords
+        INTEGER is_active
+        TEXT created_at
+        TEXT updated_at
+    }
+    fixed_routines {
+        INTEGER id PK
+        TEXT title
+        TEXT start_time
+        TEXT end_time
+        TEXT days_of_week
+        TEXT category
+        INTEGER is_active
+        TEXT created_at
+    }
+    free_time_activities {
+        INTEGER id PK
+        TEXT title
+        INTEGER goal_id FK
+        INTEGER est_minutes
+        INTEGER priority
+        INTEGER is_active
+        TEXT created_at
+    }
+    schedule_items {
+        INTEGER id PK
+        TEXT title
+        TEXT item_type
+        TEXT target_date
+        TEXT start_time
+        TEXT end_time
+        INTEGER duration_minutes
+        INTEGER priority
+        TEXT status
+        TEXT source
+        INTEGER goal_id FK
+        TEXT location
+        TEXT notes
+        TEXT fingerprint
+        TEXT created_at
+        TEXT updated_at
+    }
+    notes {
+        INTEGER id PK
+        TEXT title
+        TEXT content
+        TEXT summary
+        TEXT tags
+        TEXT source_type
+        INTEGER capture_id FK
+        TEXT created_at
+    }
+    captures {
+        INTEGER id PK
+        TEXT input_type
+        TEXT file_path
+        TEXT raw_text
+        TEXT user_prompt
+        TEXT inferred_category
+        TEXT analysis_json
+        TEXT status
+        TEXT created_at
+    }
+    notification_log {
+        INTEGER id PK
+        TEXT dedup_key UK
+        TEXT title
+        TEXT sent_at
+    }
+
+    goals ||--o{ free_time_activities : "links"
+    goals ||--o{ schedule_items : "aligns_with"
+    captures ||--o{ notes : "generates"
+```
+
+### Mô tả các bảng chính:
+- `app_settings`: Lưu cấu hình hệ thống (`onboarding_completed`, `pin_hash`, `pin_salt`, `pin_enabled`, `session_secret`, `ai_provider_mode`).
+- `goals`: Danh sách mục tiêu ưu tiên hiện tại (`priority` 1-5, `is_active` 1/0).
+- `fixed_routines`: Khung giờ sinh hoạt cố định (ngủ, ăn, tập thể dục, lịch lặp lại theo thứ `mon,tue,...` hoặc `daily`).
+- `free_time_activities`: Các việc muốn làm khi có thời gian rảnh, gắn với `goal_id` hiện tại.
+- `schedule_items`: Lịch trình cụ thể theo ngày (`item_type`: `fixed_class`, `deadline`, `exam`, `task`, `voice_plan`), trạng thái (`pending`, `in_progress`, `done`, `cancelled`), và `fingerprint` để chống lưu trùng lặp khi bóc tách lịch từ portal/ảnh.
+- `notes`: Kho ghi chú (tóm tắt tài liệu, thông tin cần nhớ).
+- `captures`: Lịch sử chụp vùng màn hình (`Ctrl+Shift+S`) hoặc kéo-thả HTML/Text, kết quả suy luận JSON và trạng thái xác nhận (`pending_review`, `confirmed`, `dismissed`).
+- `notification_log`: Chống gửi trùng thông báo Windows Toast cho cùng một sự kiện/khung giờ trong ngày.
+
+---
+
+## 4. Kết nối Giữa `core/` và `modules/`
+
+Mỗi module phải cài đặt lớp con của `core.plugin_manager.BaseModule`:
+
+```python
+class BaseModule(ABC):
+    name: str            # Tên định danh duy nhất (vd: "goals", "scheduler", "voice", "capture", "notifier")
+    version: str         # Phiên bản module
+    description: str     # Mô tả ngắn
+
+    def on_register(self, app_context: AppContext) -> None: ...
+    def get_router(self) -> Optional[APIRouter]: ...
+    def start_background(self) -> None: ...
+    def stop_background(self) -> None: ...
+```
+
+### Luồng khởi động (`main.py`):
+1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
+2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
+3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).
+4. Khởi động Uvicorn chỉ trên `127.0.0.1:<port>` (mặc định `8765`, tự động tìm cổng trống trên `127.0.0.1` nếu bận).
+5. Khởi chạy background services của các module (`capture` lắng nghe `Ctrl+Shift+S`, `notifier` chạy System Tray & Toast Scheduler).
+6. Mở trình duyệt cục bộ tại `http://127.0.0.1:<port>`.
+
+### Luồng mở rộng với Gemini / Antigravity:
+- `modules/capture/analyzer.py` và `modules/voice/parser.py` được thiết kế theo mô hình **Strategy / Provider Adapter** (`BaseAIAnalyzer`).
+- Mặc định chạy `LocalHeuristicAnalyzer` (100% offline, dùng OCR cục bộ + BeautifulSoup + NLP quy tắc tiếng Việt).
+- Để nâng cấp dùng **Gemini trong Antigravity** (hoặc local bridge qua stdin/local API do người dùng chủ động bật), chỉ cần cài đặt lớp `GeminiAntigravityAdapter(BaseAIAnalyzer)` và cấu hình qua `app_settings` mà không cần sửa đổi UI hay database.

@@ -1,0 +1,261 @@
+"""End-to-end automated tests for security, onboarding, scheduler, voice, capture, and notifier."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core.config import AppConfig
+from core.server import create_app
+from modules import build_default_modules
+from tests.mock_data import (
+    create_mock_capture_image,
+    get_mock_onboarding_bundle,
+    get_mock_portal_html,
+)
+
+
+@pytest.fixture()
+def client_and_ctx(tmp_path: Path):
+    db_path = tmp_path / "test_assistant.db"
+    cfg = AppConfig(
+        host="127.0.0.1",
+        port=8799,
+        db_path=db_path,
+        captures_dir=tmp_path / "captures",
+    )
+    modules = build_default_modules(
+        enable_desktop_hotkey=False,
+        enable_tray=False,
+        send_os_toast=False,
+    )
+    app, _registry, ctx = create_app(cfg, modules, start_backgrounds=False)
+    with TestClient(app) as client:
+        yield client, ctx, tmp_path
+
+
+def test_security_forbids_non_loopback_host(tmp_path: Path):
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        AppConfig(host="0.0.0.0", port=8765, db_path=tmp_path / "bad.db")
+
+
+def test_local_pin_auth_flow(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+
+    # Initially unlocked
+    assert client.get("/api/auth/status").json()["locked"] is False
+
+    # Setup PIN
+    res = client.post("/api/auth/setup", json={"current_pin": "", "new_pin": "2580"})
+    assert res.status_code == 200
+
+    # Lock clears cookie -> protected API returns 401
+    client.post("/api/auth/lock")
+    assert client.get("/api/goals/context").status_code == 401
+
+    # Wrong PIN rejected
+    assert client.post("/api/auth/login", json={"pin": "0000"}).status_code == 401
+
+    # Correct PIN unlocks
+    assert client.post("/api/auth/login", json={"pin": "2580"}).status_code == 200
+    assert client.get("/api/goals/context").status_code == 200
+
+    # Disable PIN
+    assert client.post("/api/auth/disable", json={"pin": "2580"}).status_code == 200
+    assert client.get("/api/auth/status").json()["pin_enabled"] is False
+
+
+def test_onboarding_and_current_goals_strict_grounding(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+
+    # Before onboarding: timeline Next Action must prompt onboarding
+    today_str = date.today().isoformat()
+    tl_before = client.get(f"/api/scheduler/timeline?target_date={today_str}").json()
+    assert tl_before["onboarding_completed"] is False
+    assert tl_before["next_action"]["kind"] == "onboarding_required"
+
+    # Save initial Current Goals
+    bundle = get_mock_onboarding_bundle()
+    res = client.post("/api/goals/onboarding", json=bundle)
+    assert res.status_code == 200
+    assert res.json()["onboarding_completed"] is True
+
+    # Timeline free slots now recommend ONLY from current goals / free_time_activities
+    tl_after = client.get(f"/api/scheduler/timeline?target_date={today_str}").json()
+    suggestions = [f["suggestion"]["title"] for f in tl_after["free_slots"] if f.get("suggestion")]
+    assert any("Giải tích" in s or "Python" in s for s in suggestions)
+
+    # Replace Current Goals completely -> old goals must NEVER appear again
+    new_bundle = {
+        "goals": [{"title": "Luyện thi IELTS 7.5", "priority": 5, "keywords": "ielts, listening"}],
+        "fixed_routines": [{"title": "Ngủ đêm", "start_time": "23:00", "end_time": "06:30", "days_of_week": "daily"}],
+        "free_time_activities": [{"title": "Nghe 1 bài IELTS Listening", "goal_title": "Luyện thi IELTS 7.5", "est_minutes": 25, "priority": 5}],
+        "replace_existing": True,
+    }
+    client.post("/api/goals/onboarding", json=new_bundle)
+    tl_replaced = client.get(f"/api/scheduler/timeline?target_date={today_str}").json()
+    new_suggestions = [f["suggestion"]["title"] for f in tl_replaced["free_slots"] if f.get("suggestion")]
+    assert new_suggestions
+    assert all("IELTS" in s for s in new_suggestions)
+    assert all("Giải tích" not in s and "Python" not in s for s in new_suggestions)
+
+
+def test_voice_to_plan_conflict_and_goal_matching(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    today_str = date.today().isoformat()
+    # Add an existing class at 14:00-15:30 to test conflict detection
+    client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Học trên lớp Toán rời rạc",
+            "target_date": today_str,
+            "start_time": "14:00",
+            "end_time": "15:30",
+            "item_type": "fixed_class",
+            "priority": 5,
+        },
+    )
+
+    # Voice input matching user example + explicit overlapping task
+    voice_res = client.post(
+        "/api/voice/plan",
+        json={
+            "transcript": "Hôm nay tôi cần làm báo cáo đồ án Python, xong đề cương Giải tích trước 5 giờ, lúc 14h30 họp nhóm",
+            "target_date": today_str,
+        },
+    )
+    assert voice_res.status_code == 200
+    data = voice_res.json()
+    assert len(data["proposed_items"]) == 3
+
+    # Conflict detected for 14:30 meeting overlapping 14:00-15:30 class
+    assert len(data["conflicts"]) >= 1
+    assert any("14:30" in c["message"] or "họp nhóm" in c["message"].lower() for c in data["conflicts"])
+
+    # Goal matching worked for Giải tích / Python
+    titles_and_goals = [(it["title"], it.get("goal_title")) for it in data["proposed_items"]]
+    assert any(g and ("Giải tích" in g or "Python" in g) for _, g in titles_and_goals)
+
+    # Apply proposed items
+    apply_res = client.post("/api/voice/apply", json={"items": data["proposed_items"]})
+    assert apply_res.status_code == 200
+    assert apply_res.json()["saved_count"] == 3
+
+
+def test_portal_html_drop_and_duplicate_guard(client_and_ctx):
+    client, _ctx, tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    today_str = date.today().isoformat()
+    html_file = tmp / "portal.html"
+    html_file.write_text(get_mock_portal_html(today_str), encoding="utf-8")
+
+    # Upload HTML WITHOUT user_prompt -> auto-inference must classify as 'schedule'
+    with html_file.open("rb") as f:
+        res = client.post("/api/capture/upload", files={"file": ("portal.html", f, "text/html")}, data={"user_prompt": ""})
+    assert res.status_code == 200
+    cap = res.json()
+    assert cap["inferred_category"] == "schedule"
+    assert len(cap["analysis"]["events"]) == 2
+
+    # Confirm save into schedule
+    conf1 = client.post(f"/api/capture/{cap['id']}/confirm", json={"action": "save_schedule"})
+    assert conf1.status_code == 200
+    assert conf1.json()["saved_count"] == 2
+
+    # Re-upload same portal HTML -> duplicate check flags already_exists and saves 0 duplicates
+    with html_file.open("rb") as f:
+        res2 = client.post("/api/capture/upload", files={"file": ("portal.html", f, "text/html")}, data={"user_prompt": ""})
+    cap2 = res2.json()
+    assert all(ev["already_exists"] is True for ev in cap2["analysis"]["events"])
+    conf2 = client.post(f"/api/capture/{cap2['id']}/confirm", json={"action": "save_schedule"})
+    assert conf2.json()["saved_count"] == 0
+    assert conf2.json()["skipped_duplicates"] == 2
+
+
+def test_capture_auto_inference_branches_and_ocr_image(client_and_ctx):
+    client, _ctx, tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    # 1. Exercise branch (no prompt)
+    ex_res = client.post(
+        "/api/capture/text",
+        json={"raw_text": "Bai tap Toan: Giai phuong trinh 2x + 6 = 14 ?", "input_type": "text", "user_prompt": ""},
+    ).json()
+    assert ex_res["inferred_category"] == "exercise"
+    assert any("x = 4" in h for h in ex_res["analysis"]["solution_hints"])
+
+    # 2. Note/document branch (no prompt) -> confirm save into notes
+    note_res = client.post(
+        "/api/capture/text",
+        json={
+            "raw_text": "Tai lieu on tap Giai tich: Quy tac dao ham ham hop va tich phan tung phan la noi dung quan trong can ghi nho cho ky thi cuoi ky.",
+            "input_type": "text",
+            "user_prompt": "",
+        },
+    ).json()
+    assert note_res["inferred_category"] == "note"
+    save_n = client.post(f"/api/capture/{note_res['id']}/confirm", json={"action": "save_note"}).json()
+    assert save_n["ok"] is True
+    assert len(client.get("/api/capture/notes").json()) == 1
+
+    # 3. Unclear branch (no prompt)
+    unclear_res = client.post(
+        "/api/capture/text",
+        json={"raw_text": "ABC 12", "input_type": "text", "user_prompt": ""},
+    ).json()
+    assert unclear_res["inferred_category"] == "unclear"
+    assert len(unclear_res["analysis"]["clarifying_questions"]) >= 1
+
+    # 4. Synthetic PNG image OCR upload
+    img_path = create_mock_capture_image(
+        tmp / "mock_exam.png",
+        [
+            "EXAM SCHEDULE NOTICE",
+            "Calculus Final Exam - 2026-12-20 08:30 - 10:30 Room A101",
+        ],
+    )
+    with img_path.open("rb") as f:
+        img_res = client.post("/api/capture/upload", files={"file": ("mock_exam.png", f, "image/png")}, data={"user_prompt": ""})
+    assert img_res.status_code == 200
+    assert img_res.json()["inferred_category"] in ("schedule", "note", "unclear")
+
+
+def test_notifier_dedup_and_timeline_actions(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    fixed_now = datetime(2026, 12, 5, 9, 55)
+    today_str = fixed_now.strftime("%Y-%m-%d")
+
+    client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Nộp bài lab",
+            "target_date": today_str,
+            "start_time": "10:00",
+            "end_time": "10:30",
+            "item_type": "deadline",
+            "priority": 5,
+        },
+    )
+
+    notifier_svc = ctx.get_service("notifier")
+    sent_first = notifier_svc.check_and_notify_once(now_dt=fixed_now)
+    assert len(sent_first) >= 1
+    # Running again in same minute must NOT duplicate
+    sent_second = notifier_svc.check_and_notify_once(now_dt=fixed_now)
+    assert len(sent_second) == 0
+
+    # Mark task done via PATCH
+    items = client.get(f"/api/scheduler/items?target_date={today_str}").json()
+    assert len(items) == 1
+    patch_res = client.patch(f"/api/scheduler/items/{items[0]['id']}", json={"status": "done", "priority": 4})
+    assert patch_res.status_code == 200
+    assert patch_res.json()["status"] == "done"
+    assert patch_res.json()["priority"] == 4

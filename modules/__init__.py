@@ -1,0 +1,32 @@
+"""Feature module registry. Add new modules here without modifying core/."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from core.plugin_manager import BaseModule
+from modules.capture import CaptureModule
+from modules.goals import GoalsModule
+from modules.notifier import NotifierModule
+from modules.scheduler import SchedulerModule
+from modules.voice import VoiceModule
+
+
+def build_default_modules(
+    enable_desktop_hotkey: bool = True,
+    enable_tray: bool = True,
+    send_os_toast: bool = True,
+    on_quit: Callable[[], None] | None = None,
+) -> list[BaseModule]:
+    """Instantiate all registered feature modules in dependency order."""
+    return [
+        GoalsModule(),
+        SchedulerModule(),
+        VoiceModule(),
+        CaptureModule(enable_desktop_hotkey=enable_desktop_hotkey),
+        NotifierModule(
+            enable_tray=enable_tray,
+            send_os_toast=send_os_toast,
+            on_quit=on_quit,
+        ),
+    ]

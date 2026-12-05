@@ -1,0 +1,148 @@
+"""FastAPI application shell mounting core security, auth routes, modules, and local web UI."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from core.config import ALLOWED_HOST, AppConfig
+from core.database import DatabaseManager
+from core.plugin_manager import AppContext, BaseModule, ModuleRegistry
+from core.security import SESSION_COOKIE_NAME, LocalhostAndAuthMiddleware, SecurityManager
+
+
+class PinAuthPayload(BaseModel):
+    pin: str = Field(..., min_length=4, max_length=64)
+
+
+class PinChangePayload(BaseModel):
+    current_pin: str = Field(default="")
+    new_pin: str = Field(..., min_length=4, max_length=64)
+
+
+def _create_auth_router(security: SecurityManager, registry: ModuleRegistry) -> APIRouter:
+    router = APIRouter(prefix="/api", tags=["core"])
+
+    @router.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "host": ALLOWED_HOST,
+            "local_only": True,
+            "modules": [m.health() for m in registry.modules],
+        }
+
+    @router.get("/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        pin_enabled = security.is_pin_enabled()
+        authenticated = security.is_request_authenticated(request)
+        return {
+            "pin_enabled": pin_enabled,
+            "authenticated": authenticated,
+            "locked": pin_enabled and not authenticated,
+        }
+
+    @router.post("/auth/setup")
+    def auth_setup(payload: PinChangePayload, response: Response) -> dict[str, Any]:
+        if security.is_pin_enabled() and not security.verify_pin(payload.current_pin):
+            raise HTTPException(status_code=403, detail="Mã PIN hiện tại không đúng.")
+        try:
+            security.set_pin(payload.new_pin)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = security.issue_session_token()
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="strict",
+        )
+        return {"ok": True, "pin_enabled": True, "authenticated": True}
+
+    @router.post("/auth/login")
+    def auth_login(payload: PinAuthPayload, response: Response) -> dict[str, Any]:
+        if not security.verify_pin(payload.pin):
+            raise HTTPException(status_code=401, detail="Sai mã PIN/mật khẩu.")
+        token = security.issue_session_token()
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="strict",
+        )
+        return {"ok": True, "authenticated": True}
+
+    @router.post("/auth/disable")
+    def auth_disable(payload: PinAuthPayload, response: Response) -> dict[str, Any]:
+        if not security.disable_pin(payload.pin):
+            raise HTTPException(status_code=403, detail="Mã PIN hiện tại không đúng.")
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True, "pin_enabled": False}
+
+    @router.post("/auth/lock")
+    def auth_lock(response: Response) -> dict[str, Any]:
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True, "locked": security.is_pin_enabled()}
+
+    return router
+
+
+def create_app(
+    config: AppConfig,
+    modules: list[BaseModule],
+    start_backgrounds: bool = False,
+) -> tuple[FastAPI, ModuleRegistry, AppContext]:
+    """Build and wire the FastAPI app with core services and feature modules."""
+    if config.host != ALLOWED_HOST:
+        raise ValueError(f"SECURITY VIOLATION: Refusing to start on non-loopback host '{config.host}'.")
+
+    config.ensure_dirs()
+    db = DatabaseManager(config.db_path)
+    security = SecurityManager(db)
+    context = AppContext(config=config, db=db, security=security)
+    registry = ModuleRegistry(context)
+
+    for mod in modules:
+        registry.register(mod)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_backgrounds:
+            registry.start_all_backgrounds()
+        try:
+            yield
+        finally:
+            if start_backgrounds:
+                registry.stop_all_backgrounds()
+
+    app = FastAPI(
+        title=config.app_name,
+        version="1.0.0",
+        docs_url="/api/docs",
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.state.context = context
+    app.state.registry = registry
+
+    app.add_middleware(LocalhostAndAuthMiddleware, security=security)
+    app.include_router(_create_auth_router(security, registry))
+
+    for mod in registry.modules:
+        router = mod.get_router()
+        if router is not None:
+            app.include_router(router)
+
+    if config.web_dir.exists():
+        @app.get("/", include_in_schema=False)
+        def serve_index():
+            return FileResponse(config.web_dir / "index.html")
+
+        app.mount("/static", StaticFiles(directory=str(config.web_dir)), name="static")
+
+    return app, registry, context

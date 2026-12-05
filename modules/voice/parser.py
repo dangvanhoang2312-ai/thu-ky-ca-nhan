@@ -1,0 +1,430 @@
+"""Vietnamese Voice-to-Plan NLP parser, goal matcher, and conflict-aware slot allocator."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from core.plugin_manager import AppContext
+from modules.scheduler.engine import minutes_to_time, time_to_minutes
+
+STOPWORDS = {
+    "hôm", "nay", "ngày", "mai", "tôi", "mình", "cần", "phải", "muốn", "làm",
+    "xong", "hoàn", "thành", "trước", "lúc", "từ", "đến", "vào", "khoảng",
+    "phút", "tiếng", "giờ", "rưỡi", "sáng", "trưa", "chiều", "tối", "đêm",
+    "và", "rồi", "sau", "đó", "để", "cho", "với", "của", "trong", "kế", "hoạch",
+}
+
+
+def strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).replace("đ", "d").replace("Đ", "D")
+
+
+def _normalize_hour(hour: int, minute: int, period_hint: str) -> str:
+    h = hour
+    p = period_hint.lower().strip()
+    if p in ("chiều", "chieu", "tối", "toi", "đêm", "dem") and h < 12:
+        h += 12
+    elif p in ("trưa", "trua") and 1 <= h <= 10:
+        h += 12
+    elif p == "" and 1 <= h <= 7:
+        # In Vietnamese daily planning ("xong B trước 5 giờ"), 1-7 without "sáng" typically means afternoon/evening.
+        h += 12
+    h = max(0, min(23, h))
+    m = max(0, min(59, minute))
+    return f"{h:02d}:{m:02d}"
+
+
+def _extract_time_constraints(clause: str) -> dict[str, Any]:
+    """Extract start/end/deadline/duration/period hints from a Vietnamese clause."""
+    lower = clause.lower()
+    cleaned = clause
+
+    # 1. Explicit range: "từ 14h30 đến 16h", "9:00 - 11:30", "từ 2 giờ đến 4 giờ chiều"
+    range_pat = re.compile(
+        r"(?:từ\s+)?(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?\s*"
+        r"(?:đến|tới|-|–)\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+        re.IGNORECASE,
+    )
+    m_range = range_pat.search(lower)
+    if m_range:
+        h1 = int(m_range.group(1))
+        min1 = 30 if m_range.group(2) == "rưỡi" else (int(m_range.group(2)) if m_range.group(2) else 0)
+        p1 = m_range.group(3) or m_range.group(6) or ""
+        h2 = int(m_range.group(4))
+        min2 = 30 if m_range.group(5) == "rưỡi" else (int(m_range.group(5)) if m_range.group(5) else 0)
+        p2 = m_range.group(6) or m_range.group(3) or ""
+        start_t = _normalize_hour(h1, min1, p1)
+        end_t = _normalize_hour(h2, min2, p2)
+        if time_to_minutes(end_t) <= time_to_minutes(start_t) and h2 < 12 and not p2:
+            end_t = _normalize_hour(h2, min2, "chiều")
+        cleaned = (cleaned[: m_range.start()] + " " + cleaned[m_range.end() :]).strip()
+        return {
+            "mode": "fixed_range",
+            "start_time": start_t,
+            "end_time": end_t,
+            "deadline_time": None,
+            "duration_minutes": max(15, time_to_minutes(end_t) - time_to_minutes(start_t)),
+            "cleaned_title": cleaned,
+        }
+
+    # 2. Duration extraction: "khoảng 45 phút", "2 tiếng", "1.5 giờ"
+    duration_minutes = 60
+    dur_pat = re.compile(r"(?:khoảng|tầm)?\s*(\d+(?:[.,]\d+)?)\s*(phút|tiếng|giờ)", re.IGNORECASE)
+    # Only treat "X giờ" as duration if not preceded by "trước"/"lúc" and X <= 6 with decimal or "tiếng"/"phút"
+    for m_dur in dur_pat.finditer(lower):
+        unit = m_dur.group(2).lower()
+        prefix = lower[max(0, m_dur.start() - 10) : m_dur.start()]
+        if unit == "phút":
+            duration_minutes = max(10, int(float(m_dur.group(1).replace(",", "."))))
+            cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
+            break
+        elif unit == "tiếng" or ("." in m_dur.group(1) or "," in m_dur.group(1)):
+            duration_minutes = max(15, int(float(m_dur.group(1).replace(",", ".")) * 60))
+            cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
+            break
+        elif "trước" not in prefix and "lúc" not in prefix and "từ" not in prefix:
+            val = float(m_dur.group(1).replace(",", "."))
+            if val <= 4:
+                duration_minutes = int(val * 60)
+                cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
+                break
+
+    # 3. Deadline before time: "trước 5 giờ", "trước 17h30", "hạn 20:00"
+    dl_pat = re.compile(
+        r"(?:trước|hạn|deadline|xong\s+trước)\s+(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+        re.IGNORECASE,
+    )
+    m_dl = dl_pat.search(cleaned.lower())
+    if m_dl:
+        h = int(m_dl.group(1))
+        mins = 30 if m_dl.group(2) == "rưỡi" else (int(m_dl.group(2)) if m_dl.group(2) else 0)
+        period = m_dl.group(3) or ""
+        dl_time = _normalize_hour(h, mins, period)
+        cleaned = (cleaned[: m_dl.start()] + " " + cleaned[m_dl.end() :]).strip()
+        return {
+            "mode": "before_deadline",
+            "start_time": None,
+            "end_time": None,
+            "deadline_time": dl_time,
+            "duration_minutes": duration_minutes,
+            "cleaned_title": cleaned,
+        }
+
+    # 4. Exact start time: "lúc 14h30", "vào 9h", "8 giờ sáng"
+    at_pat = re.compile(
+        r"(?:lúc|vào)?\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+        re.IGNORECASE,
+    )
+    m_at = at_pat.search(cleaned.lower())
+    if m_at:
+        h = int(m_at.group(1))
+        mins = 30 if m_at.group(2) == "rưỡi" else (int(m_at.group(2)) if m_at.group(2) else 0)
+        period = m_at.group(3) or ""
+        start_t = _normalize_hour(h, mins, period)
+        end_t = minutes_to_time(min(1440, time_to_minutes(start_t) + duration_minutes))
+        cleaned = (cleaned[: m_at.start()] + " " + cleaned[m_at.end() :]).strip()
+        return {
+            "mode": "fixed_start",
+            "start_time": start_t,
+            "end_time": end_t,
+            "deadline_time": None,
+            "duration_minutes": duration_minutes,
+            "cleaned_title": cleaned,
+        }
+
+    # 5. Period hint only ("buổi sáng", "chiều nay", "tối nay")
+    period_window = None
+    if any(w in lower for w in ("buổi sáng", "sáng nay", "sáng mai")):
+        period_window = (390, 720)
+    elif any(w in lower for w in ("buổi chiều", "chiều nay", "chiều mai")):
+        period_window = (780, 1080)
+    elif any(w in lower for w in ("buổi tối", "tối nay", "tối mai")):
+        period_window = (1110, 1380)
+
+    return {
+        "mode": "flexible",
+        "start_time": None,
+        "end_time": None,
+        "deadline_time": None,
+        "period_window": period_window,
+        "duration_minutes": duration_minutes,
+        "cleaned_title": cleaned,
+    }
+
+
+def _clean_task_title(raw: str) -> str:
+    text = re.sub(
+        r"^(?:hôm nay|ngày mai|ngày kia|sáng nay|chiều nay|tối nay|tôi|mình)\s+",
+        "",
+        raw.strip(),
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"^(?:tôi|mình)?\s*(?:cần|phải|muốn|sẽ|dự định|nên)?\s*",
+        "",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s+", " ", text).strip(" ,.;:-")
+    if not text:
+        return raw.strip(" ,.;:-")
+    return text[0].upper() + text[1:]
+
+
+class VoicePlannerService:
+    """Turns Vietnamese voice transcripts into conflict-checked, goal-aligned schedule proposals."""
+
+    def __init__(self, ctx: AppContext) -> None:
+        self.ctx = ctx
+
+    def _match_goal(self, text: str, goals: list[dict[str, Any]]) -> dict[str, Any] | None:
+        norm_text = strip_accents(text.lower())
+        tokens = {t for t in re.findall(r"[a-z0-9]+", norm_text) if len(t) >= 2 and t not in STOPWORDS}
+        best_goal = None
+        best_score = 0
+
+        for g in goals:
+            haystack = strip_accents(f"{g.get('title', '')} {g.get('description', '')} {g.get('keywords', '')}".lower())
+            g_tokens = {t for t in re.findall(r"[a-z0-9]+", haystack) if len(t) >= 2}
+            overlap = len(tokens & g_tokens)
+            # Also direct substring match on goal title
+            g_title_norm = strip_accents(g.get("title", "").lower()).strip()
+            if g_title_norm and g_title_norm in norm_text:
+                overlap += 3
+            if overlap > best_score:
+                best_score = overlap
+                best_goal = g
+        return best_goal if best_score > 0 else None
+
+    def _detect_target_date(self, transcript: str, explicit_date: str | None) -> str:
+        if explicit_date:
+            return explicit_date
+        lower = transcript.lower()
+        today = date.today()
+        if "ngày kia" in lower:
+            return (today + timedelta(days=2)).isoformat()
+        if "ngày mai" in lower or "sáng mai" in lower or "chiều mai" in lower or "tối mai" in lower:
+            return (today + timedelta(days=1)).isoformat()
+        return today.isoformat()
+
+    def _split_clauses(self, transcript: str) -> list[str]:
+        parts = re.split(r"[,;\n]+|\b(?:rồi|sau đó|tiếp theo)\b", transcript, flags=re.IGNORECASE)
+        clauses: list[str] = []
+        for p in parts:
+            # Also split "và" if both sides look like separate tasks with verbs/times
+            subparts = re.split(r"\bvà\b", p, flags=re.IGNORECASE)
+            if len(subparts) > 1 and all(len(s.strip().split()) >= 2 for s in subparts):
+                clauses.extend(s.strip() for s in subparts if s.strip())
+            elif p.strip():
+                clauses.append(p.strip())
+        return [c for c in clauses if len(c) >= 2]
+
+    def plan_from_transcript(
+        self,
+        transcript: str,
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Parse Vietnamese speech transcript, align with Current Goals, detect conflicts & allocate slots."""
+        cleaned_transcript = transcript.strip()
+        if not cleaned_transcript:
+            return {"error": "Nội dung giọng nói đang trống.", "proposed_items": [], "conflicts": []}
+
+        now = now_dt or datetime.now()
+        resolved_date = self._detect_target_date(cleaned_transcript, target_date)
+
+        goals_svc = self.ctx.get_service("goals")
+        scheduler_svc = self.ctx.get_service("scheduler")
+
+        goals_ctx = goals_svc.get_current_context() if goals_svc else {"goals": [], "onboarding_completed": False}
+        goals = goals_ctx.get("goals", [])
+
+        base_timeline = scheduler_svc.build_daily_timeline(target_date_str=resolved_date, now_dt=now)
+        existing_busy = [
+            (b["start_min"], b["end_min"], b["title"])
+            for b in base_timeline["timeline"]
+            if b["item_type"] != "free_optimized" and b.get("status") != "done"
+        ]
+
+        # Starting cursor if planning for today: don't schedule flexible tasks in the past
+        min_cursor = 420  # 07:00
+        if resolved_date == now.strftime("%Y-%m-%d"):
+            min_cursor = max(min_cursor, ((now.hour * 60 + now.minute + 14) // 15) * 15)
+
+        clauses = self._split_clauses(cleaned_transcript)
+        proposed_items: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = []
+        allocated_busy = list(existing_busy)
+
+        for idx, clause in enumerate(clauses):
+            info = _extract_time_constraints(clause)
+            title = _clean_task_title(info["cleaned_title"])
+            if not title:
+                continue
+
+            matched_goal = self._match_goal(clause, goals)
+            priority = 4 if info["mode"] == "before_deadline" else 3
+            if matched_goal:
+                priority = max(priority, int(matched_goal.get("priority", 3)))
+
+            duration = int(info["duration_minutes"])
+            assigned_start: str | None = info.get("start_time")
+            assigned_end: str | None = info.get("end_time")
+            item_type = "deadline" if info["mode"] == "before_deadline" else "voice_plan"
+            note_parts: list[str] = []
+            if matched_goal:
+                note_parts.append(f"Liên kết mục tiêu: {matched_goal['title']}")
+
+            if info["mode"] in ("fixed_range", "fixed_start") and assigned_start and assigned_end:
+                s_min = time_to_minutes(assigned_start)
+                e_min = time_to_minutes(assigned_end)
+                for bs, be, btitle in allocated_busy:
+                    if max(s_min, bs) < min(e_min, be):
+                        conflicts.append(
+                            {
+                                "task": title,
+                                "with_task": btitle,
+                                "window": f"{minutes_to_time(max(s_min, bs))}–{minutes_to_time(min(e_min, be))}",
+                                "message": f"Xung đột giờ: '{title}' ({assigned_start}–{assigned_end}) trùng với '{btitle}' ({minutes_to_time(bs)}–{minutes_to_time(be)}).",
+                            }
+                        )
+                allocated_busy.append((s_min, e_min, title))
+
+            elif info["mode"] == "before_deadline" and info.get("deadline_time"):
+                dl_min = time_to_minutes(info["deadline_time"])
+                note_parts.append(f"Cần xong trước {info['deadline_time']}")
+                slot = self._find_first_free_slot(
+                    allocated_busy,
+                    duration=duration,
+                    earliest=min_cursor,
+                    latest=dl_min,
+                )
+                if slot:
+                    s_min, e_min = slot
+                    assigned_start = minutes_to_time(s_min)
+                    assigned_end = minutes_to_time(e_min)
+                    allocated_busy.append((s_min, e_min, title))
+                else:
+                    conflicts.append(
+                        {
+                            "task": title,
+                            "with_task": f"Hạn {info['deadline_time']}",
+                            "window": f"Trước {info['deadline_time']}",
+                            "message": f"Không đủ khoảng trống ({duration} phút) trước {info['deadline_time']} cho '{title}'. Hãy cân nhắc dời lịch khác.",
+                        }
+                    )
+
+            else:
+                # Flexible task: place in best free slot matching period_window
+                win = info.get("period_window") or (min_cursor, 1380)
+                earliest = max(min_cursor, win[0])
+                latest = win[1]
+                slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=earliest, latest=latest)
+                if not slot:
+                    slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=min_cursor, latest=1380)
+                if slot:
+                    s_min, e_min = slot
+                    assigned_start = minutes_to_time(s_min)
+                    assigned_end = minutes_to_time(e_min)
+                    allocated_busy.append((s_min, e_min, title))
+
+            proposed_items.append(
+                {
+                    "temp_id": idx + 1,
+                    "title": title,
+                    "target_date": resolved_date,
+                    "start_time": assigned_start,
+                    "end_time": assigned_end,
+                    "duration_minutes": duration,
+                    "item_type": item_type,
+                    "priority": priority,
+                    "goal_id": matched_goal["id"] if matched_goal else None,
+                    "goal_title": matched_goal["title"] if matched_goal else None,
+                    "notes": " | ".join(note_parts),
+                    "mode": info["mode"],
+                    "deadline_time": info.get("deadline_time"),
+                }
+            )
+
+        # Compute remaining free slots after placing voice tasks and propose Current-Goals activities
+        remaining_busy_blocks = [
+            {"start_min": s, "end_min": e, "status": "pending"}
+            for s, e, _ in allocated_busy
+        ]
+        free_intervals = scheduler_svc.compute_free_slots(remaining_busy_blocks)
+        free_suggestions: list[dict[str, Any]] = []
+        for idx, (fs, fe) in enumerate(free_intervals):
+            slot_len = fe - fs
+            sug = scheduler_svc._suggest_for_free_slot(slot_len, goals_ctx, idx)
+            free_suggestions.append(
+                {
+                    "start_time": minutes_to_time(fs),
+                    "end_time": minutes_to_time(fe),
+                    "duration_minutes": slot_len,
+                    "suggestion": sug,
+                }
+            )
+
+        return {
+            "transcript": cleaned_transcript,
+            "target_date": resolved_date,
+            "onboarding_completed": goals_ctx.get("onboarding_completed", False),
+            "proposed_items": sorted(
+                proposed_items,
+                key=lambda x: (x["start_time"] or "99:99", -x["priority"]),
+            ),
+            "conflicts": conflicts,
+            "remaining_free_slots": free_suggestions,
+        }
+
+    @staticmethod
+    def _find_first_free_slot(
+        busy: list[tuple[int, int, str]],
+        duration: int,
+        earliest: int,
+        latest: int,
+    ) -> tuple[int, int] | None:
+        if latest - earliest < duration:
+            return None
+        intervals = sorted(
+            (max(earliest, s), min(latest, e))
+            for s, e, _ in busy
+            if e > earliest and s < latest
+        )
+        cursor = earliest
+        for s, e in intervals:
+            if s - cursor >= duration:
+                return (cursor, cursor + duration)
+            cursor = max(cursor, e)
+        if latest - cursor >= duration:
+            return (cursor, cursor + duration)
+        return None
+
+    def apply_plan(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Persist approved voice plan items into SQLite via SchedulerService."""
+        scheduler_svc = self.ctx.get_service("scheduler")
+        saved: list[dict[str, Any]] = []
+        skipped = 0
+        for item in items:
+            res = scheduler_svc.add_item(
+                title=item["title"],
+                target_date=item["target_date"],
+                start_time=item.get("start_time"),
+                end_time=item.get("end_time"),
+                duration_minutes=int(item.get("duration_minutes", 60)),
+                item_type=item.get("item_type", "voice_plan"),
+                priority=int(item.get("priority", 3)),
+                source="voice",
+                goal_id=item.get("goal_id"),
+                notes=item.get("notes", ""),
+                skip_if_duplicate=True,
+            )
+            if res.get("duplicate_skipped"):
+                skipped += 1
+            else:
+                saved.append(res)
+        return {"saved_count": len(saved), "skipped_duplicates": skipped, "saved_items": saved}
