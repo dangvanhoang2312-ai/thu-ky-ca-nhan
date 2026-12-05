@@ -1,4 +1,4 @@
-"""Local Gemini API Key secret store and multimodal Vision/Text analyzer."""
+"""Local Gemini API Key secret store, 404 model auto-fallback, and multimodal Vision/Text analyzer."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import mimetypes
 import re
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -17,7 +17,19 @@ from modules.scheduler.engine import make_fingerprint
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+RECOMMENDED_GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.1-flash-lite",
+]
+LEGACY_MODEL_REMAP = {
+    "gemini-2.5-flash": DEFAULT_GEMINI_MODEL,
+    "gemini-2.5-flash-lite": DEFAULT_GEMINI_MODEL,
+    "gemini-2.0-flash": DEFAULT_GEMINI_MODEL,
+    "gemini-2.5-pro": "gemini-3.8-flash",
+}
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
@@ -32,6 +44,16 @@ def mask_api_key(api_key: str) -> str:
     return f"{cleaned[:4]}••••{cleaned[-4:]}"
 
 
+def normalize_gemini_model(model_name: str | None) -> str:
+    """Normalize model string and migrate deprecated 2.x IDs to active 3.x models."""
+    cleaned = (model_name or "").strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not cleaned:
+        return DEFAULT_GEMINI_MODEL
+    return LEGACY_MODEL_REMAP.get(cleaned, cleaned)
+
+
 class GeminiConfigStore:
     """Persists Gemini API Key locally in a gitignored JSON file."""
 
@@ -43,11 +65,17 @@ class GeminiConfigStore:
             return {"api_key": "", "model": DEFAULT_GEMINI_MODEL, "enabled": False}
         try:
             data = json.loads(self.secret_path.read_text(encoding="utf-8"))
-            return {
+            raw_model = str(data.get("model", DEFAULT_GEMINI_MODEL)).strip()
+            model = normalize_gemini_model(raw_model)
+            cfg = {
                 "api_key": str(data.get("api_key", "")).strip(),
-                "model": str(data.get("model", DEFAULT_GEMINI_MODEL)).strip() or DEFAULT_GEMINI_MODEL,
+                "model": model,
                 "enabled": bool(data.get("enabled", bool(data.get("api_key")))),
             }
+            # Auto-persist migration if legacy deprecated model ID was saved previously
+            if raw_model and raw_model != model and cfg["api_key"]:
+                self.secret_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            return cfg
         except Exception as exc:
             logger.warning("Failed reading local Gemini config %s: %s", self.secret_path, exc)
             return {"api_key": "", "model": DEFAULT_GEMINI_MODEL, "enabled": False}
@@ -60,7 +88,7 @@ class GeminiConfigStore:
     ) -> dict[str, Any]:
         current = self.load()
         new_key = current["api_key"] if api_key is None else api_key.strip()
-        new_model = current["model"] if not model else model.strip()
+        new_model = current["model"] if not model else normalize_gemini_model(model)
         if enabled is None:
             new_enabled = bool(new_key)
         else:
@@ -93,7 +121,109 @@ class GeminiConfigStore:
             "model": cfg["model"],
             "masked_key": mask_api_key(cfg["api_key"]),
             "secret_file": str(self.secret_path),
+            "recommended_models": list(RECOMMENDED_GEMINI_MODELS),
         }
+
+
+def discover_available_models(
+    api_key: str,
+    transport: httpx.BaseTransport | None = None,
+    timeout_seconds: float = 10.0,
+) -> list[str]:
+    """Query Gemini /v1beta/models to find generateContent-capable models enabled for this key."""
+    if not api_key:
+        return list(RECOMMENDED_GEMINI_MODELS)
+    try:
+        with httpx.Client(timeout=timeout_seconds, transport=transport) as client:
+            resp = client.get(GEMINI_API_BASE, headers={"x-goog-api-key": api_key})
+            if resp.status_code >= 400:
+                return []
+            models_raw = resp.json().get("models") or []
+        discovered: list[str] = []
+        for m in models_raw:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(m.get("name") or "").removeprefix("models/").strip()
+            if not name or any(skip in name for skip in ("embedding", "aqa", "imagen", "veo", "tts")):
+                continue
+            discovered.append(name)
+
+        # Rank flash-lite / flash 3.x models highest
+        def _rank(m_name: str) -> tuple[int, str]:
+            if m_name in RECOMMENDED_GEMINI_MODELS:
+                return (0, str(RECOMMENDED_GEMINI_MODELS.index(m_name)))
+            if "flash" in m_name:
+                return (1, m_name)
+            return (2, m_name)
+
+        return sorted(discovered, key=_rank)
+    except Exception:
+        return []
+
+
+def post_generate_content_with_fallback(
+    config_store: GeminiConfigStore,
+    body: dict[str, Any] | Callable[[str], dict[str, Any]],
+    transport: httpx.BaseTransport | None = None,
+    timeout_seconds: float = 30.0,
+) -> tuple[dict[str, Any], str]:
+    """Call Gemini generateContent and auto-fallback to valid models if HTTP 404 / deprecated model occurs."""
+    cfg = config_store.load()
+    api_key = cfg["api_key"]
+    if not api_key:
+        raise RuntimeError("Chưa nhập Gemini API Key.")
+
+    primary_model = normalize_gemini_model(cfg["model"])
+    candidates: list[str] = [primary_model]
+    for m in RECOMMENDED_GEMINI_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    discovered_added = False
+    last_error_resp: httpx.Response | None = None
+
+    with httpx.Client(timeout=timeout_seconds, transport=transport) as client:
+        idx = 0
+        while idx < len(candidates):
+            model = candidates[idx]
+            idx += 1
+            req_body = body(model) if callable(body) else body
+            url = f"{GEMINI_API_BASE}/{model}:generateContent"
+            resp = client.post(url, headers=headers, json=req_body)
+
+            if resp.status_code < 400:
+                if model != cfg["model"]:
+                    # Persist working fallback model automatically
+                    config_store.save(model=model)
+                return resp.json(), model
+
+            last_error_resp = resp
+            low_txt = resp.text.lower()
+            is_model_unavailable = resp.status_code == 404 or (
+                resp.status_code == 400
+                and ("no longer available" in low_txt or "not found" in low_txt or "not supported" in low_txt)
+            )
+            if not is_model_unavailable:
+                # Auth/quota/other error — do not loop blindly over models
+                raise _build_http_error(resp, model)
+
+            # On first 404, query /v1beta/models to append dynamically discovered active models
+            if not discovered_added:
+                discovered_added = True
+                for dm in discover_available_models(api_key, transport=transport, timeout_seconds=8.0):
+                    if dm not in candidates:
+                        candidates.append(dm)
+
+    assert last_error_resp is not None
+    raise _build_http_error(last_error_resp, primary_model)
+
+
+def _build_http_error(resp: httpx.Response, model: str) -> RuntimeError:
+    err = RuntimeError(f"Gemini API trả về HTTP {resp.status_code} ({model}): {resp.text[:260]}")
+    setattr(err, "status_code", resp.status_code)
+    return err
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -137,7 +267,6 @@ class GeminiVisionAnalyzer:
         ]
         goals_block = "\n".join(active_goals) if active_goals else "- (Người dùng chưa thiết lập mục tiêu)"
         prompt_line = user_prompt.strip() if user_prompt.strip() else "(Không có câu lệnh kèm theo — hãy TỰ SUY LUẬN ngữ cảnh)"
-
         text_section = f"\nVăn bản/HTML đính kèm:\n{raw_text[:8000]}\n" if raw_text.strip() else ""
 
         return f"""Bạn là trợ lý cá nhân tiếng Việt thông minh. Hôm nay là ngày {today_str}.
@@ -184,14 +313,7 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
             if not mime_type:
                 mime_type = "image/png"
             b64_data = base64.b64encode(file_path.read_bytes()).decode("ascii")
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": mime_type,
-                        "data": b64_data,
-                    }
-                }
-            )
+            parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
         parts.append({"text": prompt_text})
         return parts
 
@@ -204,36 +326,21 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
         table_rows: list[list[str]] | None = None,
         file_path: Path | None = None,
     ) -> dict[str, Any]:
-        cfg = self.config_store.load()
-        if not (cfg["enabled"] and cfg["api_key"]):
+        if not self.config_store.is_active():
             raise RuntimeError("Gemini API chưa được bật hoặc chưa có API Key.")
 
-        model = cfg["model"] or DEFAULT_GEMINI_MODEL
-        url = f"{GEMINI_API_BASE}/{model}:generateContent"
         prompt_text = self._build_prompt(raw_text=raw_text, user_prompt=user_prompt, goals_ctx=goals_ctx)
         body = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": self._build_parts(prompt_text, file_path),
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.2,
-                "responseMimeType": "application/json",
-            },
-        }
-        headers = {
-            "x-goog-api-key": cfg["api_key"],
-            "Content-Type": "application/json",
+            "contents": [{"role": "user", "parts": self._build_parts(prompt_text, file_path)}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
         }
 
-        with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                detail = resp.text[:300]
-                raise RuntimeError(f"Gemini API trả về HTTP {resp.status_code}: {detail}")
-            data = resp.json()
+        data, used_model = post_generate_content_with_fallback(
+            self.config_store,
+            body=body,
+            transport=self.transport,
+            timeout_seconds=self.timeout_seconds,
+        )
 
         candidates = data.get("candidates") or []
         if not candidates:
@@ -290,9 +397,9 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
         result: dict[str, Any] = {
             "category": category,
             "category_label": self.CATEGORY_LABELS[category],
-            "headline": str(parsed.get("headline") or f"Gemini ({model}) đã phân tích xong").strip(),
+            "headline": str(parsed.get("headline") or f"Gemini ({used_model}) đã phân tích xong").strip(),
             "extracted_text": str(parsed.get("extracted_text") or raw_text).strip(),
-            "engine_used": f"gemini:{model}",
+            "engine_used": f"gemini:{used_model}",
             "needs_confirmation": False,
         }
 
@@ -320,22 +427,15 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
         return result
 
     def test_connection(self) -> dict[str, Any]:
-        """Verify API key validity with a tiny Gemini text ping."""
-        cfg = self.config_store.load()
-        if not cfg["api_key"]:
-            raise RuntimeError("Chưa nhập Gemini API Key.")
-        model = cfg["model"] or DEFAULT_GEMINI_MODEL
-        url = f"{GEMINI_API_BASE}/{model}:generateContent"
-        headers = {
-            "x-goog-api-key": cfg["api_key"],
-            "Content-Type": "application/json",
-        }
+        """Verify API key validity with automatic 404 model fallback discovery."""
         body = {
             "contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}],
             "generationConfig": {"maxOutputTokens": 10},
         }
-        with httpx.Client(timeout=15.0, transport=self.transport) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Kết nối thất bại (HTTP {resp.status_code}): {resp.text[:200]}")
-        return {"ok": True, "model": model, "message": f"Kết nối Gemini ({model}) thành công!"}
+        _data, used_model = post_generate_content_with_fallback(
+            self.config_store,
+            body=body,
+            transport=self.transport,
+            timeout_seconds=15.0,
+        )
+        return {"ok": True, "model": used_model, "message": f"Kết nối Gemini ({used_model}) thành công!"}

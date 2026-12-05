@@ -10,7 +10,12 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from modules.capture.analyzer import CaptureService
-from modules.capture.gemini_client import GeminiConfigStore, GeminiVisionAnalyzer
+from modules.capture.gemini_client import (
+    RECOMMENDED_GEMINI_MODELS,
+    GeminiConfigStore,
+    GeminiVisionAnalyzer,
+    discover_available_models,
+)
 
 
 class GeminiConfigPayload(BaseModel):
@@ -46,6 +51,18 @@ def create_capture_router(
     gemini_analyzer: GeminiVisionAnalyzer | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/capture", tags=["capture"])
+
+    @router.get("/gemini-models")
+    def list_gemini_models() -> dict[str, Any]:
+        models = list(RECOMMENDED_GEMINI_MODELS)
+        if gemini_store is not None:
+            cfg = gemini_store.load()
+            if cfg.get("api_key"):
+                discovered = discover_available_models(cfg["api_key"])
+                for m in discovered:
+                    if m not in models:
+                        models.append(m)
+        return {"models": models}
 
     @router.get("/gemini-config")
     def get_gemini_config() -> dict[str, Any]:

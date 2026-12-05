@@ -11,7 +11,11 @@ from typing import Any
 
 import httpx
 
-from modules.capture.gemini_client import DEFAULT_GEMINI_MODEL, GEMINI_API_BASE, GeminiConfigStore
+from modules.capture.gemini_client import (
+    DEFAULT_GEMINI_MODEL,
+    GeminiConfigStore,
+    post_generate_content_with_fallback,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -194,13 +198,12 @@ Trả về DUY NHẤT JSON:
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
         }
-        headers = {"x-goog-api-key": cfg["api_key"], "Content-Type": "application/json"}
-
-        with httpx.Client(timeout=20.0, transport=self.transport) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini classifier HTTP {resp.status_code}")
-            data = resp.json()
+        data, _used_model = post_generate_content_with_fallback(
+            self.gemini_store,
+            body=body,
+            transport=self.transport,
+            timeout_seconds=20.0,
+        )
 
         raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json.strip())

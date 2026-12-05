@@ -13,7 +13,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from modules.capture.gemini_client import DEFAULT_GEMINI_MODEL, GEMINI_API_BASE, IMAGE_EXTENSIONS, GeminiConfigStore
+from modules.capture.gemini_client import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_API_BASE,
+    IMAGE_EXTENSIONS,
+    GeminiConfigStore,
+    post_generate_content_with_fallback,
+)
 from modules.capture.ocr_engine import extract_text_from_image
 from modules.qa.diagnostics import QAError
 
@@ -96,31 +102,33 @@ class WebSearchClient:
             "contents": [{"role": "user", "parts": parts}],
             "tools": [{"google_search": {}}],
         }
-        headers = {
-            "x-goog-api-key": cfg["api_key"],
-            "Content-Type": "application/json",
-        }
 
         try:
-            with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
-                resp = client.post(url, headers=headers, json=body)
-                # If a model rejects combining inlineData + google_search, retry multimodal vision without search tool
-                if resp.status_code == 400 and image_path is not None:
-                    fallback_body = {"contents": [{"role": "user", "parts": parts}]}
-                    resp = client.post(url, headers=headers, json=fallback_body)
+            data, used_model = post_generate_content_with_fallback(
+                self.gemini_store,
+                body=body,
+                transport=self.transport,
+                timeout_seconds=self.timeout_seconds,
+            )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
             raise QAError("network_error", "search", f"Lỗi kết nối mạng tới Gemini: {exc}") from exc
+        except RuntimeError as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 400 and image_path is not None:
+                # Retry multimodal Vision without google_search tool if model disallows combining both
+                try:
+                    fallback_body = {"contents": [{"role": "user", "parts": parts}]}
+                    data, used_model = post_generate_content_with_fallback(
+                        self.gemini_store,
+                        body=fallback_body,
+                        transport=self.transport,
+                        timeout_seconds=self.timeout_seconds,
+                    )
+                except Exception as inner_exc:
+                    raise self._map_http_exc(inner_exc, cfg["model"]) from inner_exc
+            else:
+                raise self._map_http_exc(exc, cfg["model"]) from exc
 
-        if resp.status_code in (401, 403):
-            raise QAError("invalid_api_key", "search", f"Gemini API Key không hợp lệ (HTTP {resp.status_code}).")
-        if resp.status_code == 429:
-            raise QAError("quota_or_rate_limit", "search", "Gemini API đang vượt giới hạn quota (HTTP 429).")
-        if resp.status_code == 404:
-            raise QAError("model_not_found", "search", f"Model '{model}' không tồn tại hoặc không khả dụng (HTTP 404).")
-        if resp.status_code >= 400:
-            raise QAError("search_or_api_error", "search", f"Gemini API trả về lỗi HTTP {resp.status_code}: {resp.text[:240]}")
-
-        data = resp.json()
         candidates = data.get("candidates") or []
         if not candidates:
             raise QAError("search_no_results", "search", "Gemini không trả về câu trả lời nào cho truy vấn này.")
@@ -145,9 +153,20 @@ class WebSearchClient:
         return {
             "answer": answer_text,
             "sources": sources[:5],
-            "search_engine": f"google_grounding:{model}",
+            "search_engine": f"google_grounding:{used_model}",
             "image_ocr_text": "",
         }
+
+    @staticmethod
+    def _map_http_exc(exc: Exception, model: str) -> QAError:
+        sc = getattr(exc, "status_code", None)
+        if sc in (401, 403):
+            return QAError("invalid_api_key", "search", f"Gemini API Key không hợp lệ (HTTP {sc}).")
+        if sc == 429:
+            return QAError("quota_or_rate_limit", "search", "Gemini API đang vượt giới hạn quota (HTTP 429).")
+        if sc == 404:
+            return QAError("model_not_found", "search", f"Không tìm thấy model khả dụng (404 từ {model}).")
+        return QAError("search_or_api_error", "search", str(exc))
 
     def _search_direct_web(self, question: str, image_path: Path | None = None) -> dict[str, Any]:
         """Direct HTTP web lookup (with local OCR extraction if image is attached)."""

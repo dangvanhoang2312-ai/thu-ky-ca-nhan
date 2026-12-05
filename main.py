@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import io
 import os
 import socket
@@ -17,6 +18,14 @@ import uvicorn
 from core.config import ALLOWED_HOST, DATA_DIR, load_config
 from core.server import create_app
 from modules import build_default_modules
+
+
+def _set_windows_app_user_model_id(app_id: str) -> None:
+    """Detach Windows Taskbar grouping/icon from pythonw.exe using explicit AppUserModelID."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
 
 
 def _ensure_safe_stdio_for_pythonw() -> None:
@@ -68,6 +77,7 @@ def main() -> None:
     preliminary = load_config(port=args.port)
     chosen_port = _find_free_loopback_port(preliminary.port)
     config = load_config(port=chosen_port)
+    _set_windows_app_user_model_id(config.app_id)
 
     state: dict[str, object] = {
         "server": None,
@@ -160,16 +170,29 @@ def main() -> None:
     )
     state["window"] = window
 
+    ico_path = config.assets_dir / "icon.ico"
+    icon_arg = str(ico_path) if ico_path.exists() else None
+
     def _apply_windows_icon() -> None:
-        ico_path = config.assets_dir / "icon.ico"
-        if not ico_path.exists():
+        if not icon_arg:
             return
         try:
-            import System.Drawing
-
             native = getattr(window, "native", None)
-            if native is not None:
-                native.Icon = System.Drawing.Icon(str(ico_path))
+            if native is None:
+                return
+            hwnd = int(native.Handle.ToInt64())
+            # Set Win32 HICON directly on HWND (safe across threads for taskbar + titlebar)
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x00000010
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            h_small = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            h_big = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            if h_small:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+            if h_big:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
         except Exception:
             pass
 
@@ -186,7 +209,7 @@ def main() -> None:
     window.events.closing += _on_closing
 
     try:
-        webview.start(func=_apply_windows_icon)
+        webview.start(func=_apply_windows_icon, icon=icon_arg)
     finally:
         state["quitting"] = True
         server.should_exit = True

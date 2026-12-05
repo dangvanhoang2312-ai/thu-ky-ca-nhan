@@ -275,7 +275,7 @@ def test_gemini_config_secret_storage_vision_and_fallback(client_and_ctx):
     # 2. Save Gemini API Key -> saved locally & NEVER exposed unmasked by GET
     save_res = client.post(
         "/api/capture/gemini-config",
-        json={"api_key": "AIzaSyTestSecretKey9876", "model": "gemini-2.5-flash", "enabled": True},
+        json={"api_key": "AIzaSyTestSecretKey9876", "model": "gemini-3.5-flash-lite", "enabled": True},
     )
     assert save_res.status_code == 200
     status = client.get("/api/capture/gemini-config").json()
@@ -330,7 +330,7 @@ def test_gemini_config_secret_storage_vision_and_fallback(client_and_ctx):
     body = res.json()
     assert len(captured_requests) == 1
     assert body["inferred_category"] == "schedule"
-    assert body["analysis"]["engine_used"] == "gemini:gemini-2.5-flash"
+    assert body["analysis"]["engine_used"] == "gemini:gemini-3.5-flash-lite"
     assert body["analysis"]["events"][0]["title"] == "Thi Giải tích 2"
 
     # 4. Verify graceful fallback to local OCR when Gemini returns HTTP 503
@@ -508,7 +508,7 @@ def test_quick_qa_with_image_and_error_diagnostics(client_and_ctx):
     # 1. Enable Gemini and mock multimodal Q&A + image attachment
     client.post(
         "/api/capture/gemini-config",
-        json={"api_key": "AIzaSyMockQAKey1234", "model": "gemini-2.5-flash", "enabled": True},
+        json={"api_key": "AIzaSyMockQAKey1234", "model": "gemini-3.5-flash-lite", "enabled": True},
     )
 
     def _mock_gemini_qa_ok(request: httpx.Request) -> httpx.Response:
@@ -615,3 +615,52 @@ def test_clean_lucide_svg_icons_and_no_raw_emojis(client_and_ctx):
     for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
         assert raw_emoji not in html
         assert raw_emoji not in js
+
+
+def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
+    client, ctx, tmp = client_and_ctx
+    store = ctx.get_service("gemini_store")
+    gemini_analyzer = ctx.get_service("gemini_analyzer")
+
+    # 1. Legacy deprecated model in local config auto-migrates to gemini-3.5-flash-lite
+    (tmp / "gemini_secret.json").write_text(
+        json.dumps({"api_key": "AIzaSyLegacyKey1111", "model": "gemini-2.5-flash", "enabled": True}),
+        encoding="utf-8",
+    )
+    loaded = store.load()
+    assert loaded["model"] == "gemini-3.5-flash-lite"
+
+    # 2. If configured custom model returns HTTP 404, test_connection auto-discovers & switches to working model
+    store.save(api_key="AIzaSyLegacyKey1111", model="gemini-deprecated-test", enabled=True)
+    calls = []
+
+    def _mock_404_then_discover(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.method == "GET" and request.url.path.endswith("/v1beta/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    ]
+                },
+            )
+        if "gemini-deprecated-test" in str(request.url):
+            return httpx.Response(
+                404,
+                json={"error": {"code": 404, "message": "models/gemini-deprecated-test is no longer available to new users."}},
+            )
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]})
+
+    gemini_analyzer.transport = httpx.MockTransport(_mock_404_then_discover)
+    test_res = client.post("/api/capture/gemini-test")
+    assert test_res.status_code == 200
+    assert test_res.json()["ok"] is True
+    assert test_res.json()["model"] == "gemini-3.5-flash-lite"
+    assert store.load()["model"] == "gemini-3.5-flash-lite"
+
+    # 3. Verify main.py configures Windows AppUserModelID and passes icon=icon_arg to pywebview.start
+    main_src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+    assert "SetCurrentProcessExplicitAppUserModelID" in main_src
+    assert "webview.start(func=_apply_windows_icon, icon=icon_arg)" in main_src
+    assert (Path(__file__).resolve().parent.parent / "assets" / "icon.ico").exists()

@@ -849,7 +849,7 @@ window.handleQARecovery = async (action, model) => {
   } else if (action === "switch_fallback_model") {
     await api("/api/capture/gemini-config", {
       method: "POST",
-      body: JSON.stringify({ model: model || "gemini-2.0-flash", enabled: true }),
+      body: JSON.stringify({ model: model || "gemini-3.5-flash-lite", enabled: true }),
     });
     await loadGeminiConfig();
     await executeQuickQA(last.question, last.imageFile, null);
@@ -1060,7 +1060,23 @@ async function loadGeminiConfig() {
     const toggle = document.getElementById("gemini-enabled-toggle");
     const clearBtn = document.getElementById("btn-clear-gemini");
 
-    if (cfg.model && [...modelSelect.options].some((o) => o.value === cfg.model)) {
+    if (Array.isArray(cfg.recommended_models)) {
+      for (const m of cfg.recommended_models) {
+        if (![...modelSelect.options].some((o) => o.value === m)) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          modelSelect.appendChild(opt);
+        }
+      }
+    }
+    if (cfg.model) {
+      if (![...modelSelect.options].some((o) => o.value === cfg.model)) {
+        const opt = document.createElement("option");
+        opt.value = cfg.model;
+        opt.textContent = cfg.model;
+        modelSelect.appendChild(opt);
+      }
       modelSelect.value = cfg.model;
     }
     toggle.checked = cfg.configured ? cfg.enabled : true;

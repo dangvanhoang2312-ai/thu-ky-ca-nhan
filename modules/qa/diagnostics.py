@@ -42,8 +42,8 @@ def diagnose_qa_failure(exc: Exception, stage: str = "unknown", context: dict[st
             code = "search_or_api_error"
 
     gemini_enabled = bool(ctx.get("gemini_enabled"))
-    current_model = str(ctx.get("model") or "gemini-2.5-flash")
-    fallback_model = "gemini-2.0-flash" if current_model != "gemini-2.0-flash" else "gemini-2.5-flash"
+    current_model = str(ctx.get("model") or "gemini-3.5-flash-lite")
+    fallback_model = "gemini-3.8-flash" if current_model == "gemini-3.5-flash-lite" else "gemini-3.5-flash-lite"
 
     if code == "invalid_input":
         return {
