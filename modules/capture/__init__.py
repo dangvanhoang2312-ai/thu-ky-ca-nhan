@@ -1,4 +1,4 @@
-"""Smart Region Capture module: Ctrl+Shift+S, Portal HTML/Text drop, OCR & Auto-Inference."""
+"""Portal HTML/Text drop, Clipboard Image OCR & Condensed Notes module."""
 
 from __future__ import annotations
 
@@ -8,19 +8,18 @@ from fastapi import APIRouter
 
 from core.plugin_manager import AppContext, BaseModule
 from modules.capture.analyzer import CaptureService
-from modules.capture.desktop_capture import DesktopCaptureManager
 from modules.capture.gemini_client import GeminiConfigStore, GeminiVisionAnalyzer
 from modules.capture.router import create_capture_router
 
 
 class CaptureModule(BaseModule):
     name = "capture"
-    version = "1.0.0"
-    description = "Phím tắt Ctrl+Shift+S chụp vùng màn hình, kéo-thả ảnh/HTML portal và tự suy luận ngữ cảnh."
+    version = "1.1.0"
+    description = "Phân tích ảnh dán Ctrl+V tức thời trên RAM/tệp tạm, không giữ ảnh gốc & cô đặc Ghi chú."
 
     def __init__(
         self,
-        enable_desktop_hotkey: bool = True,
+        enable_desktop_hotkey: bool = False,
         on_open_dashboard: Any = None,
     ) -> None:
         self.enable_desktop_hotkey = enable_desktop_hotkey
@@ -28,7 +27,6 @@ class CaptureModule(BaseModule):
         self.service: CaptureService | None = None
         self.gemini_store: GeminiConfigStore | None = None
         self.gemini_analyzer: GeminiVisionAnalyzer | None = None
-        self.desktop: DesktopCaptureManager | None = None
         self._router: APIRouter | None = None
 
     def on_register(self, ctx: AppContext) -> None:
@@ -38,21 +36,10 @@ class CaptureModule(BaseModule):
         ctx.register_service("capture", self.service)
         ctx.register_service("gemini_store", self.gemini_store)
         ctx.register_service("gemini_analyzer", self.gemini_analyzer)
-
-        def _url_provider() -> str:
-            return f"http://{ctx.config.host}:{ctx.config.port}/"
-
-        self.desktop = DesktopCaptureManager(
-            capture_service=self.service,
-            captures_dir=ctx.config.captures_dir,
-            dashboard_url_provider=_url_provider,
-            on_open_dashboard=self.on_open_dashboard,
-        )
-        ctx.register_service("desktop_capture", self.desktop)
         self._router = create_capture_router(
             service=self.service,
             captures_dir=ctx.config.captures_dir,
-            trigger_fn=self.desktop.trigger_region_capture,
+            trigger_fn=None,
             gemini_store=self.gemini_store,
             gemini_analyzer=self.gemini_analyzer,
         )
@@ -60,18 +47,13 @@ class CaptureModule(BaseModule):
     def get_router(self) -> APIRouter | None:
         return self._router
 
-    def start_background(self) -> None:
-        if self.enable_desktop_hotkey and self.desktop is not None:
-            self.desktop.start()
-
     def stop_background(self) -> None:
-        if self.desktop is not None:
-            self.desktop.stop()
+        return None
 
     def health(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "version": self.version,
             "status": "ok",
-            "hotkey_active": bool(self.desktop and self.desktop.hotkey_active),
+            "ephemeral_images": True,
         }

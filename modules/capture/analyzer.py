@@ -390,6 +390,7 @@ class CaptureService:
         raw_text: str = "",
         file_path: Path | None = None,
         user_prompt: str = "",
+        ephemeral_file: bool = False,
     ) -> dict[str, Any]:
         """Run extraction + Gemini Vision (if enabled) or local OCR auto-inference + persist capture record."""
         table_rows: list[list[str]] | None = None
@@ -452,6 +453,7 @@ class CaptureService:
             if gemini_error:
                 analysis["fallback_notice"] = f"Gemini lỗi ({gemini_error}), đã tự chuyển về bộ đọc cục bộ."
 
+        stored_path = "" if ephemeral_file else (str(file_path) if file_path else "")
         now = utc_now_iso()
         with self.ctx.db.session() as conn:
             cur = conn.execute(
@@ -463,7 +465,7 @@ class CaptureService:
                 """,
                 (
                     input_type,
-                    str(file_path) if file_path else "",
+                    stored_path,
                     extracted,
                     user_prompt,
                     analysis["category"],
@@ -476,7 +478,7 @@ class CaptureService:
         result = {
             "id": capture_id,
             "input_type": input_type,
-            "file_path": str(file_path) if file_path else "",
+            "file_path": stored_path,
             "user_prompt": user_prompt,
             "inferred_category": analysis["category"],
             "status": "pending_review",
@@ -610,6 +612,33 @@ class CaptureService:
             },
         )
         return res
+
+    def update_note(
+        self,
+        note_id: int,
+        title: str | None = None,
+        content: str | None = None,
+        summary: str | None = None,
+        tags: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+            if not row:
+                return None
+            new_title = title.strip()[:120] if title is not None else row["title"]
+            new_content = condense_note_text(content, max_chars=360) if content is not None else row["content"]
+            new_summary = (
+                condense_note_text(summary or new_content, max_chars=240)
+                if (summary is not None or content is not None)
+                else row["summary"]
+            )
+            new_tags = tags.strip() if tags is not None else row["tags"]
+            conn.execute(
+                "UPDATE notes SET title = ?, content = ?, summary = ?, tags = ? WHERE id = ?",
+                (new_title, new_content, new_summary, new_tags, note_id),
+            )
+            updated = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        return dict(updated)
 
     def delete_note(self, note_id: int) -> bool:
         with self.ctx.db.session() as conn:

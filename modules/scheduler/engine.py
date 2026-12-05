@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from core.database import DatabaseManager, utc_now_iso
@@ -155,6 +155,52 @@ class SchedulerService:
                 },
             )
         return result
+
+    def build_period_view(
+        self,
+        scope: str = "week",
+        target_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Return scope-specific Goals and Schedule items for Week or Month tabs."""
+        anchor = date.fromisoformat(target_date_str) if target_date_str else date.today()
+        if scope == "month":
+            start_d = anchor.replace(day=1)
+            next_month = (start_d.replace(day=28) + timedelta(days=4)).replace(day=1)
+            end_d = next_month - timedelta(days=1)
+        else:
+            start_d = anchor - timedelta(days=anchor.weekday())
+            end_d = start_d + timedelta(days=6)
+
+        start_s = start_d.isoformat()
+        end_s = end_d.isoformat()
+
+        with self.db.session() as conn:
+            items = self.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT s.*, g.title AS goal_title
+                    FROM schedule_items s
+                    LEFT JOIN goals g ON s.goal_id = g.id AND g.is_active = 1
+                    WHERE s.status != 'cancelled' AND s.target_date BETWEEN ? AND ?
+                    ORDER BY s.target_date ASC, COALESCE(s.start_time, '99:99') ASC, s.priority DESC
+                    """,
+                    (start_s, end_s),
+                ).fetchall()
+            )
+        goals_svc = self.ctx.get_service("goals") if self.ctx else None
+        goals = goals_svc.get_current_context(scope=scope).get("goals", []) if goals_svc else []
+        return {
+            "scope": scope,
+            "start_date": start_s,
+            "end_date": end_s,
+            "goals": goals,
+            "items": items,
+            "stats": {
+                "total_tasks": len(items),
+                "done_tasks": sum(1 for i in items if i["status"] == "done"),
+                "pending_tasks": sum(1 for i in items if i["status"] != "done"),
+            },
+        }
 
     def list_items(self, target_date: str | None = None, include_done: bool = True) -> list[dict[str, Any]]:
         query = """

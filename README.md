@@ -6,7 +6,7 @@
 
 ## 1. Cách khởi động nhanh
 
-- **Cách đơn giản nhất:** Nhấp đúp [ThuKyCuaHoang.lnk](ThuKyCuaHoang.lnk) (hoặc [TroLyLichTrinh.lnk](TroLyLichTrinh.lnk) / [start_assistant.bat](start_assistant.bat)) — ứng dụng sẽ mở ngay dưới dạng **cửa sổ phần mềm Windows độc lập (`1050x700`)** bằng `pythonw.exe` (không hiện cửa sổ dòng lệnh đen). Khi bấm nút đóng `[X]`, app thu gọn chạy ngầm dưới **System Tray**.
+- **Cách đơn giản nhất:** Nhấp đúp [ThuKyCuaHoang.lnk](ThuKyCuaHoang.lnk) (hoặc [start_assistant.bat](start_assistant.bat)) — ứng dụng sẽ mở ngay dưới dạng **cửa sổ phần mềm Windows độc lập (`1050x700`)** bằng `pythonw.exe` (không hiện cửa sổ dòng lệnh đen). Khi bấm nút đóng `[X]`, app thu gọn chạy ngầm dưới **System Tray**.
 
 Hoặc chạy qua PowerShell tại thư mục dự án:
 

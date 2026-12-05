@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import uuid
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,13 @@ class NoteCreatePayload(BaseModel):
     content: str = Field(..., min_length=1)
     summary: str = ""
     tags: str = ""
+
+
+class NoteUpdatePayload(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=250)
+    content: str | None = None
+    summary: str | None = None
+    tags: str | None = None
 
 
 def create_capture_router(
@@ -100,21 +107,31 @@ def create_capture_router(
         file: UploadFile = File(...),
         user_prompt: str = Form(default=""),
     ) -> dict[str, Any]:
-        captures_dir.mkdir(parents=True, exist_ok=True)
         suffix = Path(file.filename or "upload.png").suffix.lower() or ".bin"
         allowed_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".html", ".htm", ".txt", ".md", ".csv"}
         if suffix not in allowed_exts:
             raise HTTPException(status_code=400, detail=f"Định dạng tệp '{suffix}' chưa được hỗ trợ.")
 
-        safe_name = f"drop_{uuid.uuid4().hex[:12]}{suffix}"
-        dest = captures_dir / safe_name
         content = await file.read()
         if not content:
             raise HTTPException(status_code=400, detail="Tệp tải lên đang rỗng.")
-        dest.write_bytes(content)
 
         input_type = "html" if suffix in (".html", ".htm") else ("text_file" if suffix in (".txt", ".md", ".csv") else "image_drop")
-        return service.process_input(input_type=input_type, file_path=dest, user_prompt=user_prompt)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tf.write(content)
+                tmp_path = Path(tf.name)
+            return service.process_input(
+                input_type=input_type,
+                file_path=tmp_path,
+                user_prompt=user_prompt,
+                ephemeral_file=True,
+            )
+        finally:
+            content = b""
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     @router.post("/text")
     def submit_text(payload: TextCapturePayload) -> dict[str, Any]:
@@ -154,6 +171,13 @@ def create_capture_router(
     @router.post("/notes")
     def create_note(payload: NoteCreatePayload) -> dict[str, Any]:
         return service.create_note(**payload.model_dump())
+
+    @router.patch("/notes/{note_id}")
+    def update_note(note_id: int, payload: NoteUpdatePayload) -> dict[str, Any]:
+        updated = service.update_note(note_id, **payload.model_dump())
+        if not updated:
+            raise HTTPException(status_code=404, detail="Không tìm thấy ghi chú.")
+        return updated
 
     @router.delete("/notes/{note_id}")
     def delete_note(note_id: int) -> dict[str, Any]:

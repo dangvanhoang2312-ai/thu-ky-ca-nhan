@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from modules.goals.service import GoalsService
@@ -15,6 +15,13 @@ class GoalPayload(BaseModel):
     description: str = ""
     priority: int = Field(default=3, ge=1, le=5)
     keywords: str = ""
+    scope: str = Field(default="day", pattern=r"^(day|week|month)$")
+
+
+class GoalUpdatePayload(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    priority: int | None = Field(default=None, ge=1, le=5)
+    scope: str | None = Field(default=None, pattern=r"^(day|week|month)$")
 
 
 class RoutinePayload(BaseModel):
@@ -49,8 +56,8 @@ def create_goals_router(service: GoalsService) -> APIRouter:
     router = APIRouter(prefix="/api/goals", tags=["goals"])
 
     @router.get("/context")
-    def get_context() -> dict[str, Any]:
-        return service.get_current_context()
+    def get_context(scope: str | None = Query(default=None, pattern=r"^(day|week|month)$")) -> dict[str, Any]:
+        return service.get_current_context(scope=scope)
 
     @router.post("/onboarding")
     def save_onboarding(payload: OnboardingBundlePayload) -> dict[str, Any]:
@@ -80,7 +87,15 @@ def create_goals_router(service: GoalsService) -> APIRouter:
             description=payload.description,
             priority=payload.priority,
             keywords=payload.keywords,
+            scope=payload.scope,
         )
+
+    @router.patch("/items/{goal_id}")
+    def update_goal(goal_id: int, payload: GoalUpdatePayload) -> dict[str, Any]:
+        updated = service.update_goal(goal_id, payload.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu.")
+        return updated
 
     @router.delete("/items/{goal_id}")
     def delete_goal(goal_id: int) -> dict[str, Any]:

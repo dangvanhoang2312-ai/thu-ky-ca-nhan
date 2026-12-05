@@ -52,6 +52,12 @@ const state = {
   scheduleById: {},
   undoStack: [],
   pendingDeleteFn: null,
+  scheduleScope: "day",
+  goalsByScope: { day: [], week: [], month: [] },
+  periodItemsById: {},
+  goalsById: {},
+  notesById: {},
+  quickEditTarget: null,
 };
 
 function priorityLabel(p) {
@@ -129,6 +135,18 @@ async function undoLastDeletion() {
         await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
       }
       await loadTimeline();
+    } else if (rec.kind === "goal") {
+      await api("/api/goals/items", {
+        method: "POST",
+        body: JSON.stringify({
+          title: rec.item.title,
+          priority: Math.max(1, Math.min(4, Number(rec.item.priority) || 3)),
+          scope: rec.item.scope || "day",
+          description: rec.item.description || "",
+        }),
+      });
+      await loadGoalsContext();
+      await reloadCurrentScheduleScope();
     } else if (rec.kind === "draft_goal") {
       state.draftGoals.splice(Math.min(rec.index, state.draftGoals.length), 0, rec.item);
       renderGoalsEditor();
@@ -301,8 +319,24 @@ function parseSpokenRoutine(text) {
 /* ==================== MODALS & RIGHT PANE ==================== */
 function openGoalsModal() { document.getElementById("goals-modal").classList.remove("hidden"); }
 function closeGoalsModal() { document.getElementById("goals-modal").classList.add("hidden"); }
-function openMorningModal() { document.getElementById("morning-modal")?.classList.remove("hidden"); }
-function closeMorningModal() { document.getElementById("morning-modal")?.classList.add("hidden"); }
+function openQuickEditModal(target) {
+  state.quickEditTarget = target;
+  document.getElementById("quick-edit-title").value = target.title || "";
+  const contentEl = document.getElementById("quick-edit-content");
+  if (target.type === "note") {
+    contentEl.classList.remove("hidden");
+    contentEl.value = target.content || target.summary || "";
+  } else {
+    contentEl.classList.add("hidden");
+    contentEl.value = "";
+  }
+  document.getElementById("quick-edit-modal")?.classList.remove("hidden");
+  setTimeout(() => document.getElementById("quick-edit-title").focus(), 30);
+}
+function closeQuickEditModal() {
+  state.quickEditTarget = null;
+  document.getElementById("quick-edit-modal")?.classList.add("hidden");
+}
 function openSettingsModal() {
   document.getElementById("current-pin-group").classList.toggle("hidden", !state.pinEnabled);
   document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
@@ -340,25 +374,39 @@ async function checkAuthAndBoot() {
 function setupModalsAndAuth() {
   document.getElementById("btn-open-goals").addEventListener("click", openGoalsModal);
   document.getElementById("close-goals-modal").addEventListener("click", closeGoalsModal);
-  const closeMorningBtn = document.getElementById("close-morning-modal");
-  if (closeMorningBtn) closeMorningBtn.addEventListener("click", closeMorningModal);
-  const morningForm = document.getElementById("morning-checkin-form");
-  if (morningForm) {
-    morningForm.addEventListener("submit", async (e) => {
+  const closeQuickEditBtn = document.getElementById("close-quick-edit-modal");
+  if (closeQuickEditBtn) closeQuickEditBtn.addEventListener("click", closeQuickEditModal);
+  const quickEditForm = document.getElementById("quick-edit-form");
+  if (quickEditForm) {
+    quickEditForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const target = state.quickEditTarget;
+      const newTitle = document.getElementById("quick-edit-title").value.trim();
+      if (!target || !newTitle) return;
       try {
-        const res = await api("/api/journal/morning", {
-          method: "POST",
-          body: JSON.stringify({
-            sleep_time: document.getElementById("morning-sleep-time").value,
-            wake_time: document.getElementById("morning-wake-time").value,
-            morning_summary: document.getElementById("morning-activity-summary").value,
-            target_date: getLocalDateStr(),
-          }),
-        });
-        closeMorningModal();
-        if (res.analytics) renderTimeAnalytics(res.analytics);
-        showBanner("Đã cập nhật giờ ngủ/sinh hoạt vào biểu đồ!");
+        if (target.type === "schedule") {
+          await api(`/api/scheduler/items/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: newTitle }),
+          });
+          await reloadCurrentScheduleScope();
+        } else if (target.type === "goal") {
+          await api(`/api/goals/items/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: newTitle }),
+          });
+          await loadGoalsContext();
+          await reloadCurrentScheduleScope();
+        } else if (target.type === "note") {
+          const newContent = document.getElementById("quick-edit-content").value.trim();
+          await api(`/api/capture/notes/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: newTitle, content: newContent || newTitle }),
+          });
+          await loadNotes();
+        }
+        closeQuickEditModal();
+        showBanner("Đã cập nhật!");
       } catch (err) {
         showBanner(err.message, true);
       }
@@ -454,12 +502,22 @@ function setupModalsAndAuth() {
 async function loadGoalsContext() {
   const ctx = await api("/api/goals/context");
   state.goalsContext = ctx;
+  state.goalsByScope = ctx.goals_by_scope || { day: ctx.goals || [], week: [], month: [] };
+  state.goalsById = {};
+  for (const g of ctx.goals || []) state.goalsById[g.id] = g;
   state.draftGoals = ctx.goals.map((g) => ({ ...g }));
   state.draftRoutines = ctx.fixed_routines.map((r) => ({ ...r }));
   state.draftFree = ctx.free_time_activities.map((f) => ({ ...f }));
   document.getElementById("onboarding-pill").classList.toggle("hidden", ctx.onboarding_completed);
   renderGoalsEditor();
+  renderDayGoalsStrip();
   if (!ctx.onboarding_completed) openGoalsModal();
+}
+
+function scopeBadgeLabel(scope) {
+  if (scope === "week") return "Tuần";
+  if (scope === "month") return "Tháng";
+  return "Ngày";
 }
 
 function renderGoalsEditor() {
@@ -468,7 +526,7 @@ function renderGoalsEditor() {
   const rows = [
     ...state.draftGoals.map(
       (g, idx) =>
-        `<div class="editor-row"><span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
+        `<div class="editor-row" data-ctx-type="draft_goal" data-ctx-id="${idx}"><span><strong>[${esc(priorityLabel(g.priority))} • ${scopeBadgeLabel(g.scope)}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
     ),
     ...state.draftRoutines.map(
       (r, idx) =>
@@ -817,13 +875,14 @@ function setupGoalsHandlers() {
     const transcript = (rawText || "").trim();
     if (!transcript) return;
     const chosenPrio = Number(document.getElementById("new-goal-prio")?.value || 3);
+    const chosenScope = document.getElementById("new-goal-scope")?.value || "day";
     try {
       const parsed = await api("/api/goals/voice-update", {
         method: "POST",
         body: JSON.stringify({ transcript, apply_immediately: false }),
       });
       for (const g of parsed.goals || []) {
-        state.draftGoals.push({ ...g, priority: chosenPrio !== 3 ? chosenPrio : g.priority });
+        state.draftGoals.push({ ...g, scope: chosenScope, priority: chosenPrio !== 3 ? chosenPrio : g.priority });
       }
       for (const r of parsed.fixed_routines || []) state.draftRoutines.push(r);
       for (const f of parsed.free_time_activities || []) state.draftFree.push(f);
@@ -897,7 +956,7 @@ function setupGoalsHandlers() {
   });
 }
 
-/* ==================== LEFT ANALYTICS COLUMN (DONUT + 24H RULER + CHECK-IN) ==================== */
+/* ==================== LEFT ANALYTICS COLUMN (8-8-8 DONUT + 24H RULER) ==================== */
 async function loadTimeAnalytics() {
   try {
     const data = await api(`/api/journal/time-analytics?target_date=${state.selectedDate}`);
@@ -911,15 +970,18 @@ function renderTimeAnalytics(data) {
   const badge = document.getElementById("analytics-now-badge");
   const liveClock = document.getElementById("ruler-live-clock");
   const usefulCenter = document.getElementById("donut-useful-pct");
+  const sleepInput = document.getElementById("sleep-hours-input");
   if (badge) badge.textContent = data.now_hhmm || "--:--";
   if (liveClock) liveClock.textContent = data.now_hhmm || "--:--";
-  if (usefulCenter) usefulCenter.textContent = `${pcts.useful_tasks ?? 60}%`;
+  if (usefulCenter) usefulCenter.textContent = `${data.work_hours ?? 0}h / 8h`;
+  if (sleepInput && document.activeElement !== sleepInput && data.sleep_hours !== undefined) {
+    sleepInput.value = data.sleep_hours;
+  }
 
   const groups = [
-    { key: "work", label: "Làm việc / Học", mins: data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
-    { key: "hygiene", label: "Vệ sinh & Sinh hoạt", mins: data.hygiene_minutes || 0, pct: pcts.hygiene || 0, color: "#a78bfa" },
-    { key: "free", label: "Rảnh / Giải trí", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
-    { key: "unused", label: "Chưa sử dụng", mins: data.unused_minutes || 0, pct: pcts.unused || 0, color: "#334155" },
+    { key: "work", label: "Học / Làm (8h)", mins: data.actual_work_minutes || data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
+    { key: "sleep", label: "Ngủ (8h)", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
+    { key: "free", label: "Sinh hoạt & Rảnh", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
   ];
 
   // SVG Donut (r=44, circumference = 2*pi*44 ≈ 276.46)
@@ -982,46 +1044,151 @@ function renderTimeAnalytics(data) {
   }
 }
 
-async function checkMorningAndCornerPrompts() {
-  try {
-    const today = getLocalDateStr();
-    const [morning, checkin] = await Promise.all([
-      api(`/api/journal/morning?target_date=${today}`),
-      api(`/api/journal/checkin-status?target_date=${today}`),
-    ]);
-    if (checkin.analytics) renderTimeAnalytics(checkin.analytics);
-
-    const card = document.getElementById("corner-checkin-card");
-    if (card) card.classList.toggle("hidden", Boolean(checkin.busy_deferred));
-
-    // Show Morning Greeting on first launch of the day (if onboarding modal isn't open)
-    const goalsModalOpen = !document.getElementById("goals-modal")?.classList.contains("hidden");
-    if (!morning.asked_today && !goalsModalOpen) {
-      openMorningModal();
-    }
-  } catch (_) {}
-}
-
-window.submitTimeCheckin = async (status) => {
+window.addQuickWorkMinutes = async (mins) => {
   try {
     const res = await api("/api/journal/checkin", {
       method: "POST",
-      body: JSON.stringify({ status, duration_minutes: 30, target_date: getLocalDateStr() }),
+      body: JSON.stringify({ status: "work", duration_minutes: Number(mins), target_date: state.selectedDate || getLocalDateStr() }),
     });
     if (res.analytics) renderTimeAnalytics(res.analytics);
-    const card = document.getElementById("corner-checkin-card");
-    if (status === "busy") {
-      if (card) card.classList.add("hidden");
-      showBanner("Đã ẩn khung hỏi — sẽ hỏi lại ở lần mở ứng dụng tiếp theo.");
-      return;
-    }
-    showBanner(status === "work" ? "Đã ghi nhận: Đang học / làm việc!" : "Đã ghi nhận: Đang rảnh / giải trí!");
+    showBanner(`Đã cộng +${mins}p vào thời gian Học / Làm!`);
   } catch (err) {
     showBanner(err.message, true);
   }
 };
 
-/* ==================== MIDDLE COLUMN: NEXT ACTION & TIMELINE ==================== */
+function setup888AnalyticsHandlers() {
+  const saveSleep = async () => {
+    const inp = document.getElementById("sleep-hours-input");
+    if (!inp) return;
+    const hours = Math.max(0, Math.min(16, Number(inp.value || 8)));
+    try {
+      const res = await api("/api/journal/sleep-hours", {
+        method: "POST",
+        body: JSON.stringify({ sleep_hours: hours, target_date: state.selectedDate || getLocalDateStr() }),
+      });
+      if (res.analytics) renderTimeAnalytics(res.analytics);
+      showBanner(`Đã cập nhật giờ ngủ: ${hours}h`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+  document.getElementById("btn-save-sleep")?.addEventListener("click", saveSleep);
+  document.getElementById("sleep-hours-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveSleep();
+    }
+  });
+}
+
+/* ==================== MIDDLE COLUMN: 3-SCOPE TABS, NEXT ACTION & TIMELINE ==================== */
+function renderDayGoalsStrip() {
+  const strip = document.getElementById("day-goals-strip");
+  if (!strip) return;
+  const dayGoals = state.goalsByScope?.day || [];
+  if (!dayGoals.length) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = dayGoals
+    .map(
+      (g) => `<span class="period-goal-chip" data-ctx-type="goal" data-ctx-id="${g.id}" title="Chuột phải để sửa nhanh">${svgIcon("target", true)} <strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span>`
+    )
+    .join("");
+}
+
+async function switchScheduleScope(scope) {
+  state.scheduleScope = scope;
+  document.querySelectorAll(".scope-tab").forEach((b) => b.classList.toggle("active", b.dataset.scope === scope));
+  const dayWrap = document.getElementById("day-view-wrap");
+  const periodWrap = document.getElementById("period-view-panel");
+  if (scope === "day") {
+    dayWrap?.classList.remove("hidden");
+    periodWrap?.classList.add("hidden");
+    await loadTimeline();
+  } else {
+    dayWrap?.classList.add("hidden");
+    periodWrap?.classList.remove("hidden");
+    await loadPeriodView(scope);
+  }
+}
+
+async function reloadCurrentScheduleScope() {
+  if (state.scheduleScope === "week" || state.scheduleScope === "month") {
+    await loadPeriodView(state.scheduleScope);
+    loadTimeAnalytics();
+  } else {
+    await loadTimeline();
+  }
+}
+
+async function loadPeriodView(scope) {
+  const data = await api(`/api/scheduler/period?scope=${scope}&target_date=${state.selectedDate}`);
+  document.getElementById("period-goals-heading").textContent =
+    scope === "week" ? `Mục tiêu tuần (${data.start_date} – ${data.end_date})` : `Mục tiêu tháng (${data.start_date.slice(0, 7)})`;
+  document.getElementById("period-tasks-heading").textContent =
+    scope === "week" ? "Việc cần làm trong tuần" : "Việc cần làm trong tháng";
+
+  const ptDate = document.getElementById("pt-date");
+  if (ptDate && !ptDate.value) ptDate.value = state.selectedDate || getLocalDateStr();
+
+  for (const g of data.goals || []) state.goalsById[g.id] = g;
+  state.periodItemsById = {};
+  for (const it of data.items || []) state.periodItemsById[it.id] = it;
+
+  const pgList = document.getElementById("period-goals-list");
+  pgList.innerHTML = (data.goals || []).length
+    ? data.goals
+        .map(
+          (g) => `
+          <div class="editor-row" data-ctx-type="goal" data-ctx-id="${g.id}">
+            <span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span>
+            <button class="btn-icon" onclick="deleteGoalItem(${g.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
+          </div>`
+        )
+        .join("")
+    : `<div class="empty-state">Chưa có mục tiêu ${scope === "week" ? "tuần này" : "tháng này"}.</div>`;
+
+  const ptList = document.getElementById("period-tasks-list");
+  ptList.innerHTML = (data.items || []).length
+    ? data.items
+        .map((it) => {
+          const isDone = it.status === "done";
+          const nextStatus = isDone ? "pending" : "done";
+          const timeStr = it.start_time ? `${it.start_time} - ${it.end_time || ""}` : "Linh hoạt";
+          return `
+            <div class="tl-item ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}">
+              <div class="tl-body">
+                <div class="tl-title">${esc(it.title)}</div>
+                <div class="tl-sub"><span class="tl-est-time">${esc(it.target_date)} • ${esc(timeStr)}</span><span>[${esc(priorityLabel(it.priority))}]</span></div>
+              </div>
+              <div class="tl-actions">
+                <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${it.id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
+                <button class="btn-icon" onclick="deleteScheduleItem(${it.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
+              </div>
+            </div>`;
+        })
+        .join("")
+    : `<div class="empty-state">Chưa có việc nào trong khung thời gian này.</div>`;
+
+  const s = data.stats || {};
+  document.getElementById("mini-stats").textContent = `${s.done_tasks || 0}/${s.total_tasks || 0} xong`;
+}
+
+window.deleteGoalItem = (id, btnEl) => {
+  const g = state.goalsById[id] ? { ...state.goalsById[id] } : null;
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/goals/items/${id}`, { method: "DELETE" });
+    if (g) pushUndoRecord({ kind: "goal", item: g, label: g.title });
+    await loadGoalsContext();
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã xóa mục tiêu "${g?.title || ""}" • Nhấn Ctrl+Z để khôi phục.`);
+  });
+};
+
 async function loadTimeline() {
   const data = await api(`/api/scheduler/timeline?target_date=${state.selectedDate}`);
   state.scheduleById = {};
@@ -1111,7 +1278,7 @@ function renderTimeline(blocks) {
       }
 
       return `
-        <div class="tl-item cg-${esc(b.color_group)} ${isDone ? "is-done" : ""}">
+        <div class="tl-item cg-${esc(b.color_group)} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
             <div class="tl-sub">${subParts.join("")}</div>
@@ -1134,7 +1301,7 @@ function renderUntimed(items) {
   el.innerHTML = items
     .map(
       (i) => `
-      <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
+      <div class="editor-row ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
           <div><strong>[${esc(priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
           <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
@@ -1151,20 +1318,22 @@ function renderUntimed(items) {
 window.openGoalsModal = openGoalsModal;
 window.markItemDone = async (id, status) => {
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
-  await loadTimeline();
+  await reloadCurrentScheduleScope();
 };
 window.changeItemPriority = async (id, priority) => {
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ priority: Number(priority) }) });
-  await loadTimeline();
+  await reloadCurrentScheduleScope();
 };
 window.deleteScheduleItem = (id, btnEl) => {
-  const snapshot = state.scheduleById[id] ? { ...state.scheduleById[id] } : null;
+  const snapshot = state.scheduleById[id]
+    ? { ...state.scheduleById[id] }
+    : (state.periodItemsById[id] ? { ...state.periodItemsById[id] } : null);
   requestConfirmDelete(btnEl, async () => {
     await api(`/api/scheduler/items/${id}`, { method: "DELETE" });
     if (snapshot) {
       pushUndoRecord({ kind: "schedule", item: snapshot, label: snapshot.title });
     }
-    await loadTimeline();
+    await reloadCurrentScheduleScope();
     showBanner(`Đã xóa "${snapshot?.title || "mục lịch"}" • Nhấn Ctrl+Z để khôi phục.`);
   });
 };
@@ -1181,14 +1350,56 @@ function setupTimelineHandlers() {
   const dateInput = document.getElementById("timeline-date");
   setTimelineDateToToday(false);
 
+  document.querySelectorAll(".scope-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchScheduleScope(btn.dataset.scope));
+  });
+
   dateInput.addEventListener("change", () => {
     state.selectedDate = dateInput.value || getLocalDateStr();
     updateTodayButtonVisibility();
-    loadTimeline();
+    reloadCurrentScheduleScope();
   });
 
   document.getElementById("btn-today-date").addEventListener("click", () => {
     setTimelineDateToToday(true);
+    reloadCurrentScheduleScope();
+  });
+
+  document.getElementById("period-goal-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("pg-title").value.trim();
+    if (!title) return;
+    await api("/api/goals/items", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        priority: Number(document.getElementById("pg-prio").value || 3),
+        scope: state.scheduleScope === "month" ? "month" : "week",
+      }),
+    });
+    document.getElementById("pg-title").value = "";
+    await loadGoalsContext();
+    await loadPeriodView(state.scheduleScope);
+    showBanner("Đã thêm mục tiêu!");
+  });
+
+  document.getElementById("period-task-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("pt-title").value.trim();
+    const targetDate = document.getElementById("pt-date").value || state.selectedDate;
+    if (!title) return;
+    await api("/api/scheduler/items", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        target_date: targetDate,
+        item_type: "task",
+        priority: 3,
+      }),
+    });
+    document.getElementById("pt-title").value = "";
+    await loadPeriodView(state.scheduleScope);
+    showBanner("Đã thêm công việc!");
   });
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
@@ -1277,14 +1488,13 @@ function renderSummaryDetail(s) {
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
       <div class="kpi-box"><div class="kpi-val">${s.completed_count}</div><div class="kpi-lbl">Đã hoàn thành</div></div>
-      <div class="kpi-box"><div class="kpi-val">${pcts.useful_tasks ?? 60}%</div><div class="kpi-lbl">Việc có ích (Học/Làm)</div></div>
-      <div class="kpi-box"><div class="kpi-val">${pcts.leisure_tasks ?? 40}%</div><div class="kpi-lbl">Giải trí / Rảnh</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Đạt chuẩn 8h Làm</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.useful_tasks ?? 0}%</div><div class="kpi-lbl">Việc có ích</div></div>
     </div>
     <div class="pct-summary-grid">
-      <div class="pct-chip"><span>Làm việc / Học</span><strong>${pcts.work ?? 0}%</strong></div>
-      <div class="pct-chip"><span>Vệ sinh &amp; Sinh hoạt</span><strong>${pcts.hygiene ?? 0}%</strong></div>
-      <div class="pct-chip"><span>Rảnh / Giải trí</span><strong>${pcts.free ?? 0}%</strong></div>
-      <div class="pct-chip"><span>Chưa sử dụng</span><strong>${pcts.unused ?? 0}%</strong></div>
+      <div class="pct-chip"><span>Học / Làm (8h)</span><strong>${pcts.work ?? 0}%</strong></div>
+      <div class="pct-chip"><span>Ngủ (8h)</span><strong>${pcts.sleep ?? pcts.hygiene ?? 33.3}%</strong></div>
+      <div class="pct-chip"><span>Sinh hoạt &amp; Rảnh</span><strong>${pcts.free ?? 0}%</strong></div>
       ${typeChips}
     </div>
     <div class="summary-text-pre">${esc(s.summary_text)}</div>
@@ -2117,6 +2327,8 @@ function setupGeminiHandlers() {
 /* ==================== NOTES ==================== */
 async function loadNotes() {
   state.notes = await api("/api/capture/notes");
+  state.notesById = {};
+  for (const n of state.notes) state.notesById[n.id] = n;
   document.getElementById("notes-count").textContent = state.notes.length;
   renderNotes();
 }
@@ -2132,7 +2344,7 @@ function renderNotes() {
   el.innerHTML = filtered
     .map(
       (n) => `
-    <div class="note-card">
+    <div class="note-card" data-ctx-type="note" data-ctx-id="${n.id}">
       <div class="section-row">
         <strong>${esc(n.title)}</strong>
         <button class="btn-icon" onclick="deleteNote(${n.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
@@ -2177,22 +2389,143 @@ function setupNotesHandlers() {
   document.getElementById("notes-search").addEventListener("input", renderNotes);
 }
 
-/* ==================== BOOTSTRAP ==================== */
+/* ==================== RIGHT-CLICK CONTEXT MENU & BOOTSTRAP ==================== */
+function shiftIsoDate(isoStr, deltaDays) {
+  const [y, m, d] = (isoStr || getLocalDateStr()).split("-").map(Number);
+  const dt = new Date(y, m - 1, d + deltaDays);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+function closeContextMenu() {
+  document.getElementById("ctx-menu")?.classList.add("hidden");
+}
+
+function setupRightClickContextMenu() {
+  const menu = document.getElementById("ctx-menu");
+  if (!menu) return;
+
+  document.addEventListener("contextmenu", (e) => {
+    const card = e.target.closest?.("[data-ctx-type]");
+    if (!card) {
+      closeContextMenu();
+      return;
+    }
+    e.preventDefault();
+    const type = card.dataset.ctxType;
+    const rawId = card.dataset.ctxId;
+    const id = Number(rawId);
+
+    let item = null;
+    if (type === "schedule") item = state.scheduleById[id] || state.periodItemsById[id];
+    else if (type === "goal") item = state.goalsById[id];
+    else if (type === "note") item = state.notesById[id];
+    else if (type === "draft_goal") item = state.draftGoals[id];
+    if (!item) return;
+
+    window.__ctxCurrent = { type, id, item, card };
+    const isDone = item.status === "done";
+    const curPrio = Math.max(1, Math.min(4, Number(item.priority) || 3));
+    const parts = [];
+
+    if (type === "schedule") {
+      parts.push(
+        `<button type="button" class="ctx-menu-item" onclick="handleCtxAction('toggle_done')">${isDone ? "Đánh dấu chưa xong" : "Đánh dấu hoàn thành"}</button>`
+      );
+    }
+    if (type === "schedule" || type === "goal" || type === "note") {
+      parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('edit')">Sửa nhanh</button>`);
+    }
+    if (type === "schedule" || type === "goal") {
+      parts.push(
+        `<div class="ctx-prio-row">${[1, 2, 3, 4]
+          .map((p) => `<button type="button" class="ctx-prio-btn ${curPrio === p ? "active" : ""}" onclick="handleCtxAction('prio', ${p})">Mức ${p}</button>`)
+          .join("")}</div>`
+      );
+    }
+    if (type === "schedule") {
+      parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('move_tomorrow')">Chuyển sang ngày mai</button>`);
+      parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('move_next_week')">Chuyển sang tuần sau</button>`);
+    } else if (type === "goal") {
+      parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('goal_week')">Chuyển sang Tuần này</button>`);
+      parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('goal_month')">Chuyển sang Tháng này</button>`);
+    }
+    parts.push(`<button type="button" class="ctx-menu-item danger" onclick="handleCtxAction('delete')">Xóa</button>`);
+
+    menu.innerHTML = parts.join("");
+    menu.classList.remove("hidden");
+    const mw = menu.offsetWidth || 220;
+    const mh = menu.offsetHeight || 180;
+    const x = Math.min(e.clientX, window.innerWidth - mw - 10);
+    const y = Math.min(e.clientY, window.innerHeight - mh - 10);
+    menu.style.left = `${Math.max(8, x)}px`;
+    menu.style.top = `${Math.max(8, y)}px`;
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!menu.classList.contains("hidden") && !menu.contains(e.target)) closeContextMenu();
+  });
+
+  window.handleCtxAction = async (action, val = null) => {
+    const ctx = window.__ctxCurrent;
+    closeContextMenu();
+    if (!ctx) return;
+    const { type, id, item, card } = ctx;
+    try {
+      if (action === "toggle_done" && type === "schedule") {
+        await window.markItemDone(id, item.status === "done" ? "pending" : "done");
+      } else if (action === "edit") {
+        openQuickEditModal({ type, id, title: item.title, content: item.content, summary: item.summary });
+      } else if (action === "prio") {
+        if (type === "schedule") await window.changeItemPriority(id, val);
+        else if (type === "goal") {
+          await api(`/api/goals/items/${id}`, { method: "PATCH", body: JSON.stringify({ priority: Number(val) }) });
+          await loadGoalsContext();
+          await reloadCurrentScheduleScope();
+        }
+      } else if (action === "move_tomorrow" && type === "schedule") {
+        const nextDate = shiftIsoDate(item.target_date || state.selectedDate, 1);
+        await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ target_date: nextDate }) });
+        await reloadCurrentScheduleScope();
+        showBanner(`Đã chuyển sang ngày mai (${nextDate})`);
+      } else if (action === "move_next_week" && type === "schedule") {
+        const nextWeek = shiftIsoDate(item.target_date || state.selectedDate, 7);
+        await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ target_date: nextWeek }) });
+        await reloadCurrentScheduleScope();
+        showBanner(`Đã chuyển sang tuần sau (${nextWeek})`);
+      } else if (action === "goal_week" || action === "goal_month") {
+        const sc = action === "goal_week" ? "week" : "month";
+        await api(`/api/goals/items/${id}`, { method: "PATCH", body: JSON.stringify({ scope: sc }) });
+        await loadGoalsContext();
+        await reloadCurrentScheduleScope();
+        showBanner(`Đã chuyển mục tiêu sang ${sc === "week" ? "Tuần này" : "Tháng này"}`);
+      } else if (action === "delete") {
+        if (type === "schedule") window.deleteScheduleItem(id, card);
+        else if (type === "goal") window.deleteGoalItem(id, card);
+        else if (type === "note") window.deleteNote(id, card);
+        else if (type === "draft_goal") window.removeDraftGoal(id, card);
+      }
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+}
+
 async function loadAllInitialData() {
   syncDateIfMidnightPassed();
   await loadGoalsContext();
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadQACategories(), loadNotes(), loadGeminiConfig()]);
-  await checkMorningAndCornerPrompts();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
   setupGoalsHandlers();
+  setup888AnalyticsHandlers();
   setupTimelineHandlers();
   setupQuickActionBar();
   setupQAHandlers();
   setupGeminiHandlers();
   setupNotesHandlers();
+  setupRightClickContextMenu();
 
   document.getElementById("btn-confirm-delete-yes").addEventListener("click", async () => {
     const fn = state.pendingDeleteFn;
@@ -2216,6 +2549,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.addEventListener("keydown", async (e) => {
     if (e.key === "Escape") {
       closeDeletePopover();
+      closeContextMenu();
+      closeQuickEditModal();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {

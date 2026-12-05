@@ -45,6 +45,13 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
     def get_timeline(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
         return service.build_daily_timeline(target_date_str=target_date)
 
+    @router.get("/period")
+    def get_period_view(
+        scope: str = Query(default="week", pattern=r"^(week|month)$"),
+        target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    ) -> dict[str, Any]:
+        return service.build_period_view(scope=scope, target_date_str=target_date)
+
     @router.get("/items")
     def list_items(target_date: str | None = None, include_done: bool = True) -> list[dict[str, Any]]:
         return service.list_items(target_date=target_date, include_done=include_done)

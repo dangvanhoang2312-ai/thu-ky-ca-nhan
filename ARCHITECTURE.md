@@ -22,7 +22,6 @@
 local-personal-assistant/
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
 ├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
-├── TroLyLichTrinh.lnk          # Shortcut Windows gắn icon assets/icon.ico
 ├── ThuKyCuaHoang.lnk           # Shortcut Windows "Thư ký của Hoàng" gắn icon assets/icon.ico
 ├── requirements.txt            # Danh sách thư viện Python
 ├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
@@ -35,7 +34,7 @@ local-personal-assistant/
 │   └── icon.ico
 ├── core/
 │   ├── __init__.py
-│   ├── config.py               # Cấu hình bảo mật 127.0.0.1, đường dẫn local, hằng số
+│   ├── cleanup.py              # Dọn rác định kỳ (>3 ngày file tạm/log, >1 ngày dữ liệu cũ sau nâng cấp)
 │   ├── database.py             # Quản lý SQLite, schema, migrations & kết nối an toàn
 │   ├── security.py             # Mã hóa PIN (PBKDF2), session token (HMAC), IP guard middleware
 │   ├── plugin_manager.py       # BaseModule interface & ModuleRegistry
@@ -58,9 +57,8 @@ local-personal-assistant/
 │   │   ├── __init__.py
 │   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách văn bản
 │   │   ├── gemini_client.py    # Lưu API Key cục bộ (gitignored), 404 fallback & GeminiVisionAnalyzer
-│   │   ├── analyzer.py         # Cơ chế tự suy luận ngữ cảnh + fallback an toàn về local OCR
-│   │   ├── desktop_capture.py  # Tiện ích desktop hỗ trợ nền (tắt phím tắt vùng trên bản tối giản)
-│   │   └── router.py           # API /api/capture/* & /api/capture/gemini-config
+│   │   ├── analyzer.py         # Cơ chế tự suy luận ngữ cảnh, cô đặc ghi chú & fallback an toàn về local OCR
+│   │   └── router.py           # API /api/capture/* (xóa ảnh tạm ngay lập tức) & /api/capture/gemini-config
 │   ├── qa/                     # Module 5: Hỏi nhanh tra Google/Web (kèm ảnh, tự chẩn đoán lỗi) & phân loại bản chất
 │   │   ├── __init__.py         # QAService, /api/qa/* (ask, ask-with-image, image) & QAModule
 │   │   ├── search_client.py    # Google Search Grounding (Gemini + inlineData) + Direct Web Search + OCR fallback

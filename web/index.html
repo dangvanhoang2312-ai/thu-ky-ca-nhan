@@ -44,6 +44,11 @@
 
       <div class="goals-voice-bar">
         <input type="text" id="goals-voice-input" placeholder="Nhập hoặc nói mục tiêu &amp; khung giờ cố định (VD: 'Ôn Giải tích, tập thể dục từ 17h30 đến 18h30')..." />
+        <select id="new-goal-scope" title="Khung thời gian">
+          <option value="day" selected>Hôm nay</option>
+          <option value="week">Tuần này</option>
+          <option value="month">Tháng này</option>
+        </select>
         <select id="new-goal-prio" title="Mức ưu tiên">
           <option value="4">Ưu tiên mức 4</option>
           <option value="3" selected>Ưu tiên mức 3</option>
@@ -191,32 +196,19 @@
     </div>
   </div>
 
-  <!-- Morning Greeting Modal (First Open of Day) -->
-  <div id="morning-modal" class="overlay hidden">
+  <!-- Quick Edit Modal (Triggered from Right-Click Context Menu) -->
+  <div id="quick-edit-modal" class="overlay hidden">
     <div class="modal-card modal-sm">
       <div class="modal-header">
-        <div>
-          <h3 class="icon-heading">
-            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-            <span>Chào buổi sáng!</span>
-          </h3>
-          <p class="muted">Tối qua bạn ngủ lúc mấy giờ, sáng dậy mấy giờ và đã làm gì?</p>
-        </div>
-        <button type="button" class="btn-icon" id="close-morning-modal" aria-label="Đóng">
+        <h3>Sửa nhanh</h3>
+        <button type="button" class="btn-icon" id="close-quick-edit-modal" aria-label="Đóng">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
         </button>
       </div>
-      <form id="morning-checkin-form" class="stack-form">
-        <div class="settings-row">
-          <label class="muted-xs" for="morning-sleep-time">Tối qua ngủ lúc:</label>
-          <input type="time" id="morning-sleep-time" value="23:30" required />
-        </div>
-        <div class="settings-row">
-          <label class="muted-xs" for="morning-wake-time">Sáng nay dậy lúc:</label>
-          <input type="time" id="morning-wake-time" value="07:00" required />
-        </div>
-        <input type="text" id="morning-activity-summary" placeholder="VD: Vệ sinh cá nhân, ăn sáng, đọc tin..." />
-        <button type="submit" class="btn btn-primary btn-block">Cập nhật biểu đồ</button>
+      <form id="quick-edit-form" class="stack-form">
+        <input type="text" id="quick-edit-title" placeholder="Tiêu đề..." required />
+        <textarea id="quick-edit-content" rows="3" class="hidden" placeholder="Nội dung..."></textarea>
+        <button type="submit" class="btn btn-primary btn-block">Lưu thay đổi</button>
       </form>
     </div>
   </div>
@@ -297,12 +289,27 @@
           <div class="donut-wrap">
             <svg id="time-donut-svg" viewBox="0 0 120 120" class="time-donut-svg"></svg>
             <div class="donut-center">
-              <strong id="donut-useful-pct">60%</strong>
-              <span>Có ích</span>
+              <strong id="donut-useful-pct">0h / 8h</strong>
+              <span>Học/Làm</span>
             </div>
           </div>
 
           <div id="time-donut-legend" class="donut-legend"></div>
+
+          <div class="perf-888-bar">
+            <div class="sleep-input-row">
+              <label class="muted-xs" for="sleep-hours-input">Giờ ngủ:</label>
+              <input type="number" id="sleep-hours-input" value="8" min="0" max="16" step="0.5" />
+              <span class="muted-xs">h</span>
+              <button type="button" id="btn-save-sleep" class="btn btn-secondary btn-sm">Lưu</button>
+            </div>
+            <div class="quick-work-row">
+              <span class="muted-xs">Học/Làm:</span>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="addQuickWorkMinutes(30)">+30p</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="addQuickWorkMinutes(60)">+60p</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="addQuickWorkMinutes(90)">+90p</button>
+            </div>
+          </div>
 
           <div class="ruler-section">
             <div class="ruler-header">
@@ -333,14 +340,16 @@
         <!-- Conflicts Banner -->
         <div id="conflicts-box" class="alert-danger hidden"></div>
 
-        <!-- Timeline & Free Time Card -->
+        <!-- Timeline & Period View Card -->
         <div class="panel timeline-panel">
           <div class="panel-head">
-            <div class="panel-title-group">
-              <h3>Lịch trình &amp; Tiến trình ngày</h3>
-              <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
+            <div class="scope-tabs" id="schedule-scope-tabs">
+              <button type="button" class="scope-tab active" data-scope="day">Hôm nay</button>
+              <button type="button" class="scope-tab" data-scope="week">Tuần này</button>
+              <button type="button" class="scope-tab" data-scope="month">Tháng này</button>
             </div>
             <div class="panel-head-right">
+              <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
               <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
               <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
               <button id="btn-daily-summary" class="btn btn-secondary btn-sm btn-ico" title="Tổng kết tiến trình và lưu lịch sử cuối ngày">
@@ -350,32 +359,67 @@
             </div>
           </div>
 
-          <div class="legend">
-            <span><i class="dot dot-fixed"></i>Cố định</span>
-            <span><i class="dot dot-deadline"></i>Deadline</span>
-            <span><i class="dot dot-task"></i>Việc</span>
-            <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
+          <div id="day-view-wrap" class="day-view-wrap">
+            <div id="day-goals-strip" class="period-goals-strip hidden"></div>
+
+            <div class="legend">
+              <span><i class="dot dot-fixed"></i>Cố định</span>
+              <span><i class="dot dot-deadline"></i>Deadline</span>
+              <span><i class="dot dot-task"></i>Việc</span>
+              <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
+            </div>
+
+            <div id="timeline-list" class="timeline-list"></div>
+
+            <!-- Compact Inline Task Adder -->
+            <form id="quick-task-form" class="inline-task-form">
+              <input type="text" id="qt-title" placeholder="+ Thêm việc nhanh..." required />
+              <input type="time" id="qt-start" title="Bắt đầu" />
+              <input type="time" id="qt-end" title="Kết thúc" />
+              <select id="qt-type">
+                <option value="task">Việc</option>
+                <option value="deadline">Deadline</option>
+                <option value="exam">Thi</option>
+                <option value="fixed_class">Cố định</option>
+              </select>
+              <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
+            </form>
+
+            <div id="untimed-section" class="untimed-section hidden">
+              <div class="untimed-label">Việc chưa gán giờ</div>
+              <div id="untimed-list" class="untimed-list"></div>
+            </div>
           </div>
 
-          <div id="timeline-list" class="timeline-list"></div>
+          <div id="period-view-panel" class="period-view-panel hidden">
+            <div class="period-block">
+              <div class="section-row">
+                <strong id="period-goals-heading">Mục tiêu khung thời gian</strong>
+              </div>
+              <form id="period-goal-form" class="inline-task-form" style="border-top:none;padding-top:0;">
+                <input type="text" id="pg-title" placeholder="+ Thêm mục tiêu cho giai đoạn này..." required />
+                <select id="pg-prio">
+                  <option value="4">Ưu tiên mức 4</option>
+                  <option value="3" selected>Ưu tiên mức 3</option>
+                  <option value="2">Ưu tiên mức 2</option>
+                  <option value="1">Ưu tiên mức 1</option>
+                </select>
+                <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
+              </form>
+              <div id="period-goals-list" class="period-list"></div>
+            </div>
 
-          <!-- Compact Inline Task Adder -->
-          <form id="quick-task-form" class="inline-task-form">
-            <input type="text" id="qt-title" placeholder="+ Thêm việc nhanh..." required />
-            <input type="time" id="qt-start" title="Bắt đầu" />
-            <input type="time" id="qt-end" title="Kết thúc" />
-            <select id="qt-type">
-              <option value="task">Việc</option>
-              <option value="deadline">Deadline</option>
-              <option value="exam">Thi</option>
-              <option value="fixed_class">Cố định</option>
-            </select>
-            <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
-          </form>
-
-          <div id="untimed-section" class="untimed-section hidden">
-            <div class="untimed-label">Việc chưa gán giờ</div>
-            <div id="untimed-list" class="untimed-list"></div>
+            <div class="period-block">
+              <div class="section-row">
+                <strong id="period-tasks-heading">Danh sách việc cần làm</strong>
+              </div>
+              <form id="period-task-form" class="inline-task-form" style="border-top:none;padding-top:0;">
+                <input type="text" id="pt-title" placeholder="+ Thêm việc dự kiến..." required />
+                <input type="date" id="pt-date" class="date-pill" required />
+                <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
+              </form>
+              <div id="period-tasks-list" class="timeline-list"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -436,17 +480,10 @@
         </div>
       </aside>
     </main>
-
-    <!-- Corner Status Check-in Card -->
-    <div id="corner-checkin-card" class="corner-checkin hidden">
-      <div class="corner-checkin-q">Bạn đang làm gì với thời gian hiện tại?</div>
-      <div class="corner-checkin-btns">
-        <button type="button" class="btn btn-primary btn-sm" onclick="submitTimeCheckin('work')">Tôi đang học / làm việc</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="submitTimeCheckin('free')">Tôi đang rảnh / giải trí</button>
-        <button type="button" class="btn btn-ghost btn-sm" onclick="submitTimeCheckin('busy')">Tôi đang bận (Hỏi lại sau)</button>
-      </div>
-    </div>
   </div>
+
+  <!-- Right-Click Context Menu -->
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
 
   <div id="delete-confirm-popover" class="delete-popover hidden" role="dialog" aria-live="polite">
     <div class="delete-popover-msg">Bạn có thực sự muốn hủy cái này không?</div>

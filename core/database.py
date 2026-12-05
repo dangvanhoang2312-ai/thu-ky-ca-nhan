@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS goals (
     description TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
     keywords TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'day',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -213,6 +214,9 @@ class DatabaseManager:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(qa_items)").fetchall()}
             if "image_path" not in cols:
                 conn.execute("ALTER TABLE qa_items ADD COLUMN image_path TEXT NOT NULL DEFAULT ''")
+            goal_cols = {r["name"] for r in conn.execute("PRAGMA table_info(goals)").fetchall()}
+            if "scope" not in goal_cols:
+                conn.execute("ALTER TABLE goals ADD COLUMN scope TEXT NOT NULL DEFAULT 'day'")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Fetch a single setting value by key."""

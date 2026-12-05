@@ -489,14 +489,11 @@ def test_quick_qa_web_search_and_semantic_domain_classification(client_and_ctx):
 
 
 def test_desktop_capture_non_blocking_controls(client_and_ctx):
-    _client, ctx, _tmp = client_and_ctx
-    desktop = ctx.get_service("desktop_capture")
-    assert desktop is not None
-    # Verify cancel_active_capture is safe when no overlay is open and trigger debounce works
-    assert desktop.cancel_active_capture() is False
-    desktop._cancel_active_overlay = lambda: None
-    assert desktop.cancel_active_capture() is True
-    desktop._cancel_active_overlay = None
+    client, _ctx, _tmp = client_and_ctx
+    assert client.get("/api/health").status_code == 200
+    # Legacy desktop_capture module was removed cleanly; trigger-region returns 503 safely
+    res = client.post("/api/capture/trigger-region")
+    assert res.status_code == 503
 
 
 def test_daily_progress_logging_and_end_of_day_summary(client_and_ctx):
@@ -607,7 +604,9 @@ def test_quick_qa_with_image_and_error_diagnostics(client_and_ctx):
     assert body["ok"] is True
     assert body["has_image"] is True
     assert "x = 4" in body["answer"]
-    assert client.get(body["image_url"]).status_code == 200
+    # Original image must be deleted immediately and never persisted on disk
+    assert body["image_url"] is None
+    assert list((tmp / "captures").rglob("*.png")) == []
 
     # 2. Simulate Gemini 401 invalid API key -> must return structured diagnostics & recovery actions
     qa_svc.search_client.transport = httpx.MockTransport(lambda _r: httpx.Response(401, text="API key not valid"))
@@ -725,7 +724,8 @@ def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
     assert "webview.start(func=_on_started, icon=icon_arg)" in main_src
     assert "CoreWebView2PermissionKind.Microphone" in main_src
     assert (root_dir / "assets" / "icon.ico").exists()
-    assert (root_dir / "TroLyLichTrinh.lnk").exists()
+    assert not (root_dir / "TroLyLichTrinh.lnk").exists()
+    assert not (root_dir / "modules" / "capture" / "desktop_capture.py").exists()
     assert (root_dir / "ThuKyCuaHoang.lnk").exists()
 
 
@@ -1016,7 +1016,7 @@ def test_intent_classification_and_simplified_goals_modal(client_and_ctx):
 
 
 def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(client_and_ctx):
-    client, ctx, _tmp = client_and_ctx
+    client, ctx, tmp = client_and_ctx
     voice_svc = ctx.get_service("voice")
     journal_svc = ctx.get_service("journal")
 
@@ -1045,57 +1045,87 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     ).json()
     assert note_res["summary"] == "Dòng 1: API local | Dòng 2: SQLite nhanh"
 
-    # 3. Morning check-in first open of day -> updates hygiene/sleep analytics
-    m0 = client.get("/api/journal/morning?target_date=2026-12-05").json()
-    assert m0["asked_today"] is False
-    m_save = client.post(
-        "/api/journal/morning",
-        json={"sleep_time": "23:30", "wake_time": "07:00", "morning_summary": "Vệ sinh cá nhân, ăn sáng", "target_date": "2026-12-05"},
-    )
-    assert m_save.status_code == 200
-    assert client.get("/api/journal/morning?target_date=2026-12-05").json()["asked_today"] is True
+    # 3. Ephemeral upload & condensed notes never keep pasted image files on disk
+    pasted_img = create_mock_capture_image(tmp / "src_clip.png", ["Ghi nhớ: Họp sprint lúc 9h"])
+    with pasted_img.open("rb") as f:
+        up_res = client.post("/api/capture/upload", files={"file": ("clipboard.png", f, "image/png")}, data={"user_prompt": "lưu ghi chú"})
+    assert up_res.status_code == 200
+    assert list((tmp / "captures").rglob("*.png")) == []
 
-    # 4. 60/40 unknown gap rule & 1440-minute invariant
-    # Between 07:45 and 12:45 (5h = 300m untracked) on 2026-12-05 at 12:45 -> 60% = 180m work, 40% = 120m free
-    analytics = journal_svc.compute_daily_time_analytics(
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 12, 45),
-    )
-    assert analytics["unknown_elapsed_minutes"] == 300
-    assert analytics["inferred_work_minutes"] == 180
-    assert analytics["inferred_free_minutes"] == 120
-    assert (
-        analytics["work_minutes"]
-        + analytics["hygiene_minutes"]
-        + analytics["free_minutes"]
-        + analytics["unused_minutes"]
-    ) == 1440
+    # 4. 8-8-8 analytics (default 8h sleep - 8h work - 8h free, sleep input, +30/+60/+90p, completed task)
+    s_res = client.post("/api/journal/sleep-hours", json={"sleep_hours": 7.5, "target_date": "2026-12-05"}).json()
+    assert s_res["sleep_hours"] == 7.5
+    assert s_res["analytics"]["sleep_minutes"] == 450
+    assert s_res["analytics"]["work_minutes"] == 0
+    assert s_res["analytics"]["free_minutes"] == 1440 - 450
 
-    # 5. Corner check-in: work/free updates analytics; busy hides within current launch & reappears on next launch
-    ck_work = client.post("/api/journal/checkin", json={"status": "work", "target_date": "2026-12-05"}).json()
-    assert ck_work["ok"] is True and ck_work["busy_deferred"] is False
-    ck_busy = client.post("/api/journal/checkin", json={"status": "busy", "target_date": "2026-12-05"}).json()
-    assert ck_busy["busy_deferred"] is True
-    assert client.get("/api/journal/checkin-status?target_date=2026-12-05").json()["busy_deferred"] is True
-    # Simulate restart (new boot_nonce on SecurityManager) -> busy prompt asks again
-    ctx.security.boot_nonce = "next-launch-nonce"
-    assert client.get("/api/journal/checkin-status?target_date=2026-12-05").json()["busy_deferred"] is False
+    w_res = client.post("/api/journal/checkin", json={"status": "work", "duration_minutes": 60, "target_date": "2026-12-05"}).json()
+    assert w_res["analytics"]["quick_work_minutes"] == 60
+    assert w_res["analytics"]["work_minutes"] == 60
 
-    # 6. End-of-day percentage summary
-    client.post(
+    task_res = client.post(
         "/api/scheduler/items",
         json={"title": "Học môn Khai thác đội tàu", "target_date": "2026-12-05", "start_time": "14:00", "end_time": "16:00", "item_type": "task", "priority": 4},
-    )
+    ).json()
+    # Tick completed -> automatically adds 120m to work_minutes (60 + 120 = 180m)
+    client.patch(f"/api/scheduler/items/{task_res['id']}", json={"status": "done"})
+    a888 = journal_svc.compute_daily_time_analytics(target_date="2026-12-05")
+    assert a888["model"] == "8-8-8"
+    assert a888["sleep_minutes"] == 450
+    assert a888["completed_task_minutes"] == 120
+    assert a888["work_minutes"] == 180
+    assert a888["free_minutes"] == 1440 - 450 - 180
+
+    # 5. Today / Week / Month views + Goals scope + Right-click quick edit APIs
+    client.post("/api/goals/items", json={"title": "Mục tiêu tuần: Xong đồ án", "priority": 4, "scope": "week"})
+    client.post("/api/goals/items", json={"title": "Mục tiêu tháng: Đạt IELTS", "priority": 3, "scope": "month"})
+    wk = client.get("/api/scheduler/period?scope=week&target_date=2026-12-05").json()
+    assert len(wk["goals"]) == 1 and "tuần" in wk["goals"][0]["title"]
+    assert len(wk["items"]) >= 1
+    mo = client.get("/api/scheduler/period?scope=month&target_date=2026-12-05").json()
+    assert len(mo["goals"]) == 1 and "tháng" in mo["goals"][0]["title"]
+
+    # Right-click edit note endpoint
+    patched_note = client.patch(f"/api/capture/notes/{note_res['id']}", json={"title": "Ý chính đã sửa"}).json()
+    assert patched_note["title"] == "Ý chính đã sửa"
+
+    # 6. End-of-day 8-8-8 percentage summary
     summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
-    assert "Việc có ích" in summary["summary_text"]
+    assert "8-8-8" in summary["summary_text"]
     assert "type_percentages" in summary["details"]
     assert "time_analytics" in summary["details"]
 
-    # 7. Verify 3-column HTML/CSS layout, donut chart, 24h ruler, morning modal, corner check-in
+    # 7. Periodic cleanup preserves SQLite DB & Gemini key, purges >3d temp/log and >1d superseded files
+    import os
+    import time
+    from core.cleanup import run_periodic_cleanup
+
+    tmp_cfg = ctx.config
+    tmp_cfg.gemini_secret_path.write_text('{"api_key":"KEEP_ME"}', encoding="utf-8")
+    old_log = tmp_cfg.db_path.parent / "old_debug.log"
+    old_log.write_text("stale log", encoding="utf-8")
+    old_ts = time.time() - (4 * 86400)
+    os.utime(old_log, (old_ts, old_ts))
+
+    old_bak = tmp_cfg.db_path.parent / "legacy.bak"
+    old_bak.write_text("old backup", encoding="utf-8")
+    bak_ts = time.time() - (2 * 86400)
+    os.utime(old_bak, (bak_ts, bak_ts))
+
+    clean_res = run_periodic_cleanup(tmp_cfg, db=ctx.db)
+    assert "old_debug.log" in clean_res["removed_temp_files"]
+    assert "legacy.bak" in clean_res["removed_superseded_files"]
+    assert tmp_cfg.db_path.exists()
+    assert tmp_cfg.gemini_secret_path.exists()
+
+    # 8. Verify 3-column HTML/CSS layout, 8-8-8 controls, 3 scope tabs, right-click menu (and no morning/corner nag popups)
     html = client.get("/").text
     assert 'id="analytics-col"' in html
     assert 'id="time-donut-svg"' in html
     assert 'id="day-ruler-track"' in html
-    assert 'id="ruler-live-clock"' in html
-    assert 'id="morning-modal"' in html
-    assert 'id="corner-checkin-card"' in html
+    assert 'id="sleep-hours-input"' in html
+    assert 'addQuickWorkMinutes(30)' in html
+    assert 'id="schedule-scope-tabs"' in html
+    assert 'id="ctx-menu"' in html
+    assert 'id="morning-modal"' not in html
+    assert 'id="corner-checkin-card"' not in html

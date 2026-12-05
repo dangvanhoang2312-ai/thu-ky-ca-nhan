@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import uuid
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,7 @@ class QAService:
         question: str,
         image_path: Path | None = None,
         force_mode: str | None = None,
+        persist_image: bool = True,
     ) -> dict[str, Any]:
         """Search online for text/image question, classify by essence, or return structured diagnostics on error."""
         cleaned_q = (question or "").strip()
@@ -114,7 +115,7 @@ class QAService:
             stage = "storage"
             now = utc_now_iso()
             created_new_category = False
-            stored_image_path = str(image_path) if image_path else ""
+            stored_image_path = str(image_path) if (image_path and persist_image) else ""
 
             with self.ctx.db.session() as conn:
                 if decision["action"] == "match" and decision.get("category_id"):
@@ -186,7 +187,7 @@ class QAService:
                 "id": item_id,
                 "question": cleaned_q,
                 "answer": answer,
-                "has_image": bool(stored_image_path),
+                "has_image": bool(image_path),
                 "image_url": f"/api/qa/image/{item_id}" if stored_image_path else None,
                 "sources": sources,
                 "search_engine": search_engine,
@@ -315,7 +316,7 @@ def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
         force_mode: str | None = Form(default=None),
         file: UploadFile | None = File(default=None),
     ) -> dict[str, Any]:
-        saved_path: Path | None = None
+        tmp_path: Path | None = None
         if file is not None and file.filename:
             suffix = Path(file.filename).suffix.lower() or ".png"
             if suffix not in IMAGE_EXTENSIONS:
@@ -328,8 +329,6 @@ def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
                         stage="validation",
                     ),
                 }
-            qa_images_dir.mkdir(parents=True, exist_ok=True)
-            saved_path = qa_images_dir / f"qa_{uuid.uuid4().hex[:12]}{suffix}"
             content = await file.read()
             if not content:
                 return {
@@ -341,9 +340,21 @@ def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
                         stage="validation",
                     ),
                 }
-            saved_path.write_bytes(content)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tf.write(content)
+                tmp_path = Path(tf.name)
+            content = b""
 
-        return service.ask_and_store(question=question, image_path=saved_path, force_mode=force_mode)
+        try:
+            return service.ask_and_store(
+                question=question,
+                image_path=tmp_path,
+                force_mode=force_mode,
+                persist_image=False,
+            )
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     @router.get("/image/{item_id}")
     def get_qa_image(item_id: int):

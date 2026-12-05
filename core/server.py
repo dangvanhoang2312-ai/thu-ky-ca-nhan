@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from core.cleanup import run_periodic_cleanup
 from core.config import ALLOWED_HOST, AppConfig
 from core.database import DatabaseManager
 from core.plugin_manager import AppContext, BaseModule, ModuleRegistry
@@ -103,6 +104,8 @@ def create_app(
 
     config.ensure_dirs()
     db = DatabaseManager(config.db_path)
+    if start_backgrounds:
+        run_periodic_cleanup(config, db=db)
     security = SecurityManager(db)
     context = AppContext(config=config, db=db, security=security)
     registry = ModuleRegistry(context)

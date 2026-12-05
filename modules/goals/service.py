@@ -45,13 +45,24 @@ class GoalsService:
         self.db.set_setting("onboarding_completed", "1" if completed else "0")
         self._emit_updated()
 
-    def get_current_context(self) -> dict[str, Any]:
+    def get_current_context(self, scope: str | None = None) -> dict[str, Any]:
         """Return ONLY currently active goals, routines, and free-time activities."""
         with self.db.session() as conn:
-            goals = self.db.rows_to_dicts(
-                conn.execute(
-                    "SELECT * FROM goals WHERE is_active = 1 ORDER BY priority DESC, id ASC"
-                ).fetchall()
+            if scope in ("day", "week", "month"):
+                goals = self.db.rows_to_dicts(
+                    conn.execute(
+                        "SELECT * FROM goals WHERE is_active = 1 AND COALESCE(scope, 'day') = ? ORDER BY priority DESC, id ASC",
+                        (scope,),
+                    ).fetchall()
+                )
+            else:
+                goals = self.db.rows_to_dicts(
+                    conn.execute(
+                        "SELECT * FROM goals WHERE is_active = 1 ORDER BY priority DESC, id ASC"
+                    ).fetchall()
+                )
+            all_active_goals = self.db.rows_to_dicts(
+                conn.execute("SELECT * FROM goals WHERE is_active = 1 ORDER BY priority DESC, id ASC").fetchall()
             )
             routines = self.db.rows_to_dicts(
                 conn.execute(
@@ -69,9 +80,15 @@ class GoalsService:
                     """
                 ).fetchall()
             )
+        by_scope = {
+            "day": [g for g in all_active_goals if (g.get("scope") or "day") == "day"],
+            "week": [g for g in all_active_goals if g.get("scope") == "week"],
+            "month": [g for g in all_active_goals if g.get("scope") == "month"],
+        }
         return {
             "onboarding_completed": self.is_onboarding_completed(),
             "goals": goals,
+            "goals_by_scope": by_scope,
             "fixed_routines": routines,
             "free_time_activities": free_activities,
         }
@@ -98,16 +115,20 @@ class GoalsService:
                 title = str(g.get("title", "")).strip()
                 if not title:
                     continue
+                g_scope = str(g.get("scope", "day")).strip() or "day"
+                if g_scope not in ("day", "week", "month"):
+                    g_scope = "day"
                 cur = conn.execute(
                     """
-                    INSERT INTO goals(title, description, priority, keywords, is_active, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    INSERT INTO goals(title, description, priority, keywords, scope, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         title,
                         str(g.get("description", "")).strip(),
                         int(g.get("priority", 3)),
                         str(g.get("keywords", "")).strip(),
+                        g_scope,
                         now,
                         now,
                     ),
@@ -161,18 +182,39 @@ class GoalsService:
         return self.get_current_context()
 
     # Individual CRUD helpers
-    def add_goal(self, title: str, description: str = "", priority: int = 3, keywords: str = "") -> dict[str, Any]:
+    def add_goal(self, title: str, description: str = "", priority: int = 3, keywords: str = "", scope: str = "day") -> dict[str, Any]:
         now = utc_now_iso()
+        norm_scope = scope if scope in ("day", "week", "month") else "day"
         with self.db.session() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO goals(title, description, priority, keywords, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO goals(title, description, priority, keywords, scope, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (title.strip(), description.strip(), priority, keywords.strip(), now, now),
+                (title.strip(), description.strip(), priority, keywords.strip(), norm_scope, now, now),
             )
             row = conn.execute("SELECT * FROM goals WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.db.set_setting("onboarding_completed", "1")
+        self._emit_updated()
+        return dict(row)
+
+    def update_goal(self, goal_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {"title", "priority", "scope", "description"}
+        fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
+        if "scope" in fields and fields["scope"] not in ("day", "week", "month"):
+            fields.pop("scope")
+        if not fields:
+            with self.db.session() as conn:
+                row = conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
+                return dict(row) if row else None
+        fields["updated_at"] = utc_now_iso()
+        set_clause = ", ".join(f"{k} = ?" for k in fields)
+        values = list(fields.values()) + [goal_id]
+        with self.db.session() as conn:
+            cur = conn.execute(f"UPDATE goals SET {set_clause} WHERE id = ? AND is_active = 1", values)
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
         self._emit_updated()
         return dict(row)
 

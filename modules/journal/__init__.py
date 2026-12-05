@@ -18,6 +18,11 @@ class GenerateSummaryPayload(BaseModel):
     target_date: str | None = None
 
 
+class SleepHoursPayload(BaseModel):
+    sleep_hours: float = Field(..., ge=0.0, le=16.0)
+    target_date: str | None = None
+
+
 class MorningLogPayload(BaseModel):
     sleep_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
     wake_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
@@ -27,8 +32,8 @@ class MorningLogPayload(BaseModel):
 
 
 class TimeCheckinPayload(BaseModel):
-    status: str = Field(..., pattern=r"^(work|free|busy)$")
-    duration_minutes: int = Field(default=30, ge=5, le=240)
+    status: str = Field(default="work", pattern=r"^(work|free|busy)$")
+    duration_minutes: int = Field(default=30, ge=5, le=480)
     note: str = Field(default="", max_length=200)
     target_date: str | None = None
 
@@ -151,12 +156,32 @@ class JournalService:
             "analytics": self.compute_daily_time_analytics(resolved_date, now_dt=now_obj),
         }
 
+    def save_sleep_hours(self, sleep_hours: float, target_date: str | None = None) -> dict[str, Any]:
+        """Store quick-entered daily sleep hours for 8-8-8 analytics."""
+        resolved_date = target_date or date.today().isoformat()
+        sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_morning_logs(
+                    log_date, sleep_time, wake_time, morning_summary, sleep_minutes, hygiene_minutes, created_at
+                )
+                VALUES (?, '23:00', '07:00', '', ?, 45, ?)
+                ON CONFLICT(log_date) DO UPDATE SET
+                    sleep_minutes = excluded.sleep_minutes
+                """,
+                (resolved_date, sleep_mins, now),
+            )
+        self.record_event("sleep_updated", f"Ngủ {round(sleep_mins / 60.0, 1)}h", "", resolved_date)
+        return {"ok": True, "sleep_hours": round(sleep_mins / 60.0, 1), "analytics": self.compute_daily_time_analytics(resolved_date)}
+
     def compute_daily_time_analytics(
         self,
         target_date: str | None = None,
         now_dt: datetime | None = None,
     ) -> dict[str, Any]:
-        """Compute 24h (1440m) breakdown across 4 groups + 60/40 unknown gap allocation."""
+        """Compute 24h (1440m) breakdown using the 8-8-8 model (8h Sleep - 8h Work - 8h Leisure/Routine)."""
         now_obj = now_dt or datetime.now()
         today_str = now_obj.strftime("%Y-%m-%d")
         resolved_date = target_date or today_str
@@ -189,7 +214,11 @@ class JournalService:
             for m in range(max(0, s_m), min(1440, e_m)):
                 slots[m] = cat
 
-        # 1. Fixed hygiene / daily routines
+        # 8-8-8 Sleep: user-entered sleep_minutes or standard 8h (480m)
+        sleep_minutes = int(morning["sleep_minutes"]) if morning and morning["sleep_minutes"] is not None else 480
+        sleep_minutes = max(0, min(960, sleep_minutes))
+        _fill_range(0, min(480, sleep_minutes), "hygiene")
+
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
                 continue
@@ -201,70 +230,36 @@ class JournalService:
                 _fill_range(0, e_m, "hygiene")
                 _fill_range(s_m, 1440, "hygiene")
 
-        # 2. Morning sleep & personal hygiene check-in
-        if morning:
-            ms = time_to_minutes(morning["sleep_time"])
-            mw = time_to_minutes(morning["wake_time"])
-            hygiene_m = int(morning["hygiene_minutes"] or 45)
-            if ms > mw:
-                _fill_range(0, mw, "hygiene")
-                _fill_range(ms, 1440, "hygiene")
-            else:
-                _fill_range(ms, mw, "hygiene")
-            _fill_range(mw, min(1440, mw + hygiene_m), "hygiene")
-
-        # 3. Scheduled items
+        # 8-8-8 Work: completed scheduled tasks + quick work additions (+30p / +60p / +90p)
+        completed_task_minutes = 0
         for it in schedule_rows:
-            if not it.get("start_time"):
-                continue
-            s_m = time_to_minutes(it["start_time"])
-            e_m = (
-                time_to_minutes(it["end_time"])
-                if it.get("end_time")
-                else min(1440, s_m + int(it.get("duration_minutes") or 60))
-            )
-            cat = "free" if it.get("source") == "free_optimized" else "work"
-            _fill_range(s_m, e_m, cat)
+            dur = max(5, int(it.get("duration_minutes") or 60))
+            if it["status"] == "done" and it.get("source") != "free_optimized":
+                completed_task_minutes += dur
+            if it.get("start_time"):
+                s_m = time_to_minutes(it["start_time"])
+                e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
+                _fill_range(s_m, e_m, "free" if it.get("source") == "free_optimized" else "work")
 
-        # 4. Corner time check-ins
+        quick_work_minutes = 0
         for ck in checkin_rows:
-            if ck["category"] not in ("work", "free"):
-                continue
-            c_m = time_to_minutes(ck["checkin_time"])
-            dur = int(ck.get("duration_minutes") or 30)
-            half = dur // 2
-            _fill_range(c_m - half, c_m + (dur - half), ck["category"])
+            if ck["category"] == "work":
+                dur = max(5, int(ck.get("duration_minutes") or 30))
+                quick_work_minutes += dur
+                c_m = time_to_minutes(ck["checkin_time"])
+                _fill_range(c_m - dur, c_m, "work")
 
-        if resolved_date == today_str:
-            cutoff_min = now_obj.hour * 60 + now_obj.minute
-        elif resolved_date < today_str:
-            cutoff_min = 1440
-        else:
-            cutoff_min = 0
+        actual_work_minutes = completed_task_minutes + quick_work_minutes
+        capped_work_minutes = min(max(0, 1440 - sleep_minutes), actual_work_minutes)
+        free_minutes = max(0, 1440 - sleep_minutes - capped_work_minutes)
 
-        explicit_work = sum(1 for s in slots if s == "work")
-        explicit_hygiene = sum(1 for s in slots if s == "hygiene")
-        explicit_free = sum(1 for s in slots if s == "free")
+        pct_sleep = round(sleep_minutes * 100.0 / 1440.0, 1)
+        pct_work = round(capped_work_minutes * 100.0 / 1440.0, 1)
+        pct_free = round(max(0.0, 100.0 - pct_sleep - pct_work), 1)
+        work_vs_8h_pct = round(actual_work_minutes * 100.0 / 480.0, 1)
 
-        unknown_elapsed = sum(1 for m in range(cutoff_min) if slots[m] is None)
-        inferred_work = round(unknown_elapsed * 0.60)
-        inferred_free = unknown_elapsed - inferred_work
+        cutoff_min = (now_obj.hour * 60 + now_obj.minute) if resolved_date == today_str else (1440 if resolved_date < today_str else 0)
 
-        work_minutes = explicit_work + inferred_work
-        hygiene_minutes = explicit_hygiene
-        free_minutes = explicit_free + inferred_free
-        unused_minutes = sum(1 for m in range(cutoff_min, 1440) if slots[m] is None)
-
-        pct_work = round(work_minutes * 100.0 / 1440.0, 1)
-        pct_hygiene = round(hygiene_minutes * 100.0 / 1440.0, 1)
-        pct_free = round(free_minutes * 100.0 / 1440.0, 1)
-        pct_unused = round(max(0.0, 100.0 - pct_work - pct_hygiene - pct_free), 1)
-
-        active_total = work_minutes + free_minutes
-        useful_ratio_pct = round(work_minutes * 100.0 / active_total, 1) if active_total > 0 else 60.0
-        leisure_ratio_pct = round(100.0 - useful_ratio_pct, 1)
-
-        # Build compact ruler segments for the 00:00-24:00 bar
         ruler_segments: list[dict[str, Any]] = []
         cur_cat: str | None = None
         seg_start = 0
@@ -279,22 +274,29 @@ class JournalService:
 
         return {
             "date": resolved_date,
+            "model": "8-8-8",
             "now_hhmm": now_obj.strftime("%H:%M"),
             "now_min": cutoff_min,
-            "unknown_elapsed_minutes": unknown_elapsed,
-            "inferred_work_minutes": inferred_work,
-            "inferred_free_minutes": inferred_free,
-            "work_minutes": work_minutes,
-            "hygiene_minutes": hygiene_minutes,
+            "sleep_minutes": sleep_minutes,
+            "sleep_hours": round(sleep_minutes / 60.0, 1),
+            "hygiene_minutes": sleep_minutes,
+            "work_minutes": capped_work_minutes,
+            "actual_work_minutes": actual_work_minutes,
+            "completed_task_minutes": completed_task_minutes,
+            "quick_work_minutes": quick_work_minutes,
+            "work_hours": round(actual_work_minutes / 60.0, 1),
             "free_minutes": free_minutes,
-            "unused_minutes": unused_minutes,
+            "free_hours": round(free_minutes / 60.0, 1),
+            "unused_minutes": 0,
             "percentages": {
+                "sleep": pct_sleep,
+                "hygiene": pct_sleep,
                 "work": pct_work,
-                "hygiene": pct_hygiene,
                 "free": pct_free,
-                "unused": pct_unused,
-                "useful_tasks": useful_ratio_pct,
-                "leisure_tasks": leisure_ratio_pct,
+                "unused": 0.0,
+                "work_vs_8h": work_vs_8h_pct,
+                "useful_tasks": round(capped_work_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
+                "leisure_tasks": round(free_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
             },
             "ruler_segments": ruler_segments,
         }
@@ -396,15 +398,15 @@ class JournalService:
         total_type_m = sum(type_mins.values()) or 1
         type_percentages = {k: round(v * 100.0 / total_type_m, 1) for k, v in type_mins.items()}
 
-        lines: list[str] = [f"Tổng kết ngày {resolved_date}"]
+        lines: list[str] = [f"Tổng kết ngày {resolved_date} (Mô hình 8-8-8)"]
         lines.append(
             f"• Hoàn thành: {len(completed_tasks)} việc (~{total_completed_minutes} phút) | Còn dang dở: {len(pending_tasks)} việc"
         )
         lines.append(
-            f"• Phân bổ 24h: Học/Làm việc {pcts['work']}% | Vệ sinh & Sinh hoạt {pcts['hygiene']}% | Giải trí/Rảnh {pcts['free']}% | Chưa dùng {pcts['unused']}%"
+            f"• Quy chuẩn 8-8-8: Ngủ {analytics['sleep_hours']}h ({pcts['sleep']}%) | Học/Làm {analytics['work_hours']}h/{8}h (đạt {pcts['work_vs_8h']}% mục tiêu 8h) | Sinh hoạt & Rảnh {analytics['free_hours']}h ({pcts['free']}%)"
         )
         lines.append(
-            f"• Tỷ lệ hiệu suất: Việc có ích (Học/Làm việc) {pcts['useful_tasks']}% — Việc không có ích / Giải trí {pcts['leisure_tasks']}%"
+            f"• Tỷ lệ việc có ích (Học/Làm): {pcts['useful_tasks']}% — Sinh hoạt & Rảnh: {pcts['leisure_tasks']}%"
         )
         if type_percentages:
             type_str = " | ".join(f"{k}: {v}%" for k, v in type_percentages.items())
@@ -568,6 +570,10 @@ def create_journal_router(service: JournalService) -> APIRouter:
     @router.post("/checkin")
     def post_checkin(payload: TimeCheckinPayload) -> dict[str, Any]:
         return service.record_time_checkin(**payload.model_dump())
+
+    @router.post("/sleep-hours")
+    def set_sleep_hours(payload: SleepHoursPayload) -> dict[str, Any]:
+        return service.save_sleep_hours(sleep_hours=payload.sleep_hours, target_date=payload.target_date)
 
     return router
 
