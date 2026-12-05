@@ -176,9 +176,21 @@ async function undoLastAction() {
           sleep_end: rec.prev_sleep_end || null,
         }),
       });
-      const inp = document.getElementById("sleep-hours-input");
-      if (inp) inp.value = rec.prev_hours ?? 8;
       if (res.analytics) renderTimeAnalytics(res.analytics);
+      loadAnalyticsHistory();
+    } else if (rec.kind === "time_allocation") {
+      const res = await api("/api/journal/time-allocation", {
+        method: "POST",
+        body: JSON.stringify({
+          changed_field: "sleep",
+          sleep_hours: rec.prev.sleep_hours ?? 8,
+          work_hours: rec.prev.work_hours ?? 0,
+          free_hours: rec.prev.free_hours ?? 16,
+          target_date: rec.target_date || getLocalDateStr(),
+        }),
+      });
+      if (res.analytics) renderTimeAnalytics(res.analytics);
+      loadAnalyticsHistory();
     } else if (rec.kind === "schedule_patch") {
       await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
@@ -496,8 +508,10 @@ function switchMainTab(tabName) {
   document.querySelectorAll("[data-main-tab]").forEach((b) => b.classList.toggle("active", b.dataset.mainTab === tabName));
   document.querySelectorAll("[data-tab-panel]").forEach((p) => p.classList.toggle("active", p.dataset.tabPanel === tabName));
   if (tabName === "analytics") {
-    loadTimeAnalytics();
+    Promise.all([loadTimeAnalytics(), loadAnalyticsHistory()]);
     renderZigzagRoadmap(state.lastTimelineBlocks || []);
+  } else if (tabName === "schedule") {
+    reloadCurrentScheduleScope();
   } else if (tabName === "ai") {
     loadKnowledgeReview();
   }
@@ -1149,7 +1163,7 @@ function setupGoalsHandlers() {
   });
 }
 
-/* ==================== LEFT ANALYTICS COLUMN (8-8-8 DONUT + 24H RULER) ==================== */
+/* ==================== LEFT ANALYTICS COLUMN (8-8-8 DONUT + 24H RULER + HISTORY) ==================== */
 async function loadTimeAnalytics() {
   try {
     const data = await api(`/api/journal/time-analytics?target_date=${state.selectedDate}`);
@@ -1157,24 +1171,85 @@ async function loadTimeAnalytics() {
   } catch (_) {}
 }
 
+async function loadAnalyticsHistory() {
+  const listEl = document.getElementById("analytics-history-list");
+  if (!listEl) return;
+  try {
+    const rows = await api("/api/journal/analytics-history?limit=14");
+    renderAnalyticsHistory(rows);
+  } catch (_) {}
+}
+
+function renderAnalyticsHistory(rows) {
+  const listEl = document.getElementById("analytics-history-list");
+  const countEl = document.getElementById("analytics-history-count");
+  if (!listEl) return;
+  const items = Array.isArray(rows) ? rows : [];
+  if (countEl) countEl.textContent = `${items.length} ngày`;
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty-state">Chưa có dữ liệu lịch sử các ngày.</div>`;
+    return;
+  }
+  const todayIso = getLocalDateStr();
+  listEl.innerHTML = items
+    .map((r) => {
+      const isSelected = r.date === state.selectedDate;
+      const pct = Math.min(100, Math.max(0, Number(r.work_vs_8h || 0)));
+      const dayTag = r.date === todayIso ? "Hôm nay" : formatDayMonth(r.date);
+      return `
+        <button type="button" class="perf-hist-card ${isSelected ? "active" : ""}" onclick="selectAnalyticsHistoryDate('${esc(r.date)}')">
+          <div class="section-row">
+            <strong>${esc(dayTag)}${r.date === todayIso ? ` (${esc(formatDayMonth(r.date))})` : ""}</strong>
+            <span class="badge ${pct >= 80 ? "badge-note" : "badge-info"}">${pct}%</span>
+          </div>
+          <div class="perf-hist-bar"><div class="perf-hist-fill" style="width:${pct}%;"></div></div>
+          <div class="section-row muted-xs">
+            <span>Học: ${r.work_hours}h • Ngủ: ${r.sleep_hours}h • Rảnh: ${r.free_hours}h</span>
+            <span>${r.completed_count}/${r.total_count}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+}
+
+window.selectAnalyticsHistoryDate = async (isoDate) => {
+  if (!isoDate) return;
+  state.selectedDate = isoDate;
+  state.calPopoverMonth = isoDate;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = isoDate;
+  updateTodayButtonVisibility();
+  await Promise.all([reloadCurrentScheduleScope(), loadKnowledgeReview()]);
+};
+
 function renderTimeAnalytics(data) {
   if (!data) return;
   state.lastAnalytics = data;
   const pcts = data.percentages || {};
   const badge = document.getElementById("analytics-now-badge");
+  const dateBadge = document.getElementById("analytics-selected-date");
   const liveClock = document.getElementById("ruler-live-clock");
   const usefulCenter = document.getElementById("donut-useful-pct");
-  const sleepInput = document.getElementById("sleep-hours-input");
+  const sInp = document.getElementById("alloc-sleep-hours");
+  const wInp = document.getElementById("alloc-work-hours");
+  const fInp = document.getElementById("alloc-free-hours");
+  const totEl = document.getElementById("alloc-total-hours");
   if (badge) badge.textContent = data.now_hhmm || "--:--";
+  if (dateBadge) dateBadge.textContent = formatDayMonth(data.date || state.selectedDate);
   if (liveClock) liveClock.textContent = data.now_hhmm || "--:--";
   if (usefulCenter) usefulCenter.textContent = `${data.work_hours ?? 0}h / 8h`;
-  if (sleepInput && document.activeElement !== sleepInput && data.sleep_hours !== undefined) {
-    sleepInput.value = data.sleep_hours;
+  if (sInp && document.activeElement !== sInp && data.sleep_hours !== undefined) sInp.value = data.sleep_hours;
+  if (wInp && document.activeElement !== wInp && data.work_hours !== undefined) wInp.value = data.work_hours;
+  if (fInp && document.activeElement !== fInp && data.free_hours !== undefined) fInp.value = data.free_hours;
+  if (totEl) {
+    const sumH = Math.round(((Number(data.sleep_hours) || 0) + (Number(data.work_hours) || 0) + (Number(data.free_hours) || 0)) * 10) / 10;
+    totEl.textContent = `Tổng: ${sumH.toFixed(1)}h`;
   }
 
   // Ordered strictly from 12 o'clock North clockwise: (1) Fixed/Sleep -> (2) Work/Study -> (3) Free/Leisure
   const groups = [
-    { key: "sleep", label: "Cố định / Ngủ (8h)", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
+    { key: "sleep", label: "Cố định / Ngủ", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
     { key: "work", label: "Học tập & Làm việc", mins: data.actual_work_minutes || data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
     { key: "free", label: "Sinh hoạt & Rảnh", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
   ];
@@ -1239,50 +1314,94 @@ function renderTimeAnalytics(data) {
   }
 }
 
-window.addQuickWorkMinutes = async (mins) => {
-  try {
-    const targetDate = state.selectedDate || getLocalDateStr();
-    const res = await api("/api/journal/checkin", {
-      method: "POST",
-      body: JSON.stringify({ status: "work", duration_minutes: Number(mins), target_date: targetDate }),
-    });
-    if (res.checkin?.id) {
-      pushUndoRecord({ kind: "checkin", id: res.checkin.id, target_date: targetDate, label: `+${mins}p Học/Làm` });
+function balance24hClientValues(changedField, sRaw, wRaw, fRaw) {
+  let s = Math.max(0, Math.min(24, Math.round(Number(sRaw || 0) * 10) / 10));
+  let w = Math.max(0, Math.min(24, Math.round(Number(wRaw || 0) * 10) / 10));
+  let f = Math.max(0, Math.min(24, Math.round(Number(fRaw || 0) * 10) / 10));
+  if (changedField === "sleep") {
+    w = Math.min(w, Math.round((24 - s) * 10) / 10);
+    f = Math.max(0, Math.round((24 - s - w) * 10) / 10);
+  } else if (changedField === "work") {
+    s = Math.min(s, Math.round((24 - w) * 10) / 10);
+    f = Math.max(0, Math.round((24 - s - w) * 10) / 10);
+  } else {
+    if (s + f > 24) {
+      s = Math.max(0, Math.round((24 - f) * 10) / 10);
+      w = 0;
+    } else {
+      w = Math.max(0, Math.round((24 - s - f) * 10) / 10);
     }
+  }
+  return { sleep_hours: s, work_hours: w, free_hours: f };
+}
+
+async function commitTimeAllocation(changedField) {
+  const sInp = document.getElementById("alloc-sleep-hours");
+  const wInp = document.getElementById("alloc-work-hours");
+  const fInp = document.getElementById("alloc-free-hours");
+  if (!sInp || !wInp || !fInp) return;
+
+  const prev = {
+    sleep_hours: state.lastAnalytics?.sleep_hours ?? 8,
+    work_hours: state.lastAnalytics?.work_hours ?? 0,
+    free_hours: state.lastAnalytics?.free_hours ?? 16,
+  };
+  const balanced = balance24hClientValues(changedField, sInp.value, wInp.value, fInp.value);
+  sInp.value = balanced.sleep_hours;
+  wInp.value = balanced.work_hours;
+  fInp.value = balanced.free_hours;
+
+  const targetDate = state.selectedDate || getLocalDateStr();
+  try {
+    const res = await api("/api/journal/time-allocation", {
+      method: "POST",
+      body: JSON.stringify({
+        changed_field: changedField,
+        ...balanced,
+        target_date: targetDate,
+      }),
+    });
+    pushUndoRecord({
+      kind: "time_allocation",
+      prev,
+      target_date: targetDate,
+      label: `Cân đối 24h (${balanced.sleep_hours}h/${balanced.work_hours}h/${balanced.free_hours}h)`,
+    });
     if (res.analytics) renderTimeAnalytics(res.analytics);
-    showBanner(`Đã cộng +${mins}p Học/Làm (Ctrl+Z để hoàn tác)`);
+    loadAnalyticsHistory();
+    showBanner(`Đã cân đối 24h: Ngủ ${balanced.sleep_hours}h • Học/Làm ${balanced.work_hours}h • Rảnh ${balanced.free_hours}h (Ctrl+Z để hoàn tác)`);
   } catch (err) {
     showBanner(err.message, true);
   }
+}
+
+window.stepTimeAllocation = async (field, delta) => {
+  const idMap = { sleep: "alloc-sleep-hours", work: "alloc-work-hours", free: "alloc-free-hours" };
+  const el = document.getElementById(idMap[field]);
+  if (!el) return;
+  const nextVal = Math.max(0, Math.min(24, Math.round((Number(el.value || 0) + Number(delta)) * 10) / 10));
+  el.value = nextVal;
+  await commitTimeAllocation(field);
 };
 
 function setup888AnalyticsHandlers() {
-  const saveSleep = async () => {
-    const inp = document.getElementById("sleep-hours-input");
-    if (!inp) return;
-    const hours = Math.max(0, Math.min(16, Number(inp.value || 8)));
-    const prevHours = state.lastAnalytics?.sleep_hours ?? 8;
-    const targetDate = state.selectedDate || getLocalDateStr();
-    try {
-      const res = await api("/api/journal/sleep-hours", {
-        method: "POST",
-        body: JSON.stringify({ sleep_hours: hours, target_date: targetDate }),
-      });
-      pushUndoRecord({ kind: "sleep_hours", prev_hours: prevHours, target_date: targetDate, label: `Giờ ngủ ${hours}h` });
-      inp.blur();
-      if (res.analytics) renderTimeAnalytics(res.analytics);
-      showBanner(`Đã cập nhật giờ ngủ: ${hours}h (Ctrl+Z để hoàn tác)`);
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  };
-  document.getElementById("btn-save-sleep")?.addEventListener("click", saveSleep);
-  document.getElementById("sleep-hours-input")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      saveSleep();
-    }
-  });
+  const bindings = [
+    ["alloc-sleep-hours", "sleep"],
+    ["alloc-work-hours", "work"],
+    ["alloc-free-hours", "free"],
+  ];
+  for (const [id, field] of bindings) {
+    const inp = document.getElementById(id);
+    if (!inp) continue;
+    inp.addEventListener("change", () => commitTimeAllocation(field));
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        inp.blur();
+        commitTimeAllocation(field);
+      }
+    });
+  }
   setupInteractiveRuler();
 }
 
@@ -1447,6 +1566,7 @@ function setupInteractiveRuler() {
       editorBox.classList.add("hidden");
       state.rulerEditingItemId = null;
       if (res.analytics) renderTimeAnalytics(res.analytics);
+      loadAnalyticsHistory();
       showBanner(`Đã cập nhật giấc ngủ ${startVal}–${endVal} (${sleepHours}h) • Ctrl+Z để hoàn tác`);
     } catch (err) {
       showBanner(err.message, true);
@@ -1490,8 +1610,7 @@ async function switchScheduleScope(scope) {
 
 async function reloadCurrentScheduleScope() {
   if (state.scheduleScope === "week" || state.scheduleScope === "month" || state.scheduleScope === "year") {
-    await loadPeriodView(state.scheduleScope);
-    loadTimeAnalytics();
+    await Promise.all([loadPeriodView(state.scheduleScope), loadTimeAnalytics(), loadAnalyticsHistory()]);
   } else {
     await loadTimeline();
   }
@@ -1663,7 +1782,7 @@ async function loadTimeline() {
   const s = data.stats;
   document.getElementById("mini-stats").textContent =
     `${s.done_tasks}/${s.total_tasks} xong • ${s.free_minutes}p rảnh${s.conflict_count ? ` • ${s.conflict_count} trùng` : ""}`;
-  loadTimeAnalytics();
+  await Promise.all([loadTimeAnalytics(), loadAnalyticsHistory()]);
 }
 
 function renderNextAction(na) {
@@ -2038,7 +2157,7 @@ window.selectCustomCalDate = async (isoDate) => {
   if (dateInput) dateInput.value = isoDate;
   document.getElementById("custom-cal-popover")?.classList.add("hidden");
   updateTodayButtonVisibility();
-  await reloadCurrentScheduleScope();
+  await Promise.all([reloadCurrentScheduleScope(), loadKnowledgeReview()]);
 };
 
 function setupTimelineHandlers() {
@@ -2053,7 +2172,7 @@ function setupTimelineHandlers() {
     state.selectedDate = dateInput.value || getLocalDateStr();
     state.calPopoverMonth = state.selectedDate;
     updateTodayButtonVisibility();
-    reloadCurrentScheduleScope();
+    Promise.all([reloadCurrentScheduleScope(), loadKnowledgeReview()]);
   });
 
   const calBtn = document.getElementById("btn-open-cal-popover");

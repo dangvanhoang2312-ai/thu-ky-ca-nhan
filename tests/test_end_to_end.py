@@ -718,10 +718,13 @@ def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
     assert test_res.json()["model"] == "gemini-3.5-flash-lite"
     assert store.load()["model"] == "gemini-3.5-flash-lite"
 
-    # 3. Verify main.py configures Windows AppUserModelID("hoang.local.assistant.v2"), disables region hotkey, and passes icon
+    # 3. Verify main.py + core/win_icon.py configure Windows AppUserModelID("hoang.local.assistant.v2"), disables region hotkey, and passes icon
     root_dir = Path(__file__).resolve().parent.parent
     main_src = (root_dir / "main.py").read_text(encoding="utf-8")
-    assert 'SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")' in main_src
+    win_icon_src = (root_dir / "core" / "win_icon.py").read_text(encoding="utf-8")
+    assert "set_process_app_user_model_id(APP_USER_MODEL_ID)" in main_src
+    assert 'APP_USER_MODEL_ID = "hoang.local.assistant.v2"' in win_icon_src
+    assert "SetCurrentProcessExplicitAppUserModelID" in win_icon_src
     assert "enable_desktop_hotkey=False" in main_src
     assert "webview.start(func=_on_started, icon=icon_arg)" in main_src
     assert "CoreWebView2PermissionKind.Microphone" in main_src
@@ -1121,13 +1124,14 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert tmp_cfg.db_path.exists()
     assert tmp_cfg.gemini_secret_path.exists()
 
-    # 8. Verify 3-column HTML/CSS layout, 8-8-8 controls, 3 scope tabs, right-click menu (and no morning/corner nag popups)
+    # 8. Verify analytics layout, 3-group 24h controls, 3 scope tabs, right-click menu (and no morning/corner nag popups)
     html = client.get("/").text
     assert 'id="analytics-col"' in html
     assert 'id="time-donut-svg"' in html
     assert 'id="day-ruler-track"' in html
-    assert 'id="sleep-hours-input"' in html
-    assert 'addQuickWorkMinutes(30)' in html
+    assert 'id="alloc-sleep-hours"' in html
+    assert 'id="alloc-work-hours"' in html
+    assert 'id="alloc-free-hours"' in html
     assert 'id="schedule-scope-tabs"' in html
     assert 'id="ctx-menu"' in html
     assert 'id="morning-modal"' not in html
@@ -1655,7 +1659,7 @@ def test_knowledge_review_crud_3day_lock_multi_image_and_ui_refinements(client_a
     app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
 
     assert "user-select: text;" in styles_css
-    assert "grid-template-columns: 230px minmax(0, 1fr) minmax(0, 1fr);" in styles_css
+    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in styles_css
     assert "filter: brightness(0) invert(1)" in styles_css
     assert "is-empty-time" in index_html and "is-empty-time" in styles_css
     assert 'id="qt-type"' not in index_html
@@ -1669,3 +1673,115 @@ def test_knowledge_review_crud_3day_lock_multi_image_and_ui_refinements(client_a
     assert "openKnowledgeEdit" in app_js and "deleteKnowledgeReviewItem" in app_js
     assert "onZigzagDrop" in app_js
     assert "btn-ruler-save-work" in index_html and "btn-ruler-save-sleep" in index_html
+
+
+def test_phase1_win_icon_3metric_steppers_history_column_and_two_way_sync(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    from datetime import date as _date, timedelta as _td
+
+    today_iso = _date.today().isoformat()
+    yday_iso = (_date.today() - _td(days=1)).isoformat()
+
+    # 1. Seed a completed task yesterday so history has distinct metrics
+    t_yday = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Ôn tập ngày hôm qua",
+            "target_date": yday_iso,
+            "start_time": "14:00",
+            "end_time": "16:00",
+            "item_type": "task",
+            "priority": 3,
+        },
+    ).json()
+    client.patch(f"/api/scheduler/items/{t_yday['id']}", json={"status": "done"})
+
+    # 2. Test 3-metric 24h auto-balancing stepper endpoint (/api/journal/time-allocation)
+    alloc_sleep = client.post(
+        "/api/journal/time-allocation",
+        json={
+            "changed_field": "sleep",
+            "sleep_hours": 7.0,
+            "work_hours": 8.0,
+            "free_hours": 9.0,
+            "target_date": today_iso,
+        },
+    )
+    assert alloc_sleep.status_code == 200
+    a1 = alloc_sleep.json()["analytics"]
+    assert a1["sleep_hours"] == 7.0
+    assert a1["work_hours"] == 8.0
+    assert a1["free_hours"] == 9.0
+    assert round(a1["sleep_hours"] + a1["work_hours"] + a1["free_hours"], 1) == 24.0
+    assert sum(seg["end_min"] - seg["start_min"] for seg in a1["ruler_segments"]) == 1440
+
+    # Changing work adjusts free so total remains 24h
+    alloc_work = client.post(
+        "/api/journal/time-allocation",
+        json={
+            "changed_field": "work",
+            "sleep_hours": 7.0,
+            "work_hours": 10.5,
+            "free_hours": 9.0,
+            "target_date": today_iso,
+        },
+    )
+    assert alloc_work.status_code == 200
+    a2 = alloc_work.json()["analytics"]
+    assert a2["sleep_hours"] == 7.0
+    assert a2["work_hours"] == 10.5
+    assert a2["free_hours"] == 6.5
+
+    # Changing free adjusts work cleanly
+    alloc_free = client.post(
+        "/api/journal/time-allocation",
+        json={
+            "changed_field": "free",
+            "sleep_hours": 7.0,
+            "work_hours": 10.5,
+            "free_hours": 8.0,
+            "target_date": today_iso,
+        },
+    )
+    assert alloc_free.status_code == 200
+    a3 = alloc_free.json()["analytics"]
+    assert a3["sleep_hours"] == 7.0
+    assert a3["free_hours"] == 8.0
+    assert a3["work_hours"] == 9.0
+
+    # 3. Verify /api/journal/analytics-history includes today & yesterday with accurate stats
+    hist = client.get("/api/journal/analytics-history?limit=10")
+    assert hist.status_code == 200
+    rows = hist.json()
+    yday_row = next(r for r in rows if r["date"] == yday_iso)
+    today_row = next(r for r in rows if r["date"] == today_iso)
+    assert yday_row["work_hours"] == 2.0
+    assert yday_row["completed_count"] == 1
+    assert today_row["sleep_hours"] == 7.0
+    assert today_row["work_hours"] == 9.0
+
+    # 4. Verify Windows native icon hardening + Phase 1 UI layout & 2-way sync
+    root_dir = Path(__file__).resolve().parent.parent
+    win_icon_py = (root_dir / "core" / "win_icon.py").read_text(encoding="utf-8")
+    main_py = (root_dir / "main.py").read_text(encoding="utf-8")
+    shortcuts_py = (root_dir / "create_shortcuts.py").read_text(encoding="utf-8")
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert "SHGetPropertyStoreForWindow" in win_icon_py
+    assert "SetClassLongPtrW" in win_icon_py
+    assert "apply_window_icon_and_app_id" in main_py
+    assert "native.Icon = System.Drawing.Icon" in main_py
+    assert "9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3" in shortcuts_py
+
+    assert 'id="sleep-hours-input"' not in index_html
+    assert "addQuickWorkMinutes" not in index_html
+    assert 'id="alloc-sleep-hours"' in index_html
+    assert 'id="alloc-work-hours"' in index_html
+    assert 'id="alloc-free-hours"' in index_html
+    assert 'id="analytics-history-panel"' in index_html
+    assert 'class="analytics-right-split"' in index_html
+    assert ".analytics-right-split" in styles_css
+    assert "selectAnalyticsHistoryDate" in app_js
+    assert "stepTimeAllocation" in app_js

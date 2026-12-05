@@ -17,6 +17,7 @@ import uvicorn
 
 from core.config import ALLOWED_HOST, DATA_DIR, load_config
 from core.server import create_app
+from core.win_icon import APP_USER_MODEL_ID, apply_window_icon_and_app_id, set_process_app_user_model_id
 from modules import build_default_modules
 
 
@@ -70,7 +71,7 @@ def main() -> None:
     chosen_port = _find_free_loopback_port(preliminary.port)
     config = load_config(port=chosen_port)
     # Must be called before any window/tray handle is created so Windows Taskbar uses our custom icon
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")
+    set_process_app_user_model_id(APP_USER_MODEL_ID)
 
     state: dict[str, object] = {
         "server": None,
@@ -165,29 +166,53 @@ def main() -> None:
 
     ico_path = config.assets_dir / "icon.ico"
     icon_arg = str(ico_path) if ico_path.exists() else None
+    pythonw_exe = config.base_dir / ".venv" / "Scripts" / "pythonw.exe"
+    relaunch_cmd = (
+        f'"{pythonw_exe}" "{config.base_dir / "main.py"}"'
+        if pythonw_exe.exists()
+        else f'"{sys.executable}" "{config.base_dir / "main.py"}"'
+    )
+
+    def _apply_native_icon() -> None:
+        native = getattr(window, "native", None)
+        if native is None or not icon_arg:
+            return
+        try:
+            hwnd = int(native.Handle.ToInt64())
+            apply_window_icon_and_app_id(
+                hwnd=hwnd,
+                icon_path=ico_path,
+                app_name=config.app_name,
+                relaunch_cmd=relaunch_cmd,
+                app_id=APP_USER_MODEL_ID,
+            )
+        except Exception:
+            pass
+        try:
+            import System
+            import System.Drawing
+
+            def _set_winforms_icon() -> None:
+                try:
+                    native.ShowIcon = True
+                    native.Icon = System.Drawing.Icon(icon_arg)
+                except Exception:
+                    pass
+
+            if getattr(native, "InvokeRequired", False):
+                native.BeginInvoke(System.Action(_set_winforms_icon))
+            else:
+                _set_winforms_icon()
+        except Exception:
+            pass
 
     def _on_started() -> None:
         native = getattr(window, "native", None)
         if native is None:
             return
 
-        # 1. Apply Windows titlebar + taskbar icon cleanly on HWND
-        if icon_arg:
-            try:
-                hwnd = int(native.Handle.ToInt64())
-                IMAGE_ICON = 1
-                LR_LOADFROMFILE = 0x00000010
-                WM_SETICON = 0x0080
-                ICON_SMALL = 0
-                ICON_BIG = 1
-                h_small = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-                h_big = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
-                if h_small:
-                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
-                if h_big:
-                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
-            except Exception:
-                pass
+        # 1. Apply WinForms Form.Icon + Win32 HICON/ClassIcon + Taskbar AppUserModelID PropertyStore
+        _apply_native_icon()
 
         # 2. Grant Microphone & ClipboardRead permissions for local 127.0.0.1 inside Edge WebView2
         try:
@@ -241,6 +266,7 @@ def main() -> None:
         return True
 
     window.events.closing += _on_closing
+    window.events.shown += _apply_native_icon
 
     try:
         webview.start(func=_on_started, icon=icon_arg)

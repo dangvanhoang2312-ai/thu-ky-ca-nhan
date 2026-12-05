@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from core.win_icon import APP_USER_MODEL_ID, refresh_shell_icon_cache
+
 
 VN_SHORTCUT_NAME = "Thư ký của Hoàng.lnk"
 
@@ -50,6 +52,7 @@ def create_windows_shortcuts(project_dir: Path | None = None, include_desktop_an
 
     esc = lambda s: s.replace("'", "''")
     # Save via pure-ASCII temp path first (WScript.Shell COM Save() mangles non-CP1252 characters like 'ư'/'ủ'),
+    # stamp AppUserModelID onto the .lnk via IPropertyStore so Windows Taskbar binds our custom icon cleanly,
     # then copy via Python wide-Unicode Win32 APIs to exact UTF-16 filenames ("Thư ký của Hoàng.lnk").
     with tempfile.TemporaryDirectory() as tmpdir:
         ascii_tmp_lnk = Path(tmpdir) / "assistant_shortcut.lnk"
@@ -64,6 +67,39 @@ def create_windows_shortcuts(project_dir: Path | None = None, include_desktop_an
             "$sc.Description = 'Thu ky cua Hoang - Local Personal Assistant'",
             "$sc.WindowStyle = 1",
             "$sc.Save()",
+            "$cs = @'",
+            "using System;",
+            "using System.Runtime.InteropServices;",
+            "using System.Runtime.InteropServices.ComTypes;",
+            "public static class LnkAppId {",
+            "  [StructLayout(LayoutKind.Sequential, Pack=4)]",
+            "  public struct PROPERTYKEY { public Guid fmtid; public uint pid; }",
+            "  [StructLayout(LayoutKind.Explicit)]",
+            "  public struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr ptr; }",
+            '  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+            "  interface IPropertyStore {",
+            "    uint GetCount(out uint cProps);",
+            "    uint GetAt(uint iProp, out PROPERTYKEY pkey);",
+            "    uint GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);",
+            "    uint SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);",
+            "    uint Commit();",
+            "  }",
+            '  [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLink {}',
+            "  public static void Stamp(string lnkPath, string appId) {",
+            "    var sl = new ShellLink();",
+            "    ((IPersistFile)sl).Load(lnkPath, 2);",
+            "    var ps = (IPropertyStore)sl;",
+            '    var pk = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };',
+            "    var pv = new PROPVARIANT { vt = 31, ptr = Marshal.StringToCoTaskMemUni(appId) };",
+            "    ps.SetValue(ref pk, ref pv);",
+            "    Marshal.FreeCoTaskMem(pv.ptr);",
+            "    ps.Commit();",
+            "    ((IPersistFile)sl).Save(lnkPath, true);",
+            "  }",
+            "}",
+            "'@",
+            "Add-Type -TypeDefinition $cs",
+            f"[LnkAppId]::Stamp('{esc(str(ascii_tmp_lnk))}', '{esc(APP_USER_MODEL_ID)}')",
         ]
         encoded = base64.b64encode("\n".join(ps_lines).encode("utf-16le")).decode("ascii")
         res = subprocess.run(
@@ -79,6 +115,7 @@ def create_windows_shortcuts(project_dir: Path | None = None, include_desktop_an
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ascii_tmp_lnk, dest)
             created.append(dest)
+        refresh_shell_icon_cache()
         return created
 
 

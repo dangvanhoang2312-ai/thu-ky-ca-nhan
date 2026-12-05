@@ -48,10 +48,18 @@ class KnowledgeReviewRestorePayload(BaseModel):
 
 
 class SleepHoursPayload(BaseModel):
-    sleep_hours: float = Field(..., ge=0.0, le=16.0)
+    sleep_hours: float = Field(..., ge=0.0, le=24.0)
     target_date: str | None = None
     sleep_start: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     sleep_end: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+
+
+class TimeAllocationPayload(BaseModel):
+    changed_field: str = Field(..., pattern=r"^(sleep|work|free)$")
+    sleep_hours: float = Field(..., ge=0.0, le=24.0)
+    work_hours: float = Field(..., ge=0.0, le=24.0)
+    free_hours: float = Field(..., ge=0.0, le=24.0)
+    target_date: str | None = None
 
 
 class MorningLogPayload(BaseModel):
@@ -231,6 +239,133 @@ class JournalService:
         self.record_event("sleep_updated", f"Ngủ {round(sleep_mins / 60.0, 1)}h", "", resolved_date)
         return {"ok": True, "sleep_hours": round(sleep_mins / 60.0, 1), "analytics": self.compute_daily_time_analytics(resolved_date)}
 
+    def save_time_allocation(
+        self,
+        changed_field: str,
+        sleep_hours: float,
+        work_hours: float,
+        free_hours: float,
+        target_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist 24h-balanced allocation across Sleep/Fixed, Study/Work, and Leisure/Free."""
+        resolved_date = target_date or date.today().isoformat()
+        s = max(0, min(1440, round(float(sleep_hours) * 60)))
+        w = max(0, min(1440, round(float(work_hours) * 60)))
+        f = max(0, min(1440, round(float(free_hours) * 60)))
+
+        if changed_field == "sleep":
+            w = min(w, 1440 - s)
+            f = 1440 - s - w
+        elif changed_field == "work":
+            s = min(s, 1440 - w)
+            f = 1440 - s - w
+        else:  # free
+            if s + f > 1440:
+                s = 1440 - f
+                w = 0
+            else:
+                w = 1440 - s - f
+
+        with self.ctx.db.session() as conn:
+            done_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT duration_minutes, source FROM schedule_items WHERE target_date = ? AND status = 'done'",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            chk_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT duration_minutes FROM time_checkins WHERE log_date = ? AND category = 'work'",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            base_work = sum(
+                max(5, int(r.get("duration_minutes") or 60))
+                for r in done_rows
+                if r.get("source") != "free_optimized"
+            ) + sum(max(5, int(c.get("duration_minutes") or 30)) for c in chk_rows)
+            work_offset = w - base_work
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO daily_morning_logs(
+                    log_date, sleep_time, wake_time, morning_summary, sleep_minutes, hygiene_minutes, work_offset_minutes, created_at
+                )
+                VALUES (?, '23:00', '07:00', '', ?, 45, ?, ?)
+                ON CONFLICT(log_date) DO UPDATE SET
+                    sleep_minutes = excluded.sleep_minutes,
+                    work_offset_minutes = excluded.work_offset_minutes
+                """,
+                (resolved_date, s, work_offset, now),
+            )
+        self.record_event(
+            "time_allocation_updated",
+            f"Cân đối 24h: Ngủ {round(s / 60.0, 1)}h • Học/Làm {round(w / 60.0, 1)}h • Rảnh {round(f / 60.0, 1)}h",
+            "",
+            resolved_date,
+        )
+        return {
+            "ok": True,
+            "sleep_hours": round(s / 60.0, 1),
+            "work_hours": round(w / 60.0, 1),
+            "free_hours": round(f / 60.0, 1),
+            "analytics": self.compute_daily_time_analytics(resolved_date),
+        }
+
+    def list_analytics_history(self, limit: int = 14) -> list[dict[str, Any]]:
+        """List recent dates' 24h performance stats for quick history inspection & 2-way navigation."""
+        today = date.today()
+        candidate_dates = {(today - timedelta(days=i)).isoformat() for i in range(7)}
+        with self.ctx.db.session() as conn:
+            for sql in (
+                "SELECT DISTINCT target_date AS d FROM schedule_items WHERE status != 'cancelled'",
+                "SELECT DISTINCT log_date AS d FROM daily_morning_logs",
+                "SELECT DISTINCT log_date AS d FROM time_checkins",
+                "SELECT DISTINCT summary_date AS d FROM daily_summaries",
+            ):
+                for row in conn.execute(sql).fetchall():
+                    if row["d"]:
+                        candidate_dates.add(str(row["d"])[:10])
+            task_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT target_date, status FROM schedule_items WHERE status != 'cancelled'"
+                ).fetchall()
+            )
+
+        counts_by_date: dict[str, dict[str, int]] = {}
+        for tr in task_rows:
+            d = str(tr["target_date"])
+            entry = counts_by_date.setdefault(d, {"completed": 0, "total": 0})
+            entry["total"] += 1
+            if tr["status"] == "done":
+                entry["completed"] += 1
+
+        ordered = sorted(
+            [d for d in candidate_dates if re.match(r"^\d{4}-\d{2}-\d{2}$", d) and d <= today.isoformat()],
+            reverse=True,
+        )[:limit]
+
+        out: list[dict[str, Any]] = []
+        for d_str in ordered:
+            d_obj = date.fromisoformat(d_str)
+            da = self.compute_daily_time_analytics(
+                d_str,
+                now_dt=datetime.now() if d_str == today.isoformat() else datetime.combine(d_obj, datetime.max.time()),
+            )
+            c = counts_by_date.get(d_str, {"completed": 0, "total": 0})
+            out.append(
+                {
+                    "date": d_str,
+                    "sleep_hours": da["sleep_hours"],
+                    "work_hours": da["work_hours"],
+                    "free_hours": da["free_hours"],
+                    "work_vs_8h": da["percentages"]["work_vs_8h"],
+                    "completed_count": c["completed"],
+                    "total_count": c["total"],
+                }
+            )
+        return out
+
     def compute_daily_time_analytics(
         self,
         target_date: str | None = None,
@@ -271,7 +406,12 @@ class JournalService:
 
         # 8-8-8 Sleep: user-entered sleep_minutes or standard 8h (480m)
         sleep_minutes = int(morning["sleep_minutes"]) if morning and morning["sleep_minutes"] is not None else 480
-        sleep_minutes = max(0, min(960, sleep_minutes))
+        sleep_minutes = max(0, min(1440, sleep_minutes))
+        work_offset_minutes = (
+            int(morning["work_offset_minutes"])
+            if morning and "work_offset_minutes" in morning.keys() and morning["work_offset_minutes"] is not None
+            else 0
+        )
         if morning and morning["sleep_time"] and morning["wake_time"] and (
             morning["sleep_time"] != "23:00" or morning["wake_time"] != "07:00"
         ):
@@ -283,7 +423,7 @@ class JournalService:
                 _fill_range(0, me, "hygiene")
                 _fill_range(ms, 1440, "hygiene")
         else:
-            _fill_range(0, min(480, sleep_minutes), "hygiene")
+            _fill_range(0, min(1440, sleep_minutes), "hygiene")
 
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
@@ -296,7 +436,7 @@ class JournalService:
                 _fill_range(0, e_m, "hygiene")
                 _fill_range(s_m, 1440, "hygiene")
 
-        # 8-8-8 Work: completed scheduled tasks + quick work additions (+30p / +60p / +90p)
+        # 8-8-8 Work: completed scheduled tasks + quick work check-ins + manual stepper offset
         completed_task_minutes = 0
         for it in schedule_rows:
             dur = max(5, int(it.get("duration_minutes") or 60))
@@ -315,9 +455,32 @@ class JournalService:
                 c_m = time_to_minutes(ck["checkin_time"])
                 _fill_range(c_m - dur, c_m, "work")
 
-        actual_work_minutes = completed_task_minutes + quick_work_minutes
+        actual_work_minutes = max(0, completed_task_minutes + quick_work_minutes + work_offset_minutes)
         capped_work_minutes = min(max(0, 1440 - sleep_minutes), actual_work_minutes)
         free_minutes = max(0, 1440 - sleep_minutes - capped_work_minutes)
+
+        # Reflect stepper allocations cleanly onto the 24h ruler slots (keeping explicit timed slots intact)
+        cur_work_slots = sum(1 for x in slots if x == "work")
+        if capped_work_minutes > cur_work_slots:
+            need = capped_work_minutes - cur_work_slots
+            for m in list(range(480, 1440)) + list(range(0, 480)):
+                if need <= 0:
+                    break
+                if slots[m] is None:
+                    slots[m] = "work"
+                    need -= 1
+        elif capped_work_minutes < cur_work_slots and work_offset_minutes < 0:
+            excess = cur_work_slots - capped_work_minutes
+            for m in range(1439, -1, -1):
+                if excess <= 0:
+                    break
+                if slots[m] == "work":
+                    slots[m] = "free"
+                    excess -= 1
+
+        for m in range(1440):
+            if slots[m] is None:
+                slots[m] = "free"
 
         pct_sleep = round(sleep_minutes * 100.0 / 1440.0, 1)
         pct_work = round(capped_work_minutes * 100.0 / 1440.0, 1)
@@ -1203,6 +1366,20 @@ def create_journal_router(service: JournalService) -> APIRouter:
             sleep_start=payload.sleep_start,
             sleep_end=payload.sleep_end,
         )
+
+    @router.post("/time-allocation")
+    def set_time_allocation(payload: TimeAllocationPayload) -> dict[str, Any]:
+        return service.save_time_allocation(
+            changed_field=payload.changed_field,
+            sleep_hours=payload.sleep_hours,
+            work_hours=payload.work_hours,
+            free_hours=payload.free_hours,
+            target_date=payload.target_date,
+        )
+
+    @router.get("/analytics-history")
+    def get_analytics_history(limit: int = Query(default=14, ge=1, le=60)) -> list[dict[str, Any]]:
+        return service.list_analytics_history(limit=limit)
 
     @router.get("/knowledge-review")
     def get_knowledge_review(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
