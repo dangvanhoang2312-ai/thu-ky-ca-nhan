@@ -358,7 +358,10 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert index_res.status_code == 200
     html = index_res.text
 
-    # Simplified single-screen 3-region layout elements
+    # Simplified single-screen 3-region layout elements ("Thư ký của Hoàng")
+    assert "<title>Thư ký của Hoàng</title>" in html
+    assert "Thư ký của Hoàng" in html
+    assert 'class="local-chip"' not in html
     assert "btn-open-goals" in html
     assert "btn-open-settings" in html
     assert "unified-input-frame" in html
@@ -378,6 +381,8 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert "qa-image-input" not in html
 
     # Voice input inside Goals modal
+    assert "goals-voice-input" in html
+    assert "btn-goals-voice-all" in html
     assert "btn-goal-mic" in html
     assert "btn-routine-mic" in html
     assert "btn-free-mic" in html
@@ -391,11 +396,12 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert "qa-categories-list" in html
     assert "/assets/icon.svg" in html
 
-    # Verify local date fix & spoken routine parser
+    # Verify local date fix, spoken routine parser & 1-step voice auto-schedule
     app_js = client.get("/static/app.js").text
     assert "getLocalDateStr" in app_js
     assert "parseSpokenRoutine" in app_js
     assert "processPastedImageToNotes" in app_js
+    assert "runVoicePlanAutoToday" in app_js
     assert "toISOString().slice(0, 10)" not in app_js
 
     # Verify futuristic icon assets exist and are served
@@ -702,3 +708,27 @@ def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
     assert "webview.start(func=_apply_windows_icon, icon=icon_arg)" in main_src
     assert (root_dir / "assets" / "icon.ico").exists()
     assert (root_dir / "TroLyLichTrinh.lnk").exists()
+    assert (root_dir / "ThuKyCuaHoang.lnk").exists()
+
+
+def test_voice_goals_update_endpoint(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    res = client.post(
+        "/api/goals/voice-update",
+        json={
+            "transcript": "Mục tiêu ưu tiên là ôn thi Giải tích, tập thể dục từ 17h30 đến 18h30, rảnh thì làm 5 bài toán",
+            "apply_immediately": True,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["applied"] is True
+    assert len(body["goals"]) >= 1
+    assert len(body["fixed_routines"]) == 1
+    assert body["fixed_routines"][0]["start_time"] == "17:30"
+    assert body["fixed_routines"][0]["end_time"] == "18:30"
+    assert len(body["free_time_activities"]) == 1
+
+    ctx_res = client.get("/api/goals/context").json()
+    assert ctx_res["onboarding_completed"] is True
+    assert any("Giải tích" in g["title"] for g in ctx_res["goals"])

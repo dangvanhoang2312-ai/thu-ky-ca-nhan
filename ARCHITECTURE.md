@@ -1,4 +1,4 @@
-# ARCHITECTURE — Trợ lý Cá nhân & Tối ưu Lịch trình Cục bộ (Local-Only)
+# ARCHITECTURE — Thư ký của Hoàng (Local-Only Personal Assistant)
 
 ## 1. Mục tiêu & Nguyên tắc Thiết kế
 - **100% Local-Only & Zero External Exposure:**
@@ -23,6 +23,7 @@ local-personal-assistant/
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
 ├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
 ├── TroLyLichTrinh.lnk          # Shortcut Windows gắn icon assets/icon.ico
+├── ThuKyCuaHoang.lnk           # Shortcut Windows "Thư ký của Hoàng" gắn icon assets/icon.ico
 ├── requirements.txt            # Danh sách thư viện Python
 ├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
 ├── README.md                   # Hướng dẫn khởi động nhanh & tích hợp Gemini/Antigravity
@@ -43,7 +44,7 @@ local-personal-assistant/
 │   ├── __init__.py             # Đăng ký danh sách module hoạt động (MODULES_REGISTRY)
 │   ├── goals/                  # Module 1: Onboarding & Tab "Mục tiêu hiện tại"
 │   │   ├── __init__.py
-│   │   ├── service.py          # CRUD mục tiêu, khung giờ cố định, việc làm khi rảnh
+│   │   ├── service.py          # CRUD mục tiêu, khung giờ cố định, việc rảnh & phân tích giọng nói (/voice-update)
 │   │   └── router.py           # API /api/goals/*
 │   ├── scheduler/              # Module 2: Bộ lập lịch, Timeline, Next Action & Phát hiện xung đột
 │   │   ├── __init__.py

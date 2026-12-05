@@ -325,9 +325,56 @@ function startSingleFieldVoice(buttonEl, onFinalText) {
 }
 
 function setupGoalsHandlers() {
+  const applyVoiceGoalsText = async (rawText) => {
+    const transcript = (rawText || "").trim();
+    if (!transcript) return;
+    try {
+      const parsed = await api("/api/goals/voice-update", {
+        method: "POST",
+        body: JSON.stringify({ transcript, apply_immediately: false }),
+      });
+      for (const g of parsed.goals || []) state.draftGoals.push(g);
+      for (const r of parsed.fixed_routines || []) state.draftRoutines.push(r);
+      for (const f of parsed.free_time_activities || []) state.draftFree.push(f);
+      renderGoalsEditor();
+      document.getElementById("goals-voice-input").value = "";
+      const totalAdded = (parsed.goals?.length || 0) + (parsed.fixed_routines?.length || 0) + (parsed.free_time_activities?.length || 0);
+      showBanner(totalAdded ? `Đã trích xuất ${totalAdded} mục từ giọng nói!` : "Chưa tách được mục nào, hãy nói rõ hơn.");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+
+  document.getElementById("btn-goals-voice-all").addEventListener("click", (e) => {
+    startSingleFieldVoice(e.currentTarget, (text) => {
+      document.getElementById("goals-voice-input").value = text;
+      applyVoiceGoalsText(text);
+    });
+  });
+  document.getElementById("btn-goals-voice-parse").addEventListener("click", () => {
+    applyVoiceGoalsText(document.getElementById("goals-voice-input").value);
+  });
+  document.getElementById("goals-voice-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      applyVoiceGoalsText(e.currentTarget.value);
+    }
+  });
+
   document.getElementById("btn-goal-mic").addEventListener("click", (e) => {
     startSingleFieldVoice(e.currentTarget, (text) => {
-      document.getElementById("new-goal-title").value = text;
+      const title = text.trim();
+      if (!title) return;
+      document.getElementById("new-goal-title").value = title;
+      state.draftGoals.push({
+        title,
+        priority: Number(document.getElementById("new-goal-prio").value),
+        keywords: document.getElementById("new-goal-kw").value.trim(),
+        description: "",
+      });
+      document.getElementById("new-goal-title").value = "";
+      renderGoalsEditor();
+      showBanner(`Đã thêm mục tiêu: ${title}`);
     });
   });
 
@@ -337,12 +384,34 @@ function setupGoalsHandlers() {
       document.getElementById("new-routine-title").value = parsed.title;
       if (parsed.start_time) document.getElementById("new-routine-start").value = parsed.start_time;
       if (parsed.end_time) document.getElementById("new-routine-end").value = parsed.end_time;
+      if (parsed.title && parsed.start_time && parsed.end_time) {
+        state.draftRoutines.push({
+          title: parsed.title,
+          start_time: parsed.start_time,
+          end_time: parsed.end_time,
+          days_of_week: document.getElementById("new-routine-days").value,
+          category: "routine",
+        });
+        document.getElementById("new-routine-title").value = "";
+        renderGoalsEditor();
+        showBanner(`Đã thêm lịch cố định: ${parsed.start_time}–${parsed.end_time} ${parsed.title}`);
+      }
     });
   });
 
   document.getElementById("btn-free-mic").addEventListener("click", (e) => {
     startSingleFieldVoice(e.currentTarget, (text) => {
-      document.getElementById("new-free-title").value = text;
+      const title = text.trim();
+      if (!title) return;
+      state.draftFree.push({
+        title,
+        est_minutes: Number(document.getElementById("new-free-mins").value || 30),
+        priority: Number(document.getElementById("new-free-prio").value),
+        goal_title: document.getElementById("new-free-goal").value || null,
+      });
+      document.getElementById("new-free-title").value = "";
+      renderGoalsEditor();
+      showBanner(`Đã thêm việc lúc rảnh: ${title}`);
     });
   });
 
@@ -805,17 +874,34 @@ function setupQuickActionBar() {
   const micBtn = document.getElementById("btn-mic-toggle");
   const micStatus = document.getElementById("mic-status");
 
-  const runVoicePlan = async () => {
-    const text = input.value.trim();
+  const runVoicePlanAutoToday = async (overrideText = null) => {
+    const text = (overrideText !== null ? overrideText : input.value).trim();
     if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
+
+    // Always schedule into today's local date automatically with zero extra confirmation clicks
+    setTimelineDateToToday(false);
+    const today = getLocalDateStr();
     switchRightPane("feed");
+
     try {
       const proposal = await api("/api/voice/plan", {
         method: "POST",
-        body: JSON.stringify({ transcript: text, target_date: state.selectedDate }),
+        body: JSON.stringify({ transcript: text, target_date: today }),
       });
       state.lastVoiceProposal = proposal;
-      renderVoiceProposalInFeed(proposal);
+
+      let appliedIds = [];
+      if (proposal.proposed_items?.length) {
+        const applyRes = await api("/api/voice/apply", {
+          method: "POST",
+          body: JSON.stringify({ items: proposal.proposed_items }),
+        });
+        appliedIds = (applyRes.saved_items || []).map((x) => x.id);
+        await loadTimeline();
+        input.value = "";
+        showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
+      }
+      renderVoiceProposalInFeed(proposal, appliedIds);
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -833,7 +919,7 @@ function setupQuickActionBar() {
         const blob = item.getAsFile();
         if (blob) {
           setPendingPastedImage(blob);
-          showBanner("Đã nhận ảnh Ctrl+V! Bấm 'Chèn ảnh (Lưu thông tin)' hoặc 'Hỏi nhanh'.");
+          showBanner("Đã nhận ảnh Ctrl+V! Bấm 'Chèn ảnh' để lưu hoặc 'Hỏi nhanh'.");
         }
         break;
       }
@@ -846,14 +932,14 @@ function setupQuickActionBar() {
       const val = input.value.trim();
       const looksLikeSchedule = !val.endsWith("?") && /\b(hôm nay|ngày mai|trước|lúc|từ|giờ|họp|nộp|làm)\b/i.test(val);
       if (looksLikeSchedule && !state.pendingQAImage) {
-        runVoicePlan();
+        runVoicePlanAutoToday(val);
       } else {
         executeQuickQA();
       }
     }
   });
 
-  // Web Speech API (vi-VN) for unified Mic button
+  // Web Speech API (vi-VN) for unified Mic button -> auto-analyze & auto-schedule today immediately
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   micBtn.addEventListener("click", () => {
     if (!SpeechRec) {
@@ -889,11 +975,7 @@ function setupQuickActionBar() {
       micStatus.textContent = "";
       const spoken = input.value.trim();
       if (spoken) {
-        if (spoken.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai )/i.test(spoken)) {
-          executeQuickQA();
-        } else {
-          runVoicePlan();
-        }
+        runVoicePlanAutoToday(spoken);
       }
     };
     state.recognition = rec;
@@ -903,13 +985,17 @@ function setupQuickActionBar() {
   document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
 }
 
-function renderVoiceProposalInFeed(p) {
+function renderVoiceProposalInFeed(p, appliedIds = []) {
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
 
+  const statusText = appliedIds.length
+    ? `Đã tự xếp ${appliedIds.length} việc vào lịch hôm nay (${esc(p.target_date)})`
+    : `Kế hoạch hôm nay (${esc(p.target_date)})`;
+
   let html = `
     <div class="section-row">
-      <span class="badge badge-info">${svgIcon("mic", true)} Kế hoạch đề xuất (${esc(p.target_date)})</span>
+      <span class="badge badge-note">${svgIcon("mic", true)} ${statusText}</span>
       <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
     </div>
   `;
@@ -924,11 +1010,22 @@ function renderVoiceProposalInFeed(p) {
     )
     .join("");
 
-  if (p.proposed_items.length) {
+  if (appliedIds.length) {
+    html += `<div class="row-actions"><button class="btn btn-secondary btn-sm" onclick="undoAutoVoiceItems([${appliedIds.join(",")}])">Hoàn tác</button></div>`;
+  } else if (p.proposed_items.length) {
     html += `<button class="btn btn-success btn-sm btn-block btn-ico" onclick="applyVoiceProposal()">${svgIcon("check", true)} <span>Áp dụng vào lịch trình</span></button>`;
   }
   liveBox.innerHTML = html;
 }
+
+window.undoAutoVoiceItems = async (ids) => {
+  for (const id of ids) {
+    await api(`/api/scheduler/items/${id}`, { method: "DELETE" }).catch(() => {});
+  }
+  document.getElementById("active-assistant-card").classList.add("hidden");
+  await loadTimeline();
+  showBanner("Đã hoàn tác các việc vừa xếp.");
+};
 
 function renderQAResultInFeed(res) {
   const liveBox = document.getElementById("active-assistant-card");

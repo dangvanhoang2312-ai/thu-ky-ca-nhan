@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from core.database import DatabaseManager, utc_now_iso
 from core.plugin_manager import AppContext
+
+
+def _norm_hhmm(h_str: str, m_str: str | None, period: str = "") -> str:
+    h = int(h_str)
+    mins = 30 if m_str == "rưỡi" else (int(m_str) if m_str else 0)
+    p = (period or "").lower().strip()
+    if p in ("chiều", "tối", "đêm") and h < 12:
+        h += 12
+    elif p == "trưa" and 1 <= h <= 10:
+        h += 12
+    h = max(0, min(23, h))
+    mins = max(0, min(59, mins))
+    return f"{h:02d}:{mins:02d}"
 
 
 class GoalsService:
@@ -224,3 +238,78 @@ class GoalsService:
             changed = cur.rowcount > 0
         self._emit_updated()
         return changed
+
+    def parse_spoken_goals(self, transcript: str, apply_immediately: bool = False) -> dict[str, Any]:
+        """Parse Vietnamese spoken goals/routines/free-time updates and optionally persist immediately."""
+        text = (transcript or "").strip()
+        if not text:
+            raise ValueError("Nội dung giọng nói đang trống.")
+
+        clauses = [c.strip() for c in re.split(r"[,;\n]+|\b(?:và|rồi|sau đó)\b", text, flags=re.I) if c.strip()]
+        range_pat = re.compile(
+            r"(?:từ\s+)?(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?\s*"
+            r"(?:đến|tới|-|–)\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+            re.I,
+        )
+
+        parsed_goals: list[dict[str, Any]] = []
+        parsed_routines: list[dict[str, Any]] = []
+        parsed_free: list[dict[str, Any]] = []
+
+        for cl in clauses:
+            low = cl.lower()
+            m_range = range_pat.search(cl)
+            if m_range:
+                p1 = m_range.group(3) or m_range.group(6) or ""
+                p2 = m_range.group(6) or m_range.group(3) or ""
+                s_t = _norm_hhmm(m_range.group(1), m_range.group(2), p1)
+                e_t = _norm_hhmm(m_range.group(4), m_range.group(5), p2)
+                if e_t <= s_t and int(m_range.group(4)) < 12 and not m_range.group(6):
+                    e_t = _norm_hhmm(m_range.group(4), m_range.group(5), "chiều")
+                title = (cl[: m_range.start()] + " " + cl[m_range.end() :]).strip(" ,.;:-")
+                title = re.sub(r"^(?:lịch cố định|khung giờ cố định|cố định)\s*(?:là|:)?\s*", "", title, flags=re.I).strip()
+                parsed_routines.append(
+                    {
+                        "title": (title or cl)[:120],
+                        "start_time": s_t,
+                        "end_time": e_t,
+                        "days_of_week": "daily",
+                        "category": "routine",
+                    }
+                )
+            elif any(k in low for k in ("rảnh", "lúc rảnh", "thời gian rảnh", "khi rảnh")):
+                title = re.sub(
+                    r"^(?:khi|lúc|nếu có)?\s*(?:thời gian)?\s*rảnh\s*(?:thì|sẽ|muốn|làm)?\s*",
+                    "",
+                    cl,
+                    flags=re.I,
+                ).strip(" ,.;:-")
+                if title:
+                    parsed_free.append({"title": title[0].upper() + title[1:], "est_minutes": 30, "priority": 4})
+            else:
+                prio = 5 if any(k in low for k in ("ưu tiên cao", "quan trọng nhất", "hàng đầu")) else 4
+                title = re.sub(
+                    r"^(?:mục tiêu(?:\s+ưu tiên|\s+hiện tại)?\s*(?:là|:)?|tôi muốn|cần)\s*",
+                    "",
+                    cl,
+                    flags=re.I,
+                ).strip(" ,.;:-")
+                if title:
+                    parsed_goals.append(
+                        {"title": title[0].upper() + title[1:], "priority": prio, "keywords": "", "description": ""}
+                    )
+
+        if apply_immediately:
+            for g in parsed_goals:
+                self.add_goal(title=g["title"], priority=g["priority"], keywords=g["keywords"])
+            for r in parsed_routines:
+                self.add_routine(**r)
+            for f in parsed_free:
+                self.add_free_activity(title=f["title"], est_minutes=f["est_minutes"], priority=f["priority"])
+
+        return {
+            "goals": parsed_goals,
+            "fixed_routines": parsed_routines,
+            "free_time_activities": parsed_free,
+            "applied": apply_immediately,
+        }

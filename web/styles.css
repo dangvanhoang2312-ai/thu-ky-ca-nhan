@@ -690,6 +690,17 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(56
 .checkbox-inline { display: flex; align-items: center; gap: 6px; font-size: 0.84rem; cursor: pointer; }
 .divider { height: 1px; background: var(--border); }
 
+.goals-voice-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+}
+.goals-voice-bar input { flex: 1; }
+
 .goals-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .full-span { grid-column: 1 / -1; }
 .subcard { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }

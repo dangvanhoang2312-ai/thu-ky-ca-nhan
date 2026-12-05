@@ -40,6 +40,11 @@ class OnboardingBundlePayload(BaseModel):
     replace_existing: bool = True
 
 
+class VoiceGoalsPayload(BaseModel):
+    transcript: str = Field(..., min_length=2, max_length=2000)
+    apply_immediately: bool = False
+
+
 def create_goals_router(service: GoalsService) -> APIRouter:
     router = APIRouter(prefix="/api/goals", tags=["goals"])
 
@@ -57,6 +62,16 @@ def create_goals_router(service: GoalsService) -> APIRouter:
             free_activities=[a.model_dump() for a in payload.free_time_activities],
             replace_existing=payload.replace_existing,
         )
+
+    @router.post("/voice-update")
+    def voice_update_goals(payload: VoiceGoalsPayload) -> dict[str, Any]:
+        try:
+            return service.parse_spoken_goals(
+                transcript=payload.transcript,
+                apply_immediately=payload.apply_immediately,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/items")
     def add_goal(payload: GoalPayload) -> dict[str, Any]:

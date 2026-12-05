@@ -32,7 +32,7 @@ class AppConfig:
     assets_dir: Path = ASSETS_DIR
     gemini_secret_path: Path = DEFAULT_GEMINI_SECRET_PATH
     hotkey: str = "<ctrl>+<shift>+s"
-    app_name: str = "Trợ Lý Lịch Trình Cục Bộ"
+    app_name: str = "Thư ký của Hoàng"
     app_id: str = "hoang.local.assistant.v2"
 
     def __post_init__(self) -> None:
