@@ -285,9 +285,9 @@ class GoalsService:
                     flags=re.I,
                 ).strip(" ,.;:-")
                 if title:
-                    parsed_free.append({"title": title[0].upper() + title[1:], "est_minutes": 30, "priority": 4})
+                    parsed_free.append({"title": title[0].upper() + title[1:], "est_minutes": 30, "priority": 3})
             else:
-                prio = 5 if any(k in low for k in ("ưu tiên cao", "quan trọng nhất", "hàng đầu")) else 4
+                prio = 4 if any(k in low for k in ("ưu tiên cao", "quan trọng nhất", "hàng đầu", "mức 4")) else 3
                 title = re.sub(
                     r"^(?:mục tiêu(?:\s+ưu tiên|\s+hiện tại)?\s*(?:là|:)?|tôi muốn|cần)\s*",
                     "",

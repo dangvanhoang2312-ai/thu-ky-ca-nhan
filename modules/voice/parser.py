@@ -33,6 +33,85 @@ def stitch_hesitation_transcript(text: str) -> str:
     return cleaned
 
 
+def classify_user_intent(transcript: str, has_image: bool = False) -> dict[str, Any]:
+    """Classify user voice/text input into schedule, search, note/image_note, or uncertain."""
+    cleaned = stitch_hesitation_transcript(transcript)
+    low = cleaned.lower()
+
+    if has_image:
+        qa_cues = "?" in cleaned or bool(
+            re.search(r"\b(là gì|tại sao|vì sao|lỗi|sửa|giải|giải thích|tìm|tra|dịch|nội dung gì|hỏi)\b", low)
+        )
+        note_cues = bool(re.search(r"\b(lưu|ghi chú|chèn ảnh|nhớ|lịch|thời khóa biểu|deadline|nốt)\b", low))
+        if qa_cues and not note_cues:
+            return {"intent": "search", "confident": True, "transcript": cleaned, "options": ["search", "image_note"]}
+        if note_cues and not qa_cues:
+            return {"intent": "image_note", "confident": True, "transcript": cleaned, "options": ["search", "image_note"]}
+        return {
+            "intent": "uncertain",
+            "confident": False,
+            "transcript": cleaned,
+            "question": "Ảnh vừa dán này bạn muốn tìm kiếm trên mạng hay phân tích & lưu ghi chú?",
+            "options": ["search", "image_note"],
+        }
+
+    if not cleaned:
+        return {
+            "intent": "uncertain",
+            "confident": False,
+            "transcript": "",
+            "question": "Bạn muốn tìm kiếm trên mạng hay lưu vào lịch trình?",
+            "options": ["search", "schedule"],
+        }
+
+    if re.match(r"^(?:ghi chú|lưu ghi chú|note|nhớ giúp|lưu lại)\b", low) and not re.search(
+        r"\b(\d{1,2}\s*(?:h|:|giờ)|từ\s+\d|lúc\s+\d|trước\s+\d|hôm nay|ngày mai)\b", low
+    ):
+        return {"intent": "note", "confident": True, "transcript": cleaned, "options": ["search", "schedule"]}
+
+    has_q_mark = "?" in cleaned or "？" in cleaned
+    has_search_words = bool(
+        re.search(
+            r"\b(là gì|nghĩa là gì|tại sao|vì sao|như thế nào|thế nào|ra sao|cách làm|cách sửa|hướng dẫn|"
+            r"tìm kiếm|tra cứu|tra google|search|google|bao nhiêu|ở đâu|khi nào|ai là|giá|thời tiết|"
+            r"tin tức|so sánh|review|giải thích|định nghĩa|công thức|code lỗi|error|exception)\b",
+            low,
+        )
+    )
+    has_time_expr = bool(
+        re.search(
+            r"\b(từ\s+\d|lúc\s+\d|vào\s+\d|trước\s+\d|hạn\s+\d|deadline|\d{1,2}\s*(?:h|:|giờ)|\d+(?:[.,]\d+)?\s*(?:phút|tiếng))\b",
+            low,
+        )
+    )
+    has_day_plan_word = bool(
+        re.search(
+            r"\b(hôm nay|ngày mai|ngày kia|sáng nay|trưa nay|chiều nay|tối nay|đêm nay|sáng mai|trưa mai|chiều mai|tối mai|tối hôm nay|sáng hôm nay|chiều hôm nay)\b",
+            low,
+        )
+    )
+    has_schedule_verb = bool(
+        re.search(
+            r"\b(xếp lịch|lên lịch|đặt lịch|nhắc tôi|nhắc mình|họp|nộp|đi học|đi làm|ôn thi|tập thể dục|đọc sách|chạy bộ|ngủ|ăn trưa|ăn tối|làm bài|khám|gặp)\b",
+            low,
+        )
+    )
+
+    if has_q_mark or (has_search_words and not has_time_expr):
+        return {"intent": "search", "confident": True, "transcript": cleaned, "options": ["search", "schedule"]}
+
+    if has_time_expr or (has_day_plan_word and not has_search_words) or (has_schedule_verb and not has_search_words):
+        return {"intent": "schedule", "confident": True, "transcript": cleaned, "options": ["search", "schedule"]}
+
+    return {
+        "intent": "uncertain",
+        "confident": False,
+        "transcript": cleaned,
+        "question": f"Với '{cleaned}', bạn muốn tìm kiếm trên mạng hay lưu vào lịch trình?",
+        "options": ["search", "schedule"],
+    }
+
+
 def strip_accents(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c)).replace("đ", "d").replace("Đ", "D")

@@ -380,12 +380,17 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert "capture-file-input" not in html
     assert "qa-image-input" not in html
 
-    # Voice input inside Goals modal
+    # Simplified Voice & Input inside Goals modal
     assert "goals-voice-input" in html
     assert "btn-goals-voice-all" in html
-    assert "btn-goal-mic" in html
-    assert "btn-routine-mic" in html
-    assert "btn-free-mic" in html
+    assert "goals-and-routines-list" in html
+    assert "new-free-title" in html
+    assert "new-free-mins" in html
+    assert "btn-goal-mic" not in html
+    assert "btn-routine-mic" not in html
+    assert "btn-free-mic" not in html
+    assert "new-goal-kw" not in html
+    assert "new-routine-days" not in html
 
     # Old 5-tab navigation removed
     assert 'class="tabs"' not in html
@@ -931,3 +936,68 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     cats_after = client.get("/api/qa/categories").json()
     assert len(cats_after) == 1
     assert cats_after[0]["items"][0]["question"] == "FastAPI là gì?"
+
+
+def test_intent_classification_and_simplified_goals_modal(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+
+    # 1. Schedule intent
+    s_res = client.post("/api/voice/classify-intent", json={"transcript": "tối hôm nay đọc sách 45 phút"}).json()
+    assert s_res["intent"] == "schedule"
+    assert s_res["confident"] is True
+
+    # 2. Search intent (weather / lookup / question)
+    q1 = client.post("/api/voice/classify-intent", json={"transcript": "Python FastAPI là gì?"}).json()
+    assert q1["intent"] == "search"
+    assert q1["confident"] is True
+
+    q2 = client.post("/api/voice/classify-intent", json={"transcript": "hôm nay thời tiết Hà Nội thế nào"}).json()
+    assert q2["intent"] == "search"
+    assert q2["confident"] is True
+
+    # 3. Uncertain phrase -> shows quick choice options [Tìm kiếm trên mạng] & [Lưu vào lịch trình]
+    u_res = client.post("/api/voice/classify-intent", json={"transcript": "Docker Compose"}).json()
+    assert u_res["intent"] == "uncertain"
+    assert u_res["confident"] is False
+    assert u_res["options"] == ["search", "schedule"]
+
+    # 4. With pasted clipboard image
+    img_note = client.post(
+        "/api/voice/classify-intent",
+        json={"transcript": "lưu ảnh lịch thi vào ghi chú", "has_image": True},
+    ).json()
+    assert img_note["intent"] == "image_note"
+    assert img_note["confident"] is True
+
+    img_uncertain = client.post(
+        "/api/voice/classify-intent",
+        json={"transcript": "Docker", "has_image": True},
+    ).json()
+    assert img_uncertain["intent"] == "uncertain"
+    assert img_uncertain["options"] == ["search", "image_note"]
+
+    # 5. RAM transcribe in auto mode routes non-schedule query WITHOUT inserting to schedule
+    gemini_store = ctx.get_service("gemini_store")
+    voice_svc = ctx.get_service("voice")
+    gemini_store.save(api_key="AIzaSyAutoIntentRam", model="gemini-3.5-flash-lite", enabled=True)
+
+    def _mock_search_speech(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "AsyncIO là gì?"}]}}]})
+
+    voice_svc.transport = httpx.MockTransport(_mock_search_speech)
+    fake_wav = b"RIFF" + b"\x00" * 4 + b"WAVEfmt " + b"\x00" * 28 + b"data" + b"\x01\x02" * 512
+    ram_auto = client.post(
+        f"/api/voice/transcribe-ram?mode=auto&target_date={date.today().isoformat()}",
+        content=fake_wav,
+        headers={"Content-Type": "audio/wav"},
+    )
+    assert ram_auto.status_code == 200
+    assert ram_auto.json()["intent"] == "search"
+    assert client.get("/api/scheduler/items").json() == []
+
+    # 6. Verify frontend contains quick disambiguation buttons and simplified Goals layout
+    root_dir = Path(__file__).resolve().parent.parent
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+    assert "Tìm kiếm trên mạng" in app_js
+    assert "Lưu vào lịch trình" in app_js
+    assert "resolveUncertainIntent" in app_js

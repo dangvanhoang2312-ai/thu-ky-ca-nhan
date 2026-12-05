@@ -771,6 +771,17 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(56
 .clarify-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .clarify-controls input { padding: 4px 6px; font-size: 0.78rem; }
 
+.intent-choice-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.intent-choice-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 880px) {
-  .workspace, .goals-grid, .summary-layout { grid-template-columns: 1fr; }
+  .workspace, .summary-layout { grid-template-columns: 1fr; }
 }

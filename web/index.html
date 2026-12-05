@@ -35,7 +35,7 @@
             <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
             <span>Mục tiêu hiện tại</span>
           </h3>
-          <p class="muted">Nhập tay hoặc bấm biểu tượng Mic để nói mục tiêu &amp; lịch cố định bằng tiếng Việt.</p>
+          <p class="muted">Nhập hoặc bấm Nói để thiết lập mục tiêu &amp; khung giờ cố định.</p>
         </div>
         <button type="button" class="btn-icon" id="close-goals-modal" aria-label="Đóng">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -43,72 +43,33 @@
       </div>
 
       <div class="goals-voice-bar">
-        <input type="text" id="goals-voice-input" placeholder="Nói hoặc nhập nhanh mục tiêu (VD: 'Mục tiêu ưu tiên ôn Giải tích, tập thể dục từ 17h30 đến 18h30, rảnh làm 5 bài toán')..." />
-        <button type="button" id="btn-goals-voice-all" class="btn btn-accent btn-sm btn-ico" title="Nói để tự phân tích mục tiêu & lịch cố định">
+        <input type="text" id="goals-voice-input" placeholder="Nhập hoặc nói mục tiêu &amp; khung giờ cố định (VD: 'Ôn Giải tích, tập thể dục từ 17h30 đến 18h30')..." />
+        <select id="new-goal-prio" title="Mức ưu tiên">
+          <option value="4">Ưu tiên mức 4</option>
+          <option value="3" selected>Ưu tiên mức 3</option>
+          <option value="2">Ưu tiên mức 2</option>
+          <option value="1">Ưu tiên mức 1</option>
+        </select>
+        <button type="button" id="btn-goals-voice-all" class="btn btn-accent btn-sm btn-ico" title="Bấm nói / Bấm dừng">
           <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-          <span>Nói mục tiêu</span>
+          <span>Nói</span>
         </button>
-        <button type="button" id="btn-goals-voice-parse" class="btn btn-secondary btn-sm">Phân tích</button>
+        <button type="button" id="btn-goals-voice-parse" class="btn btn-secondary btn-sm">Thêm</button>
       </div>
 
-      <div class="goals-grid">
-        <div class="subcard">
-          <h4>Mục tiêu ưu tiên</h4>
-          <div class="inline-adder">
-            <input type="text" id="new-goal-title" placeholder="VD: Ôn thi Giải tích..." />
-            <button type="button" id="btn-goal-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói mục tiêu tiếng Việt">
-              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-            </button>
-            <select id="new-goal-prio">
-              <option value="4">Ưu tiên mức 4</option>
-              <option value="3" selected>Ưu tiên mức 3</option>
-              <option value="2">Ưu tiên mức 2</option>
-              <option value="1">Ưu tiên mức 1</option>
-            </select>
-            <input type="text" id="new-goal-kw" placeholder="Từ khóa" />
-            <button type="button" id="btn-add-goal-row" class="btn btn-secondary btn-sm">+</button>
-          </div>
-          <div id="goals-editor-list" class="editor-list"></div>
-        </div>
+      <div id="goals-and-routines-section" class="subcard hidden">
+        <h4>Mục tiêu &amp; Lịch cố định</h4>
+        <div id="goals-and-routines-list" class="editor-list"></div>
+      </div>
 
-        <div class="subcard">
-          <h4>Khung giờ cố định</h4>
-          <div class="inline-adder">
-            <input type="text" id="new-routine-title" placeholder="VD: Ngủ trưa từ 12h đến 13h..." />
-            <button type="button" id="btn-routine-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói lịch cố định (VD: Tập thể dục từ 17h30 đến 18h30)">
-              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-            </button>
-            <input type="time" id="new-routine-start" value="12:00" />
-            <input type="time" id="new-routine-end" value="13:00" />
-            <select id="new-routine-days">
-              <option value="daily">Hàng ngày</option>
-              <option value="weekdays">Thứ 2–6</option>
-              <option value="weekends">Cuối tuần</option>
-            </select>
-            <button type="button" id="btn-add-routine-row" class="btn btn-secondary btn-sm">+</button>
-          </div>
-          <div id="routines-editor-list" class="editor-list"></div>
+      <div class="subcard">
+        <h4>Việc làm khi rảnh</h4>
+        <div class="inline-adder">
+          <input type="text" id="new-free-title" placeholder="VD: Giải 5 bài tập trọng tâm..." />
+          <input type="number" id="new-free-mins" value="30" min="5" max="240" title="Số phút" style="width:78px;" />
+          <button type="button" id="btn-add-free-row" class="btn btn-secondary btn-sm">+</button>
         </div>
-
-        <div class="subcard full-span">
-          <h4>Việc muốn làm khi có thời gian rảnh</h4>
-          <div class="inline-adder">
-            <input type="text" id="new-free-title" placeholder="VD: Giải 5 bài tập trọng tâm..." />
-            <button type="button" id="btn-free-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói việc muốn làm khi rảnh">
-              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-            </button>
-            <input type="number" id="new-free-mins" value="30" min="5" max="240" title="Số phút" />
-            <select id="new-free-prio">
-              <option value="4">Ưu tiên mức 4</option>
-              <option value="3" selected>Ưu tiên mức 3</option>
-              <option value="2">Ưu tiên mức 2</option>
-              <option value="1">Ưu tiên mức 1</option>
-            </select>
-            <select id="new-free-goal"></select>
-            <button type="button" id="btn-add-free-row" class="btn btn-secondary btn-sm">+</button>
-          </div>
-          <div id="free-editor-list" class="editor-list"></div>
-        </div>
+        <div id="free-editor-list" class="editor-list hidden"></div>
       </div>
 
       <div class="modal-footer">

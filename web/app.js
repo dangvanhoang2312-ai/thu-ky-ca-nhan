@@ -437,33 +437,29 @@ async function loadGoalsContext() {
 }
 
 function renderGoalsEditor() {
-  document.getElementById("goals-editor-list").innerHTML = state.draftGoals.length
-    ? state.draftGoals
-        .map(
-          (g, idx) => `<div class="editor-row"><span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
-        )
-        .join("")
-    : `<div class="empty-state">Chưa có mục tiêu</div>`;
+  const grSection = document.getElementById("goals-and-routines-section");
+  const grList = document.getElementById("goals-and-routines-list");
+  const rows = [
+    ...state.draftGoals.map(
+      (g, idx) =>
+        `<div class="editor-row"><span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
+    ),
+    ...state.draftRoutines.map(
+      (r, idx) =>
+        `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn-icon" onclick="removeDraftRoutine(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
+    ),
+  ];
+  grList.innerHTML = rows.join("");
+  if (grSection) grSection.classList.toggle("hidden", rows.length === 0);
 
-  document.getElementById("routines-editor-list").innerHTML = state.draftRoutines.length
-    ? state.draftRoutines
-        .map(
-          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn-icon" onclick="removeDraftRoutine(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
-        )
-        .join("")
-    : `<div class="empty-state">Chưa có khung giờ cố định</div>`;
-
-  const goalSelect = document.getElementById("new-free-goal");
-  goalSelect.innerHTML = `<option value="">-- Mục tiêu --</option>` +
-    state.draftGoals.map((g) => `<option value="${esc(g.title)}">${esc(g.title)}</option>`).join("");
-
-  document.getElementById("free-editor-list").innerHTML = state.draftFree.length
-    ? state.draftFree
-        .map(
-          (f, idx) => `<div class="editor-row"><span><strong>[${esc(priorityLabel(f.priority))}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn-icon" onclick="removeDraftFree(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
-        )
-        .join("")
-    : `<div class="empty-state">Chưa có việc lúc rảnh</div>`;
+  const freeList = document.getElementById("free-editor-list");
+  freeList.innerHTML = state.draftFree
+    .map(
+      (f, idx) =>
+        `<div class="editor-row"><span>${esc(f.title)} <span class="muted-xs">(${f.est_minutes}p)</span></span><button class="btn-icon" onclick="removeDraftFree(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
+    )
+    .join("");
+  freeList.classList.toggle("hidden", state.draftFree.length === 0);
 }
 
 window.removeDraftGoal = (idx, btnEl) => {
@@ -750,8 +746,9 @@ async function toggleClickVoiceCapture({
       if (statusEl) statusEl.textContent = "Đang xử lý giọng nói trên RAM...";
       try {
         const tDate = typeof getTargetDate === "function" ? getTargetDate() : getLocalDateStr();
+        const hasImg = Boolean(state.pendingQAImage);
         const res = await api(
-          `/api/voice/transcribe-ram?mode=${encodeURIComponent(mode)}&target_date=${encodeURIComponent(tDate)}`,
+          `/api/voice/transcribe-ram?mode=${encodeURIComponent(mode)}&has_image=${hasImg}&target_date=${encodeURIComponent(tDate)}`,
           {
             method: "POST",
             headers: { "Content-Type": "audio/wav" },
@@ -793,18 +790,21 @@ function setupGoalsHandlers() {
   const applyVoiceGoalsText = async (rawText) => {
     const transcript = (rawText || "").trim();
     if (!transcript) return;
+    const chosenPrio = Number(document.getElementById("new-goal-prio")?.value || 3);
     try {
       const parsed = await api("/api/goals/voice-update", {
         method: "POST",
         body: JSON.stringify({ transcript, apply_immediately: false }),
       });
-      for (const g of parsed.goals || []) state.draftGoals.push(g);
+      for (const g of parsed.goals || []) {
+        state.draftGoals.push({ ...g, priority: chosenPrio !== 3 ? chosenPrio : g.priority });
+      }
       for (const r of parsed.fixed_routines || []) state.draftRoutines.push(r);
       for (const f of parsed.free_time_activities || []) state.draftFree.push(f);
       renderGoalsEditor();
       document.getElementById("goals-voice-input").value = "";
       const totalAdded = (parsed.goals?.length || 0) + (parsed.fixed_routines?.length || 0) + (parsed.free_time_activities?.length || 0);
-      showBanner(totalAdded ? `Đã trích xuất ${totalAdded} mục từ giọng nói!` : "Chưa tách được mục nào, hãy nói rõ hơn.");
+      showBanner(totalAdded ? `Đã thêm ${totalAdded} mục!` : "Chưa tách được mục nào, hãy nhập hoặc nói rõ hơn.");
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -826,101 +826,24 @@ function setupGoalsHandlers() {
     }
   });
 
-  document.getElementById("btn-goal-mic").addEventListener("click", (e) => {
-    startSingleFieldVoice(e.currentTarget, (text) => {
-      const title = text.trim();
-      if (!title) return;
-      document.getElementById("new-goal-title").value = title;
-      state.draftGoals.push({
-        title,
-        priority: Number(document.getElementById("new-goal-prio").value),
-        keywords: document.getElementById("new-goal-kw").value.trim(),
-        description: "",
-      });
-      document.getElementById("new-goal-title").value = "";
-      renderGoalsEditor();
-      showBanner(`Đã thêm mục tiêu: ${title}`);
-    });
-  });
-
-  document.getElementById("btn-routine-mic").addEventListener("click", (e) => {
-    startSingleFieldVoice(e.currentTarget, (text) => {
-      const parsed = parseSpokenRoutine(text);
-      document.getElementById("new-routine-title").value = parsed.title;
-      if (parsed.start_time) document.getElementById("new-routine-start").value = parsed.start_time;
-      if (parsed.end_time) document.getElementById("new-routine-end").value = parsed.end_time;
-      if (parsed.title && parsed.start_time && parsed.end_time) {
-        state.draftRoutines.push({
-          title: parsed.title,
-          start_time: parsed.start_time,
-          end_time: parsed.end_time,
-          days_of_week: document.getElementById("new-routine-days").value,
-          category: "routine",
-        });
-        document.getElementById("new-routine-title").value = "";
-        renderGoalsEditor();
-        showBanner(`Đã thêm lịch cố định: ${parsed.start_time}–${parsed.end_time} ${parsed.title}`);
-      }
-    });
-  });
-
-  document.getElementById("btn-free-mic").addEventListener("click", (e) => {
-    startSingleFieldVoice(e.currentTarget, (text) => {
-      const title = text.trim();
-      if (!title) return;
-      state.draftFree.push({
-        title,
-        est_minutes: Number(document.getElementById("new-free-mins").value || 30),
-        priority: Number(document.getElementById("new-free-prio").value),
-        goal_title: document.getElementById("new-free-goal").value || null,
-      });
-      document.getElementById("new-free-title").value = "";
-      renderGoalsEditor();
-      showBanner(`Đã thêm việc lúc rảnh: ${title}`);
-    });
-  });
-
-  document.getElementById("btn-add-goal-row").addEventListener("click", () => {
-    const title = document.getElementById("new-goal-title").value.trim();
-    if (!title) return;
-    state.draftGoals.push({
-      title,
-      priority: Number(document.getElementById("new-goal-prio").value),
-      keywords: document.getElementById("new-goal-kw").value.trim(),
-      description: "",
-    });
-    document.getElementById("new-goal-title").value = "";
-    document.getElementById("new-goal-kw").value = "";
-    renderGoalsEditor();
-  });
-
-  document.getElementById("btn-add-routine-row").addEventListener("click", () => {
-    const title = document.getElementById("new-routine-title").value.trim();
-    const start_time = document.getElementById("new-routine-start").value;
-    const end_time = document.getElementById("new-routine-end").value;
-    if (!title || !start_time || !end_time) return;
-    state.draftRoutines.push({
-      title,
-      start_time,
-      end_time,
-      days_of_week: document.getElementById("new-routine-days").value,
-      category: "routine",
-    });
-    document.getElementById("new-routine-title").value = "";
-    renderGoalsEditor();
-  });
-
   document.getElementById("btn-add-free-row").addEventListener("click", () => {
     const title = document.getElementById("new-free-title").value.trim();
     if (!title) return;
     state.draftFree.push({
       title,
-      est_minutes: Number(document.getElementById("new-free-mins").value || 30),
-      priority: Number(document.getElementById("new-free-prio").value),
-      goal_title: document.getElementById("new-free-goal").value || null,
+      est_minutes: Math.max(5, Number(document.getElementById("new-free-mins").value || 30)),
+      priority: 3,
+      goal_title: null,
     });
     document.getElementById("new-free-title").value = "";
     renderGoalsEditor();
+  });
+
+  document.getElementById("new-free-title").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      document.getElementById("btn-add-free-row").click();
+    }
   });
 
   document.getElementById("btn-save-onboarding").addEventListener("click", async () => {
@@ -1421,6 +1344,86 @@ function setupQuickActionBar() {
     }
   };
 
+  const renderIntentClarificationCard = (info, text, hasImage) => {
+    switchRightPane("feed");
+    state.pendingIntentText = text;
+    const liveBox = document.getElementById("active-assistant-card");
+    liveBox.classList.remove("hidden", "assistant-diag-box");
+    const secondBtn = hasImage
+      ? `<button type="button" class="btn btn-accent btn-sm" onclick="resolveUncertainIntent('image_note')">Chèn ảnh / Ghi chú</button>`
+      : `<button type="button" class="btn btn-primary btn-sm" onclick="resolveUncertainIntent('schedule')">Lưu vào lịch trình</button>`;
+    liveBox.innerHTML = `
+      <div class="intent-choice-box">
+        <div class="section-row">
+          <span class="badge badge-info">${svgIcon("sparkles", true)} Cần xác nhận ý định</span>
+          <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
+        </div>
+        <div>${esc(info.question || `Với "${text}", bạn muốn thực hiện thao tác nào?`)}</div>
+        <div class="intent-choice-actions">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="resolveUncertainIntent('search')">Tìm kiếm trên mạng</button>
+          ${secondBtn}
+        </div>
+      </div>
+    `;
+  };
+
+  window.resolveUncertainIntent = async (choice) => {
+    const txt = (state.pendingIntentText || input.value || "").trim();
+    if (choice === "search") {
+      input.value = txt;
+      await executeQuickQA();
+    } else if (choice === "image_note") {
+      input.value = txt;
+      await processPastedImageToNotes();
+    } else {
+      await runVoicePlanAutoToday(txt);
+    }
+  };
+
+  const executeClassifiedIntent = async (info, text, hasImage) => {
+    const cleaned = (info?.transcript || text || "").trim();
+    if (info?.intent === "search" && info.confident) {
+      input.value = cleaned;
+      await executeQuickQA();
+      return;
+    }
+    if (info?.intent === "image_note" && info.confident) {
+      input.value = cleaned;
+      await processPastedImageToNotes();
+      return;
+    }
+    if (info?.intent === "note" && info.confident) {
+      await api("/api/capture/notes", {
+        method: "POST",
+        body: JSON.stringify({ title: cleaned.slice(0, 60), content: cleaned, tags: "voice-note" }),
+      });
+      input.value = "";
+      await loadNotes();
+      showBanner("Đã lưu ghi chú nhanh!");
+      return;
+    }
+    if (info?.intent === "schedule" && info.confident) {
+      await runVoicePlanAutoToday(cleaned);
+      return;
+    }
+    renderIntentClarificationCard(info || {}, cleaned, hasImage);
+  };
+
+  const routeUnifiedCommand = async (overrideText = null) => {
+    const text = (overrideText !== null ? overrideText : input.value).trim();
+    const hasImage = Boolean(state.pendingQAImage);
+    if (!text && !hasImage) return;
+    try {
+      const info = await api("/api/voice/classify-intent", {
+        method: "POST",
+        body: JSON.stringify({ transcript: text, has_image: hasImage }),
+      });
+      await executeClassifiedIntent(info, text, hasImage);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+
   document.getElementById("btn-paste-save-image").addEventListener("click", processPastedImageToNotes);
   document.getElementById("btn-run-qa").addEventListener("click", () => executeQuickQA());
   document.getElementById("btn-clear-qa-image").addEventListener("click", clearPendingPastedImage);
@@ -1443,17 +1446,11 @@ function setupQuickActionBar() {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      const val = input.value.trim();
-      const looksLikeSchedule = !val.endsWith("?") && /\b(hôm nay|ngày mai|trước|lúc|từ|giờ|họp|nộp|làm)\b/i.test(val);
-      if (looksLikeSchedule && !state.pendingQAImage) {
-        runVoicePlanAutoToday(val);
-      } else {
-        executeQuickQA();
-      }
+      routeUnifiedCommand(input.value);
     }
   });
 
-  // Click-to-Start / Click-to-Stop in-RAM Mic capture -> auto-analyze local time & schedule today immediately
+  // Click-to-Start / Click-to-Stop in-RAM Mic capture -> auto-infer intent & execute or clarify
   micBtn.addEventListener("click", () => {
     toggleClickVoiceCapture({
       buttonEl: micBtn,
@@ -1461,21 +1458,25 @@ function setupQuickActionBar() {
       inputEl: input,
       idleLabel: "Mic",
       activeLabel: "Dừng",
-      mode: "plan",
+      mode: "auto",
       getTargetDate: () => getLocalDateStr(),
       onTranscript: async (spoken) => {
-        await runVoicePlanAutoToday(spoken);
+        await routeUnifiedCommand(spoken);
       },
       onServerResult: async (res) => {
-        setTimelineDateToToday(false);
-        switchRightPane("feed");
-        const appliedIds = (res.applied?.saved_items || []).map((x) => x.id);
-        if (appliedIds.length) {
-          await loadTimeline();
-          input.value = "";
-          showBanner(`Đã thu âm trên RAM & xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
+        if (res.intent === "schedule" && res.plan) {
+          setTimelineDateToToday(false);
+          switchRightPane("feed");
+          const appliedIds = (res.applied?.saved_items || []).map((x) => x.id);
+          if (appliedIds.length) {
+            await loadTimeline();
+            input.value = "";
+            showBanner(`Đã thu âm trên RAM & xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
+          }
+          renderVoiceProposalInFeed(res.plan, appliedIds);
+          return;
         }
-        if (res.plan) renderVoiceProposalInFeed(res.plan, appliedIds);
+        await executeClassifiedIntent(res, res.transcript || "", Boolean(state.pendingQAImage));
       },
     });
   });
