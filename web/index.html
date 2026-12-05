@@ -3,361 +3,285 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Trợ Lý Lịch Trình Cá Nhân (Local-Only)</title>
+  <title>Trợ Lý Lịch Trình Cá Nhân</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- PIN Lock Overlay -->
+  <!-- PIN Lock Screen -->
   <div id="pin-lock-screen" class="overlay hidden">
-    <div class="modal-card">
-      <div class="badge badge-info">🔒 Bảo mật cục bộ 127.0.0.1</div>
-      <h2>Mở khóa Trợ lý Cá nhân</h2>
-      <p class="muted">Ứng dụng đang được bảo vệ bằng mã PIN/mật khẩu cục bộ.</p>
-      <form id="pin-login-form">
-        <input type="password" id="pin-login-input" placeholder="Nhập mã PIN hoặc mật khẩu..." autocomplete="current-password" required />
+    <div class="modal-card modal-sm">
+      <div class="modal-badge">🔒 127.0.0.1 Local-Only</div>
+      <h2>Mở khóa ứng dụng</h2>
+      <p class="muted">Nhập mã PIN hoặc mật khẩu cục bộ để tiếp tục.</p>
+      <form id="pin-login-form" class="stack-form">
+        <input type="password" id="pin-login-input" placeholder="Mã PIN / mật khẩu..." autocomplete="current-password" required />
         <div id="pin-login-error" class="error-text hidden"></div>
         <button type="submit" class="btn btn-primary btn-block">Mở khóa</button>
       </form>
     </div>
   </div>
 
-  <!-- PIN Setup Modal -->
-  <div id="pin-setup-modal" class="overlay hidden">
-    <div class="modal-card">
+  <!-- Goals & Onboarding Modal -->
+  <div id="goals-modal" class="overlay hidden">
+    <div class="modal-card modal-lg">
       <div class="modal-header">
-        <h3>Cài đặt Mã PIN / Mật khẩu cục bộ</h3>
-        <button type="button" class="btn-icon" id="close-pin-modal">✕</button>
+        <div>
+          <h3>🎯 Mục tiêu hiện tại</h3>
+          <p class="muted">Mọi tối ưu khoảng trống & lịch trình chỉ đối chiếu từ cấu hình hiện tại này.</p>
+        </div>
+        <button type="button" class="btn-icon" id="close-goals-modal">✕</button>
       </div>
-      <p class="muted">Mã PIN được băm PBKDF2-HMAC-SHA256 và lưu hoàn toàn trong SQLite cục bộ.</p>
-      <form id="pin-setup-form">
-        <div id="current-pin-group" class="form-group hidden">
-          <label>Mã PIN hiện tại</label>
-          <input type="password" id="pin-current-input" placeholder="Nhập PIN hiện tại..." />
+
+      <div class="goals-grid">
+        <div class="subcard">
+          <h4>Mục tiêu ưu tiên</h4>
+          <div class="inline-adder">
+            <input type="text" id="new-goal-title" placeholder="VD: Ôn thi Giải tích..." />
+            <select id="new-goal-prio">
+              <option value="5">P5</option>
+              <option value="4" selected>P4</option>
+              <option value="3">P3</option>
+              <option value="2">P2</option>
+              <option value="1">P1</option>
+            </select>
+            <input type="text" id="new-goal-kw" placeholder="Từ khóa" />
+            <button type="button" id="btn-add-goal-row" class="btn btn-secondary btn-sm">+</button>
+          </div>
+          <div id="goals-editor-list" class="editor-list"></div>
         </div>
-        <div class="form-group">
-          <label>Mã PIN / Mật khẩu mới (tối thiểu 4 ký tự)</label>
-          <input type="password" id="pin-new-input" placeholder="Ví dụ: 2580" minlength="4" required />
+
+        <div class="subcard">
+          <h4>Khung giờ cố định</h4>
+          <div class="inline-adder">
+            <input type="text" id="new-routine-title" placeholder="VD: Ngủ, Ăn trưa..." />
+            <input type="time" id="new-routine-start" value="12:00" />
+            <input type="time" id="new-routine-end" value="13:00" />
+            <select id="new-routine-days">
+              <option value="daily">Hàng ngày</option>
+              <option value="weekdays">Thứ 2–6</option>
+              <option value="weekends">Cuối tuần</option>
+            </select>
+            <button type="button" id="btn-add-routine-row" class="btn btn-secondary btn-sm">+</button>
+          </div>
+          <div id="routines-editor-list" class="editor-list"></div>
         </div>
-        <div id="pin-setup-msg" class="muted"></div>
-        <div class="row-actions">
-          <button type="submit" class="btn btn-primary">Lưu mã PIN</button>
-          <button type="button" id="btn-disable-pin" class="btn btn-danger hidden">Tắt khóa PIN</button>
+
+        <div class="subcard full-span">
+          <h4>Việc muốn làm khi có thời gian rảnh</h4>
+          <div class="inline-adder">
+            <input type="text" id="new-free-title" placeholder="VD: Giải 5 bài tập trọng tâm..." />
+            <input type="number" id="new-free-mins" value="30" min="5" max="240" title="Số phút" />
+            <select id="new-free-prio">
+              <option value="5">P5</option>
+              <option value="4" selected>P4</option>
+              <option value="3">P3</option>
+              <option value="2">P2</option>
+            </select>
+            <select id="new-free-goal"></select>
+            <button type="button" id="btn-add-free-row" class="btn btn-secondary btn-sm">+</button>
+          </div>
+          <div id="free-editor-list" class="editor-list"></div>
         </div>
-      </form>
+      </div>
+
+      <div class="modal-footer">
+        <span id="goals-save-status" class="muted"></span>
+        <button id="btn-save-onboarding" class="btn btn-primary">Lưu & Áp dụng</button>
+      </div>
     </div>
   </div>
 
-  <div class="app-shell">
-    <!-- Top Header -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="logo-dot">⏱</div>
-        <div>
-          <h1>Trợ Lý Lịch Trình Cá Nhân</h1>
-          <span class="sub-badge">🔒 127.0.0.1 Local-Only • SQLite • Offline</span>
+  <!-- Unified Settings Modal (Gemini API Key + PIN Security + Lock + Notifications) -->
+  <div id="settings-modal" class="overlay hidden">
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h3>⚙️ Cài đặt hệ thống</h3>
+        <button type="button" class="btn-icon" id="close-settings-modal">✕</button>
+      </div>
+
+      <!-- Gemini API Section -->
+      <div class="settings-section">
+        <div class="section-row">
+          <h4>✨ Gemini API (Đọc ảnh thông minh)</h4>
+          <span id="gemini-status-pill" class="pill">OCR cục bộ</span>
+        </div>
+        <div class="gemini-key-wrap">
+          <input type="password" id="gemini-api-key" placeholder="Dán Gemini API Key (AIza...)..." autocomplete="off" />
+          <button type="button" id="btn-toggle-gemini-key" class="btn btn-secondary btn-sm" title="Hiện/ẩn Key">👁️</button>
+        </div>
+        <div class="settings-row">
+          <select id="gemini-model-select">
+            <option value="gemini-2.5-flash" selected>gemini-2.5-flash</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+          </select>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="gemini-enabled-toggle" checked />
+            <span>Bật đọc ảnh Gemini</span>
+          </label>
+        </div>
+        <div class="settings-actions">
+          <button type="button" id="btn-save-gemini" class="btn btn-primary btn-sm">Lưu Key</button>
+          <button type="button" id="btn-test-gemini" class="btn btn-secondary btn-sm">Kiểm tra</button>
+          <button type="button" id="btn-clear-gemini" class="btn btn-danger btn-sm hidden">Xóa Key</button>
         </div>
       </div>
+
+      <div class="divider"></div>
+
+      <!-- PIN Security Section -->
+      <div class="settings-section">
+        <div class="section-row">
+          <h4>🔐 Bảo mật mã PIN cục bộ</h4>
+          <button type="button" id="btn-lock-now" class="btn btn-ghost btn-sm hidden">Khóa ngay</button>
+        </div>
+        <form id="pin-setup-form" class="stack-form">
+          <div id="current-pin-group" class="hidden">
+            <input type="password" id="pin-current-input" placeholder="Mã PIN hiện tại..." />
+          </div>
+          <input type="password" id="pin-new-input" placeholder="Mã PIN mới (tối thiểu 4 ký tự)..." minlength="4" required />
+          <div id="pin-setup-msg" class="muted"></div>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Lưu mã PIN</button>
+            <button type="button" id="btn-disable-pin" class="btn btn-danger btn-sm hidden">Tắt khóa PIN</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- Notification quick test -->
+      <div class="settings-row">
+        <span class="muted">Thông báo nhắc việc Windows</span>
+        <button type="button" id="btn-test-toast" class="btn btn-secondary btn-sm">🔔 Thử thông báo</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN SINGLE-SCREEN WORKSPACE -->
+  <div class="app-shell">
+    <!-- 1. Compact Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon">⏱</span>
+        <span class="brand-title">Trợ Lý Lịch Trình</span>
+        <span class="local-chip">127.0.0.1</span>
+      </div>
       <div class="top-actions">
-        <button id="btn-quick-capture" class="btn btn-accent" title="Ctrl + Shift + S">📸 Chụp vùng (Ctrl+Shift+S)</button>
-        <button id="btn-test-toast" class="btn btn-secondary">🔔 Nhắc việc ngay</button>
-        <button id="btn-pin-settings" class="btn btn-secondary">🔐 Bảo mật PIN</button>
-        <button id="btn-lock-now" class="btn btn-ghost hidden">Khóa</button>
+        <button id="btn-open-goals" class="btn btn-ghost">🎯 Mục tiêu <span id="onboarding-pill" class="pill-warn hidden">!</span></button>
+        <button id="btn-quick-capture" class="btn btn-accent">📸 Quét vùng (Ctrl+Shift+S)</button>
+        <button id="btn-open-settings" class="btn btn-ghost">⚙️ Cài đặt</button>
       </div>
     </header>
 
-    <!-- Navigation Tabs -->
-    <nav class="tabs">
-      <button class="tab-btn active" data-tab="dashboard">📊 Dashboard & Timeline</button>
-      <button class="tab-btn" data-tab="goals">🎯 Mục tiêu hiện tại <span id="onboarding-pill" class="pill-warn hidden">Bắt buộc</span></button>
-      <button class="tab-btn" data-tab="voice">🎙️ Giọng nói (Voice-to-Plan)</button>
-      <button class="tab-btn" data-tab="capture">🖼️ Smart Capture & Portal</button>
-      <button class="tab-btn" data-tab="notes">📒 Kho Ghi chú</button>
-    </nav>
+    <!-- 2. Unified Quick Action Bar -->
+    <section class="action-bar" id="drop-zone">
+      <input type="file" id="capture-file-input" accept=".png,.jpg,.jpeg,.bmp,.webp,.html,.htm,.txt,.md,.csv" hidden />
+      <button id="btn-mic-toggle" class="btn-icon-pill" title="Thu âm giọng nói tiếng Việt">🎤</button>
+      <input
+        type="text"
+        id="quick-command-input"
+        class="action-input"
+        placeholder="Nói hoặc nhập kế hoạch (VD: 'Làm báo cáo trước 5h chiều'), hoặc kéo-thả ảnh / HTML portal vào đây..."
+        autocomplete="off"
+      />
+      <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+      <button id="btn-run-quick-input" class="btn btn-primary">Lên lịch</button>
+      <button id="btn-upload-trigger" class="btn btn-secondary" title="Tải ảnh hoặc file HTML/Text từ Portal">📎 Ảnh / Portal</button>
+    </section>
 
-    <main class="content">
-      <!-- TAB 1: DASHBOARD & TIMELINE -->
-      <section id="tab-dashboard" class="tab-panel active">
-        <div id="onboarding-banner" class="alert alert-warn hidden">
-          <div>
-            <strong>Chưa thiết lập Mục tiêu hiện tại!</strong>
-            Bạn cần hoàn thành tab <em>Mục tiêu hiện tại</em> để hệ thống tối ưu khung giờ trống và gợi ý việc làm phù hợp.
-          </div>
-          <button id="btn-goto-onboarding" class="btn btn-primary">Thiết lập ngay</button>
-        </div>
-
-        <!-- Next Action Card -->
+    <!-- 3. Two-Column Workspace (60% / 40%) -->
+    <main class="workspace">
+      <!-- LEFT COLUMN (60%): Next Action + Daily Timeline -->
+      <section class="col-left">
+        <!-- Next Action Hero Card -->
         <div class="next-action-card" id="next-action-card">
-          <div class="na-left">
-            <div class="na-label">⚡ VIỆC CẦN LÀM NGAY BÂY GIỜ (NEXT ACTION)</div>
+          <div class="na-content">
+            <div class="na-eyebrow">⚡ VIỆC CẦN LÀM NGAY BÂY GIỜ</div>
             <h2 id="na-title">Đang tải...</h2>
             <p id="na-reason" class="muted"></p>
             <div id="na-meta" class="na-meta"></div>
           </div>
-          <div class="na-right" id="na-actions"></div>
+          <div id="na-actions"></div>
         </div>
 
-        <!-- Stats + Legend + Date Picker -->
-        <div class="toolbar">
-          <div class="date-controls">
-            <label for="timeline-date">Ngày xem:</label>
-            <input type="date" id="timeline-date" />
-            <button id="btn-today" class="btn btn-secondary btn-sm">Hôm nay</button>
-          </div>
-          <div class="legend">
-            <span class="leg-item"><i class="dot dot-fixed"></i>Lịch cố định</span>
-            <span class="leg-item"><i class="dot dot-deadline"></i>Deadline / Lịch thi</span>
-            <span class="leg-item"><i class="dot dot-task"></i>Công việc / Voice</span>
-            <span class="leg-item"><i class="dot dot-free"></i>Giờ rảnh đã tối ưu</span>
-          </div>
-        </div>
+        <!-- Conflicts Banner -->
+        <div id="conflicts-box" class="alert-danger hidden"></div>
 
-        <div class="stats-grid" id="stats-grid">
-          <div class="stat-box"><span class="stat-num" id="stat-total">0</span><span class="stat-lbl">Việc trong ngày</span></div>
-          <div class="stat-box"><span class="stat-num" id="stat-done">0</span><span class="stat-lbl">Đã hoàn thành</span></div>
-          <div class="stat-box"><span class="stat-num" id="stat-conflicts">0</span><span class="stat-lbl">Xung đột giờ</span></div>
-          <div class="stat-box"><span class="stat-num" id="stat-free">0p</span><span class="stat-lbl">Thời gian rảnh tối ưu</span></div>
-        </div>
-
-        <div id="conflicts-box" class="alert alert-danger hidden"></div>
-
-        <div class="dash-grid">
-          <!-- Timeline Column -->
-          <div class="card">
-            <div class="card-header">
-              <h3>📅 Dòng thời gian (Timeline) trong ngày</h3>
+        <!-- Timeline & Free Time Card -->
+        <div class="panel timeline-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h3>Lịch trình & Khoảng trống trong ngày</h3>
+              <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
             </div>
-            <div id="timeline-list" class="timeline-list"></div>
-          </div>
-
-          <!-- Side Column: Quick Add & Untimed Tasks -->
-          <div class="side-col">
-            <div class="card">
-              <div class="card-header">
-                <h3>➕ Thêm lịch / việc nhanh</h3>
-              </div>
-              <form id="quick-task-form" class="stack-form">
-                <input type="text" id="qt-title" placeholder="Tên công việc / sự kiện..." required />
-                <div class="two-col">
-                  <input type="time" id="qt-start" title="Giờ bắt đầu (tùy chọn)" />
-                  <input type="time" id="qt-end" title="Giờ kết thúc (tùy chọn)" />
-                </div>
-                <div class="two-col">
-                  <select id="qt-type">
-                    <option value="task">Công việc</option>
-                    <option value="deadline">Deadline</option>
-                    <option value="exam">Lịch thi</option>
-                    <option value="fixed_class">Lịch học cố định</option>
-                  </select>
-                  <select id="qt-priority">
-                    <option value="5">Ưu tiên 5 (Rất cao)</option>
-                    <option value="4">Ưu tiên 4 (Cao)</option>
-                    <option value="3" selected>Ưu tiên 3 (Trung bình)</option>
-                    <option value="2">Ưu tiên 2 (Thấp)</option>
-                    <option value="1">Ưu tiên 1</option>
-                  </select>
-                </div>
-                <button type="submit" class="btn btn-primary btn-block">Thêm vào lịch</button>
-              </form>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <h3>📌 Việc linh hoạt chưa gán giờ</h3>
-              </div>
-              <div id="untimed-list" class="untimed-list"></div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 2: MỤC TIÊU HIỆN TẠI (ONBOARDING) -->
-      <section id="tab-goals" class="tab-panel">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2>🎯 Thiết lập "Mục tiêu hiện tại" (Bắt buộc & Luôn có thể đổi)</h2>
-              <p class="muted">Mọi phân tích giọng nói, gợi ý thời gian rảnh và nhắc việc chỉ đối chiếu từ danh sách hiện tại này (tuyệt đối không giả định từ dữ liệu cũ).</p>
-            </div>
-            <button id="btn-save-onboarding" class="btn btn-primary">💾 Lưu & Áp dụng Mục tiêu hiện tại</button>
-          </div>
-
-          <div class="goals-grid">
-            <!-- 1. Goals -->
-            <div class="subcard">
-              <h3>1. Danh sách Mục tiêu ưu tiên hiện tại</h3>
-              <div class="inline-adder">
-                <input type="text" id="new-goal-title" placeholder="VD: Ôn thi Giải tích cuối kỳ..." />
-                <select id="new-goal-prio">
-                  <option value="5">P5</option>
-                  <option value="4" selected>P4</option>
-                  <option value="3">P3</option>
-                  <option value="2">P2</option>
-                  <option value="1">P1</option>
-                </select>
-                <input type="text" id="new-goal-kw" placeholder="Từ khóa (VD: toán, đề)" />
-                <button type="button" id="btn-add-goal-row" class="btn btn-secondary">+</button>
-              </div>
-              <div id="goals-editor-list" class="editor-list"></div>
-            </div>
-
-            <!-- 2. Fixed Routines -->
-            <div class="subcard">
-              <h3>2. Khung giờ sinh hoạt cố định</h3>
-              <div class="inline-adder">
-                <input type="text" id="new-routine-title" placeholder="VD: Ngủ / Ăn trưa / Thể dục" />
-                <input type="time" id="new-routine-start" value="12:00" />
-                <input type="time" id="new-routine-end" value="13:00" />
-                <select id="new-routine-days">
-                  <option value="daily">Hàng ngày</option>
-                  <option value="weekdays">Thứ 2–6</option>
-                  <option value="weekends">Cuối tuần</option>
-                </select>
-                <button type="button" id="btn-add-routine-row" class="btn btn-secondary">+</button>
-              </div>
-              <div id="routines-editor-list" class="editor-list"></div>
-            </div>
-
-            <!-- 3. Free-time activities -->
-            <div class="subcard full-span">
-              <h3>3. Các việc muốn làm khi có thời gian rảnh</h3>
-              <div class="inline-adder">
-                <input type="text" id="new-free-title" placeholder="VD: Làm 15 câu trắc nghiệm / Đọc 10 trang tài liệu / Nghe tiếng Anh" />
-                <input type="number" id="new-free-mins" value="30" min="5" max="240" title="Số phút ước tính" />
-                <select id="new-free-prio">
-                  <option value="5">P5</option>
-                  <option value="4" selected>P4</option>
-                  <option value="3">P3</option>
-                  <option value="2">P2</option>
-                </select>
-                <select id="new-free-goal"></select>
-                <button type="button" id="btn-add-free-row" class="btn btn-secondary">+</button>
-              </div>
-              <div id="free-editor-list" class="editor-list"></div>
-            </div>
-          </div>
-          <div id="goals-save-status" class="status-banner hidden"></div>
-        </div>
-      </section>
-
-      <!-- TAB 3: VOICE-TO-PLAN -->
-      <section id="tab-voice" class="tab-panel">
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-header">
-              <h3>🎙️ Đầu vào Giọng nói Tiếng Việt (Voice-to-Plan)</h3>
-            </div>
-            <p class="muted">Nhấn nút thu âm và nói kế hoạch trong ngày (VD: <em>"Hôm nay tôi cần làm báo cáo đồ án, xong bài tập xác suất trước 5 giờ, tối lúc 20h ôn tiếng Anh 45 phút"</em>). Hỗ trợ sửa văn bản trực tiếp nếu môi trường không có micro.</p>
-            <div class="voice-controls">
-              <button id="btn-mic-toggle" class="btn btn-accent">🎤 Bắt đầu nói (vi-VN)</button>
-              <span id="mic-status" class="muted">Sẵn sàng thu âm qua Web Speech API cục bộ</span>
-            </div>
-            <textarea id="voice-transcript" rows="5" placeholder="Nội dung giọng nói sẽ hiện ở đây... hoặc bạn có thể gõ nhanh kế hoạch tiếng Việt."></textarea>
-            <div class="row-actions">
-              <input type="date" id="voice-target-date" />
-              <button id="btn-voice-analyze" class="btn btn-primary">✨ Phân tích & Tối ưu lịch</button>
+            <div class="legend">
+              <span><i class="dot dot-fixed"></i>Cố định</span>
+              <span><i class="dot dot-deadline"></i>Deadline</span>
+              <span><i class="dot dot-task"></i>Việc</span>
+              <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h3>📋 Đề xuất lịch trình & Phát hiện xung đột</h3>
-            </div>
-            <div id="voice-result-box" class="empty-state">Nhập hoặc nói kế hoạch ở bên trái để xem hệ thống đối chiếu Mục tiêu hiện tại, xếp khung giờ và phát hiện xung đột.</div>
-          </div>
-        </div>
-      </section>
+          <div id="timeline-list" class="timeline-list"></div>
 
-      <!-- TAB 4: SMART REGION CAPTURE & PORTAL DROP -->
-      <section id="tab-capture" class="tab-panel">
-        <div class="card gemini-config-card" style="margin-bottom:16px;">
-          <div class="card-header">
-            <div>
-              <h3>✨ Kết nối Gemini API (Đọc ảnh & Suy luận thông minh)</h3>
-              <p class="muted">API Key chỉ lưu cục bộ tại <code>data/gemini_secret.json</code> (đã nằm trong <code>.gitignore</code>, không bao giờ đẩy lên Git).</p>
-            </div>
-            <span id="gemini-status-pill" class="badge">⚪ Đang dùng OCR cục bộ offline</span>
-          </div>
-          <div class="gemini-controls">
-            <div class="gemini-key-wrap">
-              <input type="password" id="gemini-api-key" placeholder="Dán Gemini API Key (AIza...) vào đây..." autocomplete="off" />
-              <button type="button" id="btn-toggle-gemini-key" class="btn btn-secondary btn-sm" title="Hiện/ẩn API Key">👁️</button>
-            </div>
-            <select id="gemini-model-select" title="Chọn model Gemini">
-              <option value="gemini-2.5-flash" selected>gemini-2.5-flash (Nhanh & Đọc ảnh tốt)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Suy luận sâu)</option>
-              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+          <!-- Compact Inline Task Adder -->
+          <form id="quick-task-form" class="inline-task-form">
+            <input type="text" id="qt-title" placeholder="+ Thêm việc nhanh..." required />
+            <input type="time" id="qt-start" title="Bắt đầu" />
+            <input type="time" id="qt-end" title="Kết thúc" />
+            <select id="qt-type">
+              <option value="task">Việc</option>
+              <option value="deadline">Deadline</option>
+              <option value="exam">Thi</option>
+              <option value="fixed_class">Cố định</option>
             </select>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="gemini-enabled-toggle" checked />
-              <span>Bật Gemini đọc ảnh</span>
-            </label>
-            <button type="button" id="btn-save-gemini" class="btn btn-primary btn-sm">💾 Lưu Key cục bộ</button>
-            <button type="button" id="btn-test-gemini" class="btn btn-secondary btn-sm">🧪 Kiểm tra</button>
-            <button type="button" id="btn-clear-gemini" class="btn btn-danger btn-sm hidden">🗑️ Xóa Key</button>
+            <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
+          </form>
+
+          <div id="untimed-section" class="untimed-section hidden">
+            <div class="untimed-label">Việc chưa gán giờ</div>
+            <div id="untimed-list" class="untimed-list"></div>
           </div>
         </div>
+      </section>
 
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-header">
-              <h3>🖼️ Chụp vùng màn hình (Ctrl+Shift+S) & Kéo-thả Portal</h3>
+      <!-- RIGHT COLUMN (40%): Assistant Feed & Quick Notes -->
+      <aside class="col-right">
+        <div class="panel assistant-panel">
+          <div class="panel-head">
+            <div class="seg-switch">
+              <button class="seg-btn active" data-pane="feed">✨ Trợ lý phản hồi</button>
+              <button class="seg-btn" data-pane="notes">📒 Ghi chú (<span id="notes-count">0</span>)</button>
             </div>
-            <div class="capture-actions">
-              <button id="btn-trigger-region-tab" class="btn btn-accent">✂️ Kéo chọn vùng màn hình ngay (Ctrl+Shift+S)</button>
-            </div>
-            <div id="drop-zone" class="drop-zone">
-              <input type="file" id="capture-file-input" accept=".png,.jpg,.jpeg,.bmp,.webp,.html,.htm,.txt,.md,.csv" hidden />
-              <div class="drop-icon">📥</div>
-              <p><strong>Kéo-thả ảnh chụp hoặc file HTML/Text trang portal</strong> vào đây</p>
-              <p class="muted">Hoặc bấm để chọn tệp (tự động bóc tách bảng lịch học, lịch thi, bài tập, tài liệu)</p>
-            </div>
-
-            <div class="form-group">
-              <label>Câu lệnh kèm theo (tùy chọn — bỏ trống để hệ thống <strong>Tự suy luận</strong> theo ngữ cảnh)</label>
-              <input type="text" id="capture-prompt" placeholder="Bỏ trống để tự suy luận (Lịch / Bài tập / Ghi chú / Hỏi lại)..." />
-            </div>
-
-            <div class="form-group">
-              <label>Hoặc dán nhanh đoạn HTML / văn bản portal</label>
-              <textarea id="capture-raw-text" rows="4" placeholder="Dán bảng lịch thi, đề bài tập hoặc đoạn tài liệu..."></textarea>
-              <button id="btn-analyze-text-capture" class="btn btn-primary" style="margin-top:8px;">🔍 Phân tích nội dung</button>
-            </div>
+            <span id="mic-status" class="muted-xs"></span>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h3>🧠 Kết quả tự suy luận gần đây</h3>
-              <button id="btn-refresh-captures" class="btn btn-secondary btn-sm">↻ Làm mới</button>
+          <!-- Pane 1: Assistant Feed (Voice Plan & Smart Capture Auto-Results) -->
+          <div id="pane-feed" class="right-pane active">
+            <div id="active-assistant-card" class="assistant-live-box hidden"></div>
+            <div class="feed-subhead">
+              <span>Phân tích gần đây</span>
+              <button id="btn-refresh-captures" class="btn-link">Làm mới</button>
             </div>
             <div id="capture-results-list" class="capture-results-list"></div>
           </div>
-        </div>
-      </section>
 
-      <!-- TAB 5: KHO GHI CHÚ -->
-      <section id="tab-notes" class="tab-panel">
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-header">
-              <h3>📝 Thêm ghi chú thủ công</h3>
-            </div>
-            <form id="manual-note-form" class="stack-form">
+          <!-- Pane 2: Quick Notes -->
+          <div id="pane-notes" class="right-pane">
+            <form id="manual-note-form" class="inline-note-form">
               <input type="text" id="note-title" placeholder="Tiêu đề ghi chú..." required />
-              <textarea id="note-content" rows="5" placeholder="Nội dung chi tiết..." required></textarea>
-              <input type="text" id="note-tags" placeholder="Nhãn (VD: giải tích, portal, nhắc nhở)" />
-              <button type="submit" class="btn btn-primary">Lưu vào Kho ghi chú</button>
+              <textarea id="note-content" rows="2" placeholder="Nội dung cần nhớ..." required></textarea>
+              <div class="settings-row">
+                <input type="text" id="note-tags" placeholder="Nhãn (tùy chọn)" />
+                <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+              </div>
             </form>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <h3>📒 Kho ghi chú & Tóm tắt tài liệu</h3>
-              <input type="search" id="notes-search" placeholder="Tìm ghi chú..." class="search-input" />
-            </div>
+            <input type="search" id="notes-search" placeholder="Tìm nhanh ghi chú..." class="search-input" />
             <div id="notes-list" class="notes-list"></div>
           </div>
         </div>
-      </section>
+      </aside>
     </main>
   </div>
 

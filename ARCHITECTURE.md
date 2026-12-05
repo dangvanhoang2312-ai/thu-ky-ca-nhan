@@ -20,8 +20,8 @@
 
 ```text
 local-personal-assistant/
-├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + Tray + Hotkey + Notifier)
-├── start_assistant.bat         # Script khởi động nhanh trên Windows
+├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
+├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
 ├── requirements.txt            # Danh sách thư viện Python
 ├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
 ├── README.md                   # Hướng dẫn khởi động nhanh & tích hợp Gemini/Antigravity
@@ -194,9 +194,9 @@ class BaseModule(ABC):
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).
-4. Khởi động Uvicorn chỉ trên `127.0.0.1:<port>` (mặc định `8765`, tự động tìm cổng trống trên `127.0.0.1` nếu bận).
+4. Khởi động Uvicorn ở luồng nền chỉ trên `127.0.0.1:<port>` (mặc định `8765`, tự động tìm cổng trống trên `127.0.0.1` nếu bận).
 5. Khởi chạy background services của các module (`capture` lắng nghe `Ctrl+Shift+S`, `notifier` chạy System Tray & Toast Scheduler).
-6. Mở trình duyệt cục bộ tại `http://127.0.0.1:<port>`.
+6. Mở cửa sổ desktop độc lập `pywebview` (`1050x700`, không thanh URL/tab trình duyệt) trỏ về `http://127.0.0.1:<port>`; khi bấm đóng `[X]`, cửa sổ ẩn xuống System Tray để tiếp tục chạy ngầm.
 
 ### Luồng mở rộng với Gemini / Antigravity:
 - `modules/capture/analyzer.py` và `modules/voice/parser.py` được thiết kế theo mô hình **Strategy / Provider Adapter** (`BaseAIAnalyzer`).

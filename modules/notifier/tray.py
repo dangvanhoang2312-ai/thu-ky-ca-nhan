@@ -29,12 +29,14 @@ class SystemTrayController:
         self,
         app_name: str,
         dashboard_url_provider: Callable[[], str],
+        on_open_dashboard: Callable[[], None] | None = None,
         on_capture_region: Callable[[], None] | None = None,
         on_show_next_action: Callable[[], None] | None = None,
         on_quit: Callable[[], None] | None = None,
     ) -> None:
         self.app_name = app_name
         self.dashboard_url_provider = dashboard_url_provider
+        self.on_open_dashboard = on_open_dashboard
         self.on_capture_region = on_capture_region
         self.on_show_next_action = on_show_next_action
         self.on_quit = on_quit
@@ -50,7 +52,10 @@ class SystemTrayController:
             return
 
         def _open_dashboard(_icon, _item):
-            webbrowser.open(self.dashboard_url_provider())
+            if self.on_open_dashboard:
+                self.on_open_dashboard()
+            else:
+                webbrowser.open(self.dashboard_url_provider())
 
         def _capture(_icon, _item):
             if self.on_capture_region:

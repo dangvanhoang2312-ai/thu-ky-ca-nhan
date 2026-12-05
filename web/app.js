@@ -1,4 +1,4 @@
-/* Local-Only Personal Assistant Web Client (zero external dependencies) */
+/* Single-Screen Desktop Workspace Client (127.0.0.1 Local-Only) */
 
 const state = {
   selectedDate: new Date().toISOString().slice(0, 10),
@@ -22,9 +22,9 @@ function esc(str) {
 function showBanner(msg, isError = false) {
   const el = document.getElementById("toast-banner");
   el.textContent = msg;
-  el.style.borderColor = isError ? "#ef4444" : "#38bdf8";
+  el.style.borderColor = isError ? "#ef4444" : "#5e6ad2";
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 3500);
+  setTimeout(() => el.classList.add("hidden"), 3400);
 }
 
 async function api(path, options = {}) {
@@ -38,10 +38,24 @@ async function api(path, options = {}) {
     throw new Error("Ứng dụng đang khóa PIN");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.detail || `Lỗi HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data.detail || `Lỗi HTTP ${res.status}`);
   return data;
+}
+
+/* ==================== MODALS & RIGHT PANE ==================== */
+function openGoalsModal() { document.getElementById("goals-modal").classList.remove("hidden"); }
+function closeGoalsModal() { document.getElementById("goals-modal").classList.add("hidden"); }
+function openSettingsModal() {
+  document.getElementById("current-pin-group").classList.toggle("hidden", !state.pinEnabled);
+  document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
+  document.getElementById("pin-setup-msg").textContent = "";
+  document.getElementById("settings-modal").classList.remove("hidden");
+}
+function closeSettingsModal() { document.getElementById("settings-modal").classList.add("hidden"); }
+
+function switchRightPane(paneName) {
+  document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.pane === paneName));
+  document.querySelectorAll(".right-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${paneName}`));
 }
 
 /* ==================== AUTH / PIN ==================== */
@@ -58,7 +72,16 @@ async function checkAuthAndBoot() {
   await loadAllInitialData();
 }
 
-function setupAuthUI() {
+function setupModalsAndAuth() {
+  document.getElementById("btn-open-goals").addEventListener("click", openGoalsModal);
+  document.getElementById("close-goals-modal").addEventListener("click", closeGoalsModal);
+  document.getElementById("btn-open-settings").addEventListener("click", openSettingsModal);
+  document.getElementById("close-settings-modal").addEventListener("click", closeSettingsModal);
+
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchRightPane(btn.dataset.pane));
+  });
+
   document.getElementById("pin-login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const pin = document.getElementById("pin-login-input").value;
@@ -74,15 +97,6 @@ function setupAuthUI() {
     }
   });
 
-  const modal = document.getElementById("pin-setup-modal");
-  document.getElementById("btn-pin-settings").addEventListener("click", () => {
-    document.getElementById("current-pin-group").classList.toggle("hidden", !state.pinEnabled);
-    document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
-    document.getElementById("pin-setup-msg").textContent = "";
-    modal.classList.remove("hidden");
-  });
-  document.getElementById("close-pin-modal").addEventListener("click", () => modal.classList.add("hidden"));
-
   document.getElementById("pin-setup-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const current_pin = document.getElementById("pin-current-input").value;
@@ -91,7 +105,9 @@ function setupAuthUI() {
       await api("/api/auth/setup", { method: "POST", body: JSON.stringify({ current_pin, new_pin }) });
       state.pinEnabled = true;
       document.getElementById("btn-lock-now").classList.remove("hidden");
-      modal.classList.add("hidden");
+      document.getElementById("pin-new-input").value = "";
+      document.getElementById("pin-current-input").value = "";
+      document.getElementById("pin-setup-msg").textContent = "Đã lưu mã PIN!";
       showBanner("Đã bật khóa PIN cục bộ!");
     } catch (err) {
       document.getElementById("pin-setup-msg").textContent = err.message;
@@ -108,7 +124,7 @@ function setupAuthUI() {
       await api("/api/auth/disable", { method: "POST", body: JSON.stringify({ pin }) });
       state.pinEnabled = false;
       document.getElementById("btn-lock-now").classList.add("hidden");
-      modal.classList.add("hidden");
+      document.getElementById("pin-setup-msg").textContent = "Đã tắt khóa PIN.";
       showBanner("Đã tắt khóa PIN.");
     } catch (err) {
       document.getElementById("pin-setup-msg").textContent = err.message;
@@ -116,22 +132,15 @@ function setupAuthUI() {
   });
 
   document.getElementById("btn-lock-now").addEventListener("click", async () => {
+    closeSettingsModal();
     await api("/api/auth/lock", { method: "POST" });
     await checkAuthAndBoot();
   });
-}
 
-/* ==================== TABS ==================== */
-function switchTab(tabName) {
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
-}
-
-function setupTabs() {
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  document.getElementById("btn-test-toast").addEventListener("click", async () => {
+    const res = await api("/api/notifier/test-toast", { method: "POST" });
+    showBanner(res.message || "Đã gửi thông báo Windows!");
   });
-  document.getElementById("btn-goto-onboarding").addEventListener("click", () => switchTab("goals"));
 }
 
 /* ==================== GOALS & ONBOARDING ==================== */
@@ -141,59 +150,39 @@ async function loadGoalsContext() {
   state.draftGoals = ctx.goals.map((g) => ({ ...g }));
   state.draftRoutines = ctx.fixed_routines.map((r) => ({ ...r }));
   state.draftFree = ctx.free_time_activities.map((f) => ({ ...f }));
-
   document.getElementById("onboarding-pill").classList.toggle("hidden", ctx.onboarding_completed);
-  document.getElementById("onboarding-banner").classList.toggle("hidden", ctx.onboarding_completed);
-
   renderGoalsEditor();
-  if (!ctx.onboarding_completed) {
-    switchTab("goals");
-  }
+  if (!ctx.onboarding_completed) openGoalsModal();
 }
 
 function renderGoalsEditor() {
-  const goalsList = document.getElementById("goals-editor-list");
-  goalsList.innerHTML = state.draftGoals.length
+  document.getElementById("goals-editor-list").innerHTML = state.draftGoals.length
     ? state.draftGoals
         .map(
-          (g, idx) => `
-      <div class="editor-row">
-        <div><strong>[P${g.priority}] ${esc(g.title)}</strong> <span class="muted">${esc(g.keywords || "")}</span></div>
-        <button class="btn btn-danger btn-sm" onclick="removeDraftGoal(${idx})">Xóa</button>
-      </div>`
+          (g, idx) => `<div class="editor-row"><span><strong>[P${g.priority}]</strong> ${esc(g.title)}</span><button class="btn btn-danger btn-sm" onclick="removeDraftGoal(${idx})">✕</button></div>`
         )
         .join("")
-    : `<div class="empty-state">Chưa có mục tiêu nào. Hãy thêm ít nhất 1 mục tiêu ưu tiên.</div>`;
+    : `<div class="empty-state">Chưa có mục tiêu</div>`;
 
-  const routinesList = document.getElementById("routines-editor-list");
-  routinesList.innerHTML = state.draftRoutines.length
+  document.getElementById("routines-editor-list").innerHTML = state.draftRoutines.length
     ? state.draftRoutines
         .map(
-          (r, idx) => `
-      <div class="editor-row">
-        <div><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)} <span class="muted">(${esc(r.days_of_week)})</span></div>
-        <button class="btn btn-danger btn-sm" onclick="removeDraftRoutine(${idx})">Xóa</button>
-      </div>`
+          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn btn-danger btn-sm" onclick="removeDraftRoutine(${idx})">✕</button></div>`
         )
         .join("")
-    : `<div class="empty-state">Chưa có khung giờ cố định (Ngủ, Ăn trưa, Tập thể dục...).</div>`;
+    : `<div class="empty-state">Chưa có khung giờ cố định</div>`;
 
   const goalSelect = document.getElementById("new-free-goal");
-  goalSelect.innerHTML = `<option value="">-- Gắn với mục tiêu (tùy chọn) --</option>` +
+  goalSelect.innerHTML = `<option value="">-- Mục tiêu --</option>` +
     state.draftGoals.map((g) => `<option value="${esc(g.title)}">${esc(g.title)}</option>`).join("");
 
-  const freeList = document.getElementById("free-editor-list");
-  freeList.innerHTML = state.draftFree.length
+  document.getElementById("free-editor-list").innerHTML = state.draftFree.length
     ? state.draftFree
         .map(
-          (f, idx) => `
-      <div class="editor-row">
-        <div><strong>[P${f.priority}] ${esc(f.title)}</strong> <span class="muted">~${f.est_minutes}p ${f.goal_title ? "• " + esc(f.goal_title) : ""}</span></div>
-        <button class="btn btn-danger btn-sm" onclick="removeDraftFree(${idx})">Xóa</button>
-      </div>`
+          (f, idx) => `<div class="editor-row"><span><strong>[P${f.priority}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn btn-danger btn-sm" onclick="removeDraftFree(${idx})">✕</button></div>`
         )
         .join("")
-    : `<div class="empty-state">Chưa có việc muốn làm khi có thời gian rảnh.</div>`;
+    : `<div class="empty-state">Chưa có việc lúc rảnh</div>`;
 }
 
 window.removeDraftGoal = (idx) => { state.draftGoals.splice(idx, 1); renderGoalsEditor(); };
@@ -246,7 +235,7 @@ function setupGoalsHandlers() {
 
   document.getElementById("btn-save-onboarding").addEventListener("click", async () => {
     if (!state.draftGoals.length) {
-      showBanner("Vui lòng thêm ít nhất 1 mục tiêu hiện tại!", true);
+      showBanner("Hãy thêm ít nhất 1 mục tiêu hiện tại!", true);
       return;
     }
     try {
@@ -261,51 +250,42 @@ function setupGoalsHandlers() {
       });
       await loadGoalsContext();
       await loadTimeline();
-      const status = document.getElementById("goals-save-status");
-      status.textContent = "Đã lưu Mục tiêu hiện tại! Mọi gợi ý lịch trình từ giờ sẽ đối chiếu theo cấu hình mới này.";
-      status.classList.remove("hidden");
-      showBanner("Đã cập nhật Mục tiêu hiện tại!");
-      switchTab("dashboard");
+      closeGoalsModal();
+      showBanner("Đã lưu Mục tiêu hiện tại!");
     } catch (err) {
       showBanner(err.message, true);
     }
   });
 }
 
-/* ==================== DASHBOARD & TIMELINE ==================== */
+/* ==================== LEFT COLUMN: NEXT ACTION & TIMELINE ==================== */
 async function loadTimeline() {
   const data = await api(`/api/scheduler/timeline?target_date=${state.selectedDate}`);
   renderNextAction(data.next_action);
-  renderStats(data.stats);
   renderConflicts(data.conflicts);
   renderTimeline(data.timeline);
   renderUntimed(data.untimed_tasks);
+  const s = data.stats;
+  document.getElementById("mini-stats").textContent =
+    `${s.done_tasks}/${s.total_tasks} xong • ${s.free_minutes}p rảnh${s.conflict_count ? ` • ${s.conflict_count} trùng` : ""}`;
 }
 
 function renderNextAction(na) {
   document.getElementById("na-title").textContent = na.title || "Không có việc tồn đọng";
   document.getElementById("na-reason").textContent = na.reason || "";
-  const meta = document.getElementById("na-meta");
   const tags = [];
   if (na.time_window) tags.push(`<span class="badge badge-info">⏰ ${esc(na.time_window)}</span>`);
-  if (na.priority) tags.push(`<span class="badge">Ưu tiên P${na.priority}</span>`);
-  meta.innerHTML = tags.join("");
+  if (na.priority) tags.push(`<span class="badge">P${na.priority}</span>`);
+  document.getElementById("na-meta").innerHTML = tags.join("");
 
   const actions = document.getElementById("na-actions");
   if (na.kind === "onboarding_required") {
-    actions.innerHTML = `<button class="btn btn-primary" onclick="switchTab('goals')">Thiết lập Mục tiêu</button>`;
+    actions.innerHTML = `<button class="btn btn-primary btn-sm" onclick="openGoalsModal()">Thiết lập</button>`;
   } else if (na.item_id) {
-    actions.innerHTML = `<button class="btn btn-success" onclick="markItemDone(${na.item_id}, 'done')">✓ Hoàn thành ngay</button>`;
+    actions.innerHTML = `<button class="btn btn-success btn-sm" onclick="markItemDone(${na.item_id}, 'done')">✓ Xong ngay</button>`;
   } else {
     actions.innerHTML = "";
   }
-}
-
-function renderStats(stats) {
-  document.getElementById("stat-total").textContent = stats.total_tasks;
-  document.getElementById("stat-done").textContent = stats.done_tasks;
-  document.getElementById("stat-conflicts").textContent = stats.conflict_count;
-  document.getElementById("stat-free").textContent = `${stats.free_minutes}p`;
 }
 
 function renderConflicts(conflicts) {
@@ -315,8 +295,8 @@ function renderConflicts(conflicts) {
     return;
   }
   box.classList.remove("hidden");
-  box.innerHTML = `<div><strong>⚠️ Phát hiện ${conflicts.length} xung đột khung giờ:</strong><br/>` +
-    conflicts.map((c) => `• ${esc(c.message)}`).join("<br/>") + `</div>`;
+  box.innerHTML = `<strong>⚠️ Xung đột khung giờ:</strong> ` +
+    conflicts.map((c) => esc(c.message)).join(" • ");
 }
 
 function renderTimeline(blocks) {
@@ -327,39 +307,37 @@ function renderTimeline(blocks) {
   }
   el.innerHTML = blocks
     .map((b) => {
-      const doneCls = b.status === "done" ? "is-done" : "";
+      const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
       const subParts = [];
       if (b.goal_title) subParts.push(`🎯 ${b.goal_title}`);
       if (b.location) subParts.push(`📍 ${b.location}`);
       if (b.item_type === "free_optimized" && b.suggestion) {
-        subParts.push(`✨ Gợi ý theo: ${b.suggestion.goal_title} (~${b.suggestion.est_minutes}p)`);
+        subParts.push(`Gợi ý: ${b.suggestion.goal_title} (~${b.suggestion.est_minutes}p)`);
       }
 
-      let actionsHtml = "";
+      let rightControls = "";
       if (isItem) {
-        const nextStatus = b.status === "done" ? "pending" : "done";
-        actionsHtml = `
-          <button class="btn btn-sm ${b.status === "done" ? "btn-secondary" : "btn-success"}" onclick="markItemDone(${b.item_id}, '${nextStatus}')">
-            ${b.status === "done" ? "Hoàn tác" : "✓ Xong"}
-          </button>
-          <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Đổi ưu tiên nhanh">
+        const nextStatus = isDone ? "pending" : "done";
+        rightControls = `
+          <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">✓</button>
+          <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Ưu tiên">
             ${[5, 4, 3, 2, 1].map((p) => `<option value="${p}" ${Number(b.priority) === p ? "selected" : ""}>P${p}</option>`).join("")}
           </select>
-          <button class="btn btn-danger btn-sm" onclick="deleteScheduleItem(${b.item_id})">✕</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id})" title="Xóa">✕</button>
         `;
       } else if (b.item_type === "free_optimized" && b.suggestion) {
-        actionsHtml = `<button class="btn btn-sm btn-primary" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${b.suggestion.priority})">+ Lên lịch</button>`;
+        rightControls = `<button class="btn btn-secondary btn-sm" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${b.suggestion.priority})">+ Chọn</button>`;
       }
 
       return `
-        <div class="tl-item cg-${esc(b.color_group)} ${doneCls}">
-          <div class="tl-time">${esc(b.start_time)} – ${esc(b.end_time)}</div>
+        <div class="tl-item cg-${esc(b.color_group)} ${isDone ? "is-done" : ""}">
+          <div class="tl-time">${esc(b.start_time)}–${esc(b.end_time)}</div>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
-            <div class="tl-sub">${esc(subParts.join(" • "))}</div>
+            ${subParts.length ? `<div class="tl-sub">${esc(subParts.join(" • "))}</div>` : ""}
           </div>
-          <div class="tl-actions">${actionsHtml}</div>
+          <div class="tl-actions">${rightControls}</div>
         </div>
       `;
     })
@@ -367,25 +345,28 @@ function renderTimeline(blocks) {
 }
 
 function renderUntimed(items) {
+  const sec = document.getElementById("untimed-section");
   const el = document.getElementById("untimed-list");
   if (!items.length) {
-    el.innerHTML = `<div class="empty-state">Không có việc chưa gán giờ.</div>`;
+    sec.classList.add("hidden");
     return;
   }
+  sec.classList.remove("hidden");
   el.innerHTML = items
     .map(
       (i) => `
-    <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
-      <div><strong>[P${i.priority}] ${esc(i.title)}</strong></div>
-      <div class="tl-actions">
-        <button class="btn btn-sm btn-success" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${i.status === "done" ? "↺" : "✓"}</button>
-        <button class="btn btn-sm btn-danger" onclick="deleteScheduleItem(${i.id})">✕</button>
-      </div>
-    </div>`
+      <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
+        <span><strong>[P${i.priority}]</strong> ${esc(i.title)}</span>
+        <div class="tl-actions">
+          <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">✓</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${i.id})">✕</button>
+        </div>
+      </div>`
     )
     .join("");
 }
 
+window.openGoalsModal = openGoalsModal;
 window.markItemDone = async (id, status) => {
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
   await loadTimeline();
@@ -403,69 +384,77 @@ window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
     method: "POST",
     body: JSON.stringify({ title, target_date: state.selectedDate, start_time, end_time, item_type: "task", priority, source: "free_optimized" }),
   });
-  showBanner("Đã đưa gợi ý giờ rảnh vào lịch!");
+  showBanner("Đã đưa gợi ý vào lịch!");
   await loadTimeline();
 };
 
-function setupDashboardHandlers() {
+function setupTimelineHandlers() {
   const dateInput = document.getElementById("timeline-date");
   dateInput.value = state.selectedDate;
   dateInput.addEventListener("change", () => {
     state.selectedDate = dateInput.value;
     loadTimeline();
   });
-  document.getElementById("btn-today").addEventListener("click", () => {
-    state.selectedDate = new Date().toISOString().slice(0, 10);
-    dateInput.value = state.selectedDate;
-    loadTimeline();
-  });
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const title = document.getElementById("qt-title").value.trim();
-    const start_time = document.getElementById("qt-start").value || null;
-    const end_time = document.getElementById("qt-end").value || null;
-    try {
-      await api("/api/scheduler/items", {
-        method: "POST",
-        body: JSON.stringify({
-          title,
-          target_date: state.selectedDate,
-          start_time,
-          end_time,
-          item_type: document.getElementById("qt-type").value,
-          priority: Number(document.getElementById("qt-priority").value),
-        }),
-      });
-      document.getElementById("qt-title").value = "";
-      await loadTimeline();
-      showBanner("Đã thêm vào lịch!");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
-
-  document.getElementById("btn-test-toast").addEventListener("click", async () => {
-    const res = await api("/api/notifier/test-toast", { method: "POST" });
-    showBanner(res.message || "Đã gửi thông báo Windows Toast!");
+    if (!title) return;
+    await api("/api/scheduler/items", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        target_date: state.selectedDate,
+        start_time: document.getElementById("qt-start").value || null,
+        end_time: document.getElementById("qt-end").value || null,
+        item_type: document.getElementById("qt-type").value,
+        priority: 3,
+      }),
+    });
+    document.getElementById("qt-title").value = "";
+    document.getElementById("qt-start").value = "";
+    document.getElementById("qt-end").value = "";
+    await loadTimeline();
+    showBanner("Đã thêm vào lịch!");
   });
 }
 
-/* ==================== VOICE-TO-PLAN ==================== */
-function setupVoiceHandlers() {
-  document.getElementById("voice-target-date").value = state.selectedDate;
+/* ==================== UNIFIED QUICK ACTION BAR (VOICE + TEXT + UPLOAD) ==================== */
+function setupQuickActionBar() {
+  const input = document.getElementById("quick-command-input");
   const micBtn = document.getElementById("btn-mic-toggle");
   const micStatus = document.getElementById("mic-status");
-  const textarea = document.getElementById("voice-transcript");
 
+  const runQuickInput = async () => {
+    const text = input.value.trim();
+    if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
+    switchRightPane("feed");
+    try {
+      const proposal = await api("/api/voice/plan", {
+        method: "POST",
+        body: JSON.stringify({ transcript: text, target_date: state.selectedDate }),
+      });
+      state.lastVoiceProposal = proposal;
+      renderVoiceProposalInFeed(proposal);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+
+  document.getElementById("btn-run-quick-input").addEventListener("click", runQuickInput);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runQuickInput();
+    }
+  });
+
+  // Web Speech API (vi-VN)
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRec) {
-    micStatus.textContent = "Trình duyệt này chưa hỗ trợ Web Speech API; bạn hãy nhập văn bản trực tiếp hoặc mở bằng Edge/Chrome.";
-  }
-
   micBtn.addEventListener("click", () => {
     if (!SpeechRec) {
-      showBanner("Trình duyệt không hỗ trợ SpeechRecognition API.", true);
+      showBanner("Môi trường hiện tại chưa hỗ trợ SpeechRecognition; hãy gõ trực tiếp vào ô nhập.", true);
+      input.focus();
       return;
     }
     if (state.isRecording && state.recognition) {
@@ -474,96 +463,86 @@ function setupVoiceHandlers() {
     }
     const rec = new SpeechRec();
     rec.lang = "vi-VN";
-    rec.continuous = true;
+    rec.continuous = false;
     rec.interimResults = true;
-    let finalTxt = textarea.value ? textarea.value + " " : "";
 
     rec.onstart = () => {
       state.isRecording = true;
       micBtn.classList.add("recording-pulse");
-      micBtn.textContent = "⏹️ Dừng thu âm";
-      micStatus.textContent = "Đang lắng nghe tiếng Việt...";
+      micStatus.textContent = "Đang nghe tiếng Việt...";
     };
     rec.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const txt = event.results[i][0].transcript;
-        if (event.results[i].isFinal) finalTxt += txt + " ";
-        else interim += txt;
-      }
-      textarea.value = (finalTxt + interim).trim();
+      let txt = "";
+      for (let i = 0; i < event.results.length; i++) txt += event.results[i][0].transcript + " ";
+      input.value = txt.trim();
     };
     rec.onerror = (ev) => {
-      micStatus.textContent = `Lỗi thu âm: ${ev.error}`;
+      micStatus.textContent = `Mic: ${ev.error}`;
     };
     rec.onend = () => {
       state.isRecording = false;
       micBtn.classList.remove("recording-pulse");
-      micBtn.textContent = "🎤 Bắt đầu nói (vi-VN)";
-      micStatus.textContent = "Đã dừng thu âm.";
+      micStatus.textContent = "";
+      if (input.value.trim()) runQuickInput();
     };
     state.recognition = rec;
     rec.start();
   });
 
-  document.getElementById("btn-voice-analyze").addEventListener("click", async () => {
-    const transcript = textarea.value.trim();
-    if (!transcript) {
-      showBanner("Hãy nói hoặc nhập kế hoạch trước!", true);
-      return;
-    }
+  // Region Capture + File Upload / Drag & Drop
+  document.getElementById("btn-quick-capture").addEventListener("click", async () => {
     try {
-      const proposal = await api("/api/voice/plan", {
-        method: "POST",
-        body: JSON.stringify({
-          transcript,
-          target_date: document.getElementById("voice-target-date").value || null,
-        }),
-      });
-      state.lastVoiceProposal = proposal;
-      renderVoiceProposal(proposal);
+      await api("/api/capture/trigger-region", { method: "POST" });
+      showBanner("Kéo chuột chọn vùng màn hình (ESC để hủy).");
     } catch (err) {
       showBanner(err.message, true);
     }
   });
+
+  const fileInput = document.getElementById("capture-file-input");
+  const dropZone = document.getElementById("drop-zone");
+  document.getElementById("btn-upload-trigger").addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", async () => {
+    if (fileInput.files.length) await uploadCaptureFile(fileInput.files[0]);
+    fileInput.value = "";
+  });
+
+  dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
+  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+  dropZone.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("dragover");
+    if (e.dataTransfer.files.length) await uploadCaptureFile(e.dataTransfer.files[0]);
+  });
+
+  document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
 }
 
-function renderVoiceProposal(p) {
-  const box = document.getElementById("voice-result-box");
-  box.classList.remove("empty-state");
-  let html = `<p><strong>Ngày lập lịch:</strong> ${esc(p.target_date)}</p>`;
+function renderVoiceProposalInFeed(p) {
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden");
+
+  let html = `
+    <div class="section-row">
+      <span class="badge badge-info">🎙️ Kế hoạch đề xuất (${esc(p.target_date)})</span>
+      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">✕</button>
+    </div>
+  `;
 
   if (p.conflicts?.length) {
-    html += `<div class="alert alert-danger"><div><strong>⚠️ Cảnh báo xung đột:</strong><br/>` +
-      p.conflicts.map((c) => `• ${esc(c.message)}`).join("<br/>") + `</div></div>`;
+    html += `<div class="alert-danger">${p.conflicts.map((c) => `• ${esc(c.message)}`).join("<br/>")}</div>`;
   }
 
-  html += `<div class="timeline-list">` +
-    p.proposed_items
-      .map(
-        (it) => `
-      <div class="tl-item cg-${it.item_type === "deadline" ? "deadline" : "task"}">
-        <div class="tl-time">${esc(it.start_time || "Chưa gán")} – ${esc(it.end_time || "")}</div>
-        <div class="tl-body">
-          <div class="tl-title">[P${it.priority}] ${esc(it.title)}</div>
-          <div class="tl-sub">${esc(it.notes || "")}</div>
-        </div>
-      </div>`
-      )
-      .join("") + `</div>`;
-
-  if (p.remaining_free_slots?.length) {
-    html += `<h4 style="margin:12px 0 6px;">✨ Gợi ý cho khoảng trống còn lại (theo Mục tiêu hiện tại):</h4>` +
-      p.remaining_free_slots
-        .slice(0, 3)
-        .map((s) => `<div class="muted">• ${s.start_time}–${s.end_time} (${s.duration_minutes}p): ${s.suggestion ? esc(s.suggestion.title) : "Chưa có gợi ý"}</div>`)
-        .join("");
-  }
+  html += p.proposed_items
+    .map(
+      (it) => `<div class="editor-row"><span><strong>${esc(it.start_time || "Linh hoạt")}</strong> — [P${it.priority}] ${esc(it.title)}</span><span class="muted-xs">${esc(it.goal_title || "")}</span></div>`
+    )
+    .join("");
 
   if (p.proposed_items.length) {
-    html += `<button class="btn btn-success btn-block" style="margin-top:12px;" onclick="applyVoiceProposal()">✓ Áp dụng kế hoạch này vào lịch</button>`;
+    html += `<button class="btn btn-success btn-sm btn-block" onclick="applyVoiceProposal()">✓ Áp dụng vào lịch trình</button>`;
   }
-  box.innerHTML = html;
+  liveBox.innerHTML = html;
 }
 
 window.applyVoiceProposal = async () => {
@@ -572,12 +551,98 @@ window.applyVoiceProposal = async () => {
     method: "POST",
     body: JSON.stringify({ items: state.lastVoiceProposal.proposed_items }),
   });
-  showBanner(`Đã thêm ${res.saved_count} mục vào lịch!`);
+  document.getElementById("active-assistant-card").classList.add("hidden");
+  document.getElementById("quick-command-input").value = "";
+  showBanner(`Đã áp dụng ${res.saved_count} việc vào lịch!`);
   await loadTimeline();
-  switchTab("dashboard");
 };
 
-/* ==================== SMART CAPTURE & PORTAL + GEMINI API ==================== */
+async function uploadCaptureFile(file) {
+  switchRightPane("feed");
+  const form = new FormData();
+  form.append("file", file);
+  form.append("user_prompt", document.getElementById("quick-command-input").value.trim());
+  try {
+    const res = await api("/api/capture/upload", { method: "POST", body: form });
+    showBanner(`Đã phân tích ${file.name}`);
+    renderLatestCaptureHero(res);
+    await loadRecentCaptures();
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+function renderLatestCaptureHero(c) {
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden");
+  liveBox.innerHTML = buildCaptureCardHtml(c, true);
+}
+
+function buildCaptureCardHtml(c, isHero = false) {
+  const a = c.analysis || {};
+  const cat = a.category || "unclear";
+  let details = "";
+
+  if (cat === "schedule" && a.events?.length) {
+    details = a.events
+      .map(
+        (ev) => `<div class="muted">• ${esc(ev.target_date)} ${esc(ev.start_time || "--:--")} — <strong>${esc(ev.title)}</strong> ${ev.already_exists ? '<span class="badge">Đã có</span>' : '<span class="badge badge-note">Mới</span>'}</div>`
+      )
+      .join("");
+    if (c.status !== "confirmed") {
+      details += `<div class="row-actions"><button class="btn btn-sm btn-primary" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">✓ Lưu vào lịch</button></div>`;
+    }
+  } else if (cat === "exercise") {
+    details = (a.solution_hints || []).map((h) => `<div class="muted">💡 ${esc(h)}</div>`).join("");
+  } else if (cat === "note") {
+    details = `<div class="muted">${esc(a.summary || "")}</div>`;
+    if (c.status !== "confirmed") {
+      details += `<div class="row-actions"><button class="btn btn-sm btn-success" onclick="confirmCaptureAction(${c.id}, 'save_note')">📒 Lưu ghi chú</button></div>`;
+    }
+  } else {
+    details = (a.clarifying_questions || []).map((q) => `<div class="muted">❓ ${esc(q)}</div>`).join("");
+  }
+
+  return `
+    <div class="${isHero ? "" : "capture-card"}">
+      <div class="section-row" style="margin-bottom:4px;">
+        <div>
+          <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
+          ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
+        </div>
+        <span class="muted-xs">${c.status === "confirmed" ? "✅" : esc(c.created_at)}</span>
+      </div>
+      <strong>${esc(a.headline || "")}</strong>
+      ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
+      <div style="margin-top:4px;">${details}</div>
+    </div>
+  `;
+}
+
+async function loadRecentCaptures() {
+  const list = await api("/api/capture/recent?limit=6");
+  const container = document.getElementById("capture-results-list");
+  if (!list.length) {
+    container.innerHTML = `<div class="empty-state">Chưa có ảnh chụp hay tệp nào. Dùng <strong>Ctrl+Shift+S</strong> hoặc kéo-thả tệp vào thanh nhập bên trên.</div>`;
+    return;
+  }
+  container.innerHTML = list.map((c) => buildCaptureCardHtml(c, false)).join("");
+}
+
+window.confirmCaptureAction = async (captureId, action) => {
+  const res = await api(`/api/capture/${captureId}/confirm`, { method: "POST", body: JSON.stringify({ action }) });
+  if (action === "save_schedule") {
+    showBanner(`Đã lưu ${res.saved_count} lịch mới (bỏ qua ${res.skipped_duplicates} trùng).`);
+    await loadTimeline();
+  } else if (action === "save_note") {
+    showBanner("Đã lưu vào Kho ghi chú!");
+    await loadNotes();
+  }
+  document.getElementById("active-assistant-card").classList.add("hidden");
+  await loadRecentCaptures();
+};
+
+/* ==================== GEMINI CONFIG ==================== */
 async function loadGeminiConfig() {
   try {
     const cfg = await api("/api/capture/gemini-config");
@@ -587,37 +652,28 @@ async function loadGeminiConfig() {
     const toggle = document.getElementById("gemini-enabled-toggle");
     const clearBtn = document.getElementById("btn-clear-gemini");
 
-    if (cfg.model) {
-      if (![...modelSelect.options].some((o) => o.value === cfg.model)) {
-        const opt = document.createElement("option");
-        opt.value = cfg.model;
-        opt.textContent = cfg.model;
-        modelSelect.appendChild(opt);
-      }
+    if (cfg.model && [...modelSelect.options].some((o) => o.value === cfg.model)) {
       modelSelect.value = cfg.model;
     }
-
     toggle.checked = cfg.configured ? cfg.enabled : true;
     clearBtn.classList.toggle("hidden", !cfg.configured);
     keyInput.value = "";
-    keyInput.placeholder = cfg.configured
-      ? `Đã lưu key cục bộ (${cfg.masked_key}) — dán key mới nếu muốn đổi`
-      : "Dán Gemini API Key (AIza...) vào đây...";
+    keyInput.placeholder = cfg.configured ? `Đã lưu (${cfg.masked_key}) — dán để đổi` : "Dán Gemini API Key (AIza...)...";
 
     if (cfg.enabled) {
-      pill.textContent = `🟢 Gemini đang bật (${cfg.model} • ${cfg.masked_key})`;
+      pill.textContent = `🟢 ${cfg.model}`;
       pill.className = "badge badge-note";
     } else if (cfg.configured) {
-      pill.textContent = `🟡 Đã lưu Key (${cfg.masked_key}) nhưng đang tạm tắt`;
+      pill.textContent = `🟡 Tạm tắt`;
       pill.className = "badge badge-unclear";
     } else {
-      pill.textContent = "⚪ Đang dùng OCR cục bộ offline";
+      pill.textContent = "OCR cục bộ";
       pill.className = "badge";
     }
   } catch (_) {}
 }
 
-function setupCaptureHandlers() {
+function setupGeminiHandlers() {
   document.getElementById("btn-toggle-gemini-key").addEventListener("click", () => {
     const inp = document.getElementById("gemini-api-key");
     inp.type = inp.type === "password" ? "text" : "password";
@@ -625,14 +681,15 @@ function setupCaptureHandlers() {
 
   document.getElementById("btn-save-gemini").addEventListener("click", async () => {
     const rawKey = document.getElementById("gemini-api-key").value.trim();
-    const model = document.getElementById("gemini-model-select").value;
-    const enabled = document.getElementById("gemini-enabled-toggle").checked;
-    const payload = { model, enabled };
+    const payload = {
+      model: document.getElementById("gemini-model-select").value,
+      enabled: document.getElementById("gemini-enabled-toggle").checked,
+    };
     if (rawKey) payload.api_key = rawKey;
     try {
       await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify(payload) });
       await loadGeminiConfig();
-      showBanner("Đã lưu cấu hình Gemini API vào file cục bộ (gitignored)!");
+      showBanner("Đã lưu Gemini API Key cục bộ!");
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -643,10 +700,7 @@ function setupCaptureHandlers() {
     const model = document.getElementById("gemini-model-select").value;
     try {
       if (rawKey) {
-        await api("/api/capture/gemini-config", {
-          method: "POST",
-          body: JSON.stringify({ api_key: rawKey, model, enabled: true }),
-        });
+        await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify({ api_key: rawKey, model, enabled: true }) });
         await loadGeminiConfig();
       }
       const res = await api("/api/capture/gemini-test", { method: "POST" });
@@ -659,127 +713,14 @@ function setupCaptureHandlers() {
   document.getElementById("btn-clear-gemini").addEventListener("click", async () => {
     await api("/api/capture/gemini-config", { method: "DELETE" });
     await loadGeminiConfig();
-    showBanner("Đã xóa Gemini API Key cục bộ.");
+    showBanner("Đã xóa Gemini API Key.");
   });
-
-  const triggerRegion = async () => {
-    try {
-      await api("/api/capture/trigger-region", { method: "POST" });
-      showBanner("Hãy kéo chuột chọn vùng màn hình (nhấn ESC để hủy).");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  };
-  document.getElementById("btn-quick-capture").addEventListener("click", triggerRegion);
-  document.getElementById("btn-trigger-region-tab").addEventListener("click", triggerRegion);
-
-  const dropZone = document.getElementById("drop-zone");
-  const fileInput = document.getElementById("capture-file-input");
-  dropZone.addEventListener("click", () => fileInput.click());
-  dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
-  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
-  dropZone.addEventListener("drop", async (e) => {
-    e.preventDefault();
-    dropZone.classList.remove("dragover");
-    if (e.dataTransfer.files.length) await uploadCaptureFile(e.dataTransfer.files[0]);
-  });
-  fileInput.addEventListener("change", async () => {
-    if (fileInput.files.length) await uploadCaptureFile(fileInput.files[0]);
-    fileInput.value = "";
-  });
-
-  document.getElementById("btn-analyze-text-capture").addEventListener("click", async () => {
-    const raw_text = document.getElementById("capture-raw-text").value.trim();
-    const user_prompt = document.getElementById("capture-prompt").value.trim();
-    if (!raw_text) return showBanner("Hãy dán nội dung cần phân tích.", true);
-    const input_type = raw_text.includes("<table") || raw_text.includes("<html") ? "html" : "text";
-    await api("/api/capture/text", { method: "POST", body: JSON.stringify({ raw_text, input_type, user_prompt }) });
-    document.getElementById("capture-raw-text").value = "";
-    await loadRecentCaptures();
-    showBanner("Đã phân tích xong!");
-  });
-
-  document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
 }
-
-async function uploadCaptureFile(file) {
-  const form = new FormData();
-  form.append("file", file);
-  form.append("user_prompt", document.getElementById("capture-prompt").value.trim());
-  try {
-    await api("/api/capture/upload", { method: "POST", body: form });
-    await loadRecentCaptures();
-    showBanner(`Đã phân tích tệp ${file.name}!`);
-  } catch (err) {
-    showBanner(err.message, true);
-  }
-}
-
-async function loadRecentCaptures() {
-  const list = await api("/api/capture/recent?limit=8");
-  const container = document.getElementById("capture-results-list");
-  if (!list.length) {
-    container.innerHTML = `<div class="empty-state">Chưa có ảnh chụp hoặc tệp portal nào. Nhấn Ctrl+Shift+S hoặc kéo-thả tệp vào ô bên trái.</div>`;
-    return;
-  }
-  container.innerHTML = list
-    .map((c) => {
-      const a = c.analysis || {};
-      const cat = a.category || "unclear";
-      let details = "";
-      if (cat === "schedule" && a.events?.length) {
-        details = a.events
-          .map(
-            (ev) => `<div class="muted">• ${esc(ev.target_date)} ${esc(ev.start_time || "--:--")} — <strong>${esc(ev.title)}</strong> ${ev.already_exists ? '<span class="badge">Đã có</span>' : '<span class="badge badge-note">Mới</span>'}</div>`
-          )
-          .join("");
-        if (c.status !== "confirmed") {
-          details += `<div class="row-actions"><button class="btn btn-sm btn-primary" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">✓ Xác nhận lưu vào lịch (tránh trùng)</button></div>`;
-        }
-      } else if (cat === "exercise") {
-        details = (a.solution_hints || []).map((h) => `<div class="muted">💡 ${esc(h)}</div>`).join("");
-      } else if (cat === "note") {
-        details = `<div class="muted">${esc(a.summary || "")}</div>`;
-        if (c.status !== "confirmed") {
-          details += `<div class="row-actions"><button class="btn btn-sm btn-success" onclick="confirmCaptureAction(${c.id}, 'save_note')">📒 Lưu vào Kho ghi chú</button></div>`;
-        }
-      } else {
-        details = (a.clarifying_questions || []).map((q) => `<div class="muted">❓ ${esc(q)}</div>`).join("");
-      }
-
-      return `
-        <div class="capture-card">
-          <div class="card-header" style="margin-bottom:6px;">
-            <div>
-              <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
-              ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
-            </div>
-            <span class="muted">${esc(c.created_at)} • ${c.status === "confirmed" ? "✅ Đã xử lý" : "⏳ Chờ"}</span>
-          </div>
-          <strong>${esc(a.headline || "")}</strong>
-          ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
-          <div style="margin-top:6px;">${details}</div>
-        </div>
-      `;
-    })
-    .join("");
-}
-
-window.confirmCaptureAction = async (captureId, action) => {
-  const res = await api(`/api/capture/${captureId}/confirm`, { method: "POST", body: JSON.stringify({ action }) });
-  if (action === "save_schedule") {
-    showBanner(`Đã lưu ${res.saved_count} lịch mới (bỏ qua ${res.skipped_duplicates} trùng).`);
-    await loadTimeline();
-  } else if (action === "save_note") {
-    showBanner("Đã lưu vào Kho ghi chú!");
-    await loadNotes();
-  }
-  await loadRecentCaptures();
-};
 
 /* ==================== NOTES ==================== */
 async function loadNotes() {
   state.notes = await api("/api/capture/notes");
+  document.getElementById("notes-count").textContent = state.notes.length;
   renderNotes();
 }
 
@@ -795,12 +736,12 @@ function renderNotes() {
     .map(
       (n) => `
     <div class="note-card">
-      <div class="card-header" style="margin-bottom:4px;">
+      <div class="section-row">
         <strong>${esc(n.title)}</strong>
-        <button class="btn btn-danger btn-sm" onclick="deleteNote(${n.id})">✕</button>
+        <button class="btn-icon" onclick="deleteNote(${n.id})">✕</button>
       </div>
       <div class="muted">${esc(n.summary || n.content)}</div>
-      <div class="muted" style="margin-top:4px;font-size:0.76rem;">${esc(n.tags)} • ${esc(n.created_at)}</div>
+      <div class="muted-xs">${esc(n.tags)} • ${esc(n.created_at)}</div>
     </div>`
     )
     .join("");
@@ -838,18 +779,18 @@ async function loadAllInitialData() {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
-  setupAuthUI();
-  setupTabs();
+  setupModalsAndAuth();
   setupGoalsHandlers();
-  setupDashboardHandlers();
-  setupVoiceHandlers();
-  setupCaptureHandlers();
+  setupTimelineHandlers();
+  setupQuickActionBar();
+  setupGeminiHandlers();
   setupNotesHandlers();
   await checkAuthAndBoot();
-  // Lightweight local polling to sync desktop Ctrl+Shift+S captures into open Dashboard
+
+  // Sync desktop Ctrl+Shift+S captures automatically into Right Column
   setInterval(() => {
     if (document.getElementById("pin-lock-screen").classList.contains("hidden")) {
       loadRecentCaptures().catch(() => {});
     }
-  }, 8000);
+  }, 6000);
 });

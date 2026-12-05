@@ -6,20 +6,19 @@
 
 ## 1. Cách khởi động nhanh
 
-Mở PowerShell tại thư mục dự án:
+- **Cách đơn giản nhất:** Nhấp đúp [start_assistant.bat](start_assistant.bat) — ứng dụng sẽ mở ngay dưới dạng **cửa sổ phần mềm Windows độc lập (`1050x700`)** bằng `pythonw.exe` (không hiện cửa sổ dòng lệnh đen). Khi bấm nút đóng `[X]`, app thu gọn chạy ngầm dưới **System Tray**.
+
+Hoặc chạy qua PowerShell tại thư mục dự án:
 
 ```powershell
-# 1. Kích hoạt môi trường ảo
-.\.venv\Scripts\Activate.ps1
-
-# 2. Chạy ứng dụng (tự mở trình duyệt tại http://127.0.0.1:8765, bật Tray + Ctrl+Shift+S)
-python main.py
+# Mở cửa sổ desktop độc lập
+.\.venv\Scripts\python.exe main.py
 ```
 
 Tùy chọn dòng lệnh:
 - `python main.py --port 8765` : Chỉ định cổng trên `127.0.0.1`
-- `python main.py --no-browser` : Chạy ngầm không tự mở tab trình duyệt
-- `python main.py --headless` : Chạy API + Web UI thuần (tắt Tray và phím tắt desktop)
+- `python main.py --browser` : Mở qua trình duyệt thay vì cửa sổ desktop `pywebview`
+- `python main.py --headless` : Chạy API + Web UI nền (tắt cửa sổ, Tray và phím tắt desktop)
 
 Chạy kiểm thử tự động:
 ```powershell
@@ -37,7 +36,7 @@ Chạy kiểm thử tự động:
 
 ## 3. Dùng Gemini API đọc ảnh ngay trên giao diện
 
-1. Mở tab **🖼️ Smart Capture & Portal**.
-2. Dán **Gemini API Key** của bạn vào ô **✨ Kết nối Gemini API**, chọn model (`gemini-2.5-flash` mặc định) rồi bấm **💾 Lưu Key cục bộ** (hoặc **🧪 Kiểm tra**).
+1. Bấm nút **⚙️ Cài đặt** ở góc trên bên phải.
+2. Dán **Gemini API Key** của bạn vào mục **✨ Gemini API**, chọn model (`gemini-2.5-flash` mặc định) rồi bấm **Lưu Key** (hoặc **Kiểm tra**).
 3. Key được lưu cục bộ tại `data/gemini_secret.json` — đường dẫn này đã được thêm vào `.gitignore` nên không bao giờ bị commit lên Git.
 4. Khi bật Gemini, ảnh chụp từ `Ctrl + Shift + S` hoặc kéo-thả sẽ được gửi kèm `Mục tiêu hiện tại` tới Gemini Vision để đọc bảng biểu/chữ viết tay và phân loại 4 ngữ cảnh; nếu mất mạng hoặc hết quota, hệ thống tự động quay về OCR cục bộ (`local_ocr`).

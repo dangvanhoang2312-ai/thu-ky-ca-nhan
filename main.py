@@ -1,19 +1,33 @@
-"""Main entry point for the Local-Only Personal Assistant (127.0.0.1)."""
+"""Main entry point for the Local-Only Standalone Desktop Personal Assistant (127.0.0.1)."""
 
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import socket
+import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 
 import uvicorn
 
-from core.config import ALLOWED_HOST, load_config
+from core.config import ALLOWED_HOST, DATA_DIR, load_config
 from core.server import create_app
 from modules import build_default_modules
+
+
+def _ensure_safe_stdio_for_pythonw() -> None:
+    """When launched via pythonw.exe on Windows, sys.stdout/stderr are None; redirect to local log."""
+    if sys.stdout is None or sys.stderr is None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        log_file = open(DATA_DIR / "desktop_runtime.log", "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
 
 
 def _find_free_loopback_port(preferred_port: int) -> int:
@@ -28,21 +42,60 @@ def _find_free_loopback_port(preferred_port: int) -> int:
     raise RuntimeError(f"Không tìm thấy cổng trống trên {ALLOWED_HOST}.")
 
 
+def _wait_for_local_server(url: str, timeout: float = 8.0) -> bool:
+    deadline = time.time() + timeout
+    health_url = f"{url.rstrip('/')}/api/health"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+
 def main() -> None:
+    _ensure_safe_stdio_for_pythonw()
+
     parser = argparse.ArgumentParser(description="Trợ lý Cá nhân & Tối ưu Lịch trình Cục bộ (127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Cổng cục bộ trên 127.0.0.1 (mặc định 8765)")
-    parser.add_argument("--no-browser", action="store_true", help="Không tự mở trình duyệt khi khởi động")
-    parser.add_argument("--headless", action="store_true", help="Tắt System Tray và Hotkey nền")
+    parser.add_argument("--browser", action="store_true", help="Mở bằng trình duyệt thay vì cửa sổ desktop pywebview")
+    parser.add_argument("--no-browser", action="store_true", help="Không tự mở cửa sổ/trình duyệt")
+    parser.add_argument("--headless", action="store_true", help="Chạy server nền thuần (tắt GUI, Tray và Hotkey)")
     args = parser.parse_args()
 
     preliminary = load_config(port=args.port)
     chosen_port = _find_free_loopback_port(preliminary.port)
     config = load_config(port=chosen_port)
 
-    server_ref: dict[str, uvicorn.Server] = {}
+    state: dict[str, object] = {
+        "server": None,
+        "window": None,
+        "quitting": False,
+    }
 
-    def _shutdown():
-        srv = server_ref.get("server")
+    def _open_dashboard() -> None:
+        win = state.get("window")
+        if win is not None:
+            try:
+                win.show()
+                win.restore()
+                return
+            except Exception:
+                pass
+        if not args.headless:
+            webbrowser.open(f"http://{ALLOWED_HOST}:{config.port}/")
+
+    def _quit_app() -> None:
+        state["quitting"] = True
+        win = state.get("window")
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        srv = state.get("server")
         if srv is not None:
             srv.should_exit = True
 
@@ -50,10 +103,11 @@ def main() -> None:
         enable_desktop_hotkey=not args.headless,
         enable_tray=not args.headless,
         send_os_toast=not args.headless,
-        on_quit=_shutdown,
+        on_open_dashboard=_open_dashboard,
+        on_quit=_quit_app,
     )
 
-    app, _registry, _ctx = create_app(
+    app, registry, _ctx = create_app(
         config=config,
         modules=modules,
         start_backgrounds=not args.headless,
@@ -63,27 +117,67 @@ def main() -> None:
         app=app,
         host=ALLOWED_HOST,  # Strictly 127.0.0.1 — never 0.0.0.0
         port=config.port,
-        log_level="info",
+        log_level="warning",
+        use_colors=False,
     )
     server = uvicorn.Server(uv_config)
-    server_ref["server"] = server
-
+    state["server"] = server
     url = f"http://{ALLOWED_HOST}:{config.port}/"
-    print(f"============================================================")
-    print(f" {config.app_name}")
-    print(f" Đang chạy cục bộ duy nhất tại: {url}")
-    print(f" Dữ liệu SQLite: {config.db_path}")
-    if not args.headless:
-        print(f" Phím tắt chụp vùng màn hình: Ctrl + Shift + S")
-    print(f"============================================================")
 
-    if not args.no_browser:
-        def _open_browser():
-            time.sleep(1.1)
-            webbrowser.open(url)
-        threading.Thread(target=_open_browser, daemon=True).start()
+    if args.headless or args.no_browser or args.browser:
+        print(f"[{config.app_name}] Local-Only server: {url}")
+        if args.browser and not args.no_browser and not args.headless:
+            threading.Thread(
+                target=lambda: (_wait_for_local_server(url), webbrowser.open(url)),
+                daemon=True,
+            ).start()
+        server.run()
+        return
 
-    server.run()
+    # Standalone Desktop Window Mode via pywebview
+    try:
+        import webview
+    except Exception:
+        # Fallback if pywebview is missing
+        threading.Thread(
+            target=lambda: (_wait_for_local_server(url), webbrowser.open(url)),
+            daemon=True,
+        ).start()
+        server.run()
+        return
+
+    server_thread = threading.Thread(target=server.run, daemon=True, name="LocalUvicornThread")
+    server_thread.start()
+    _wait_for_local_server(url, timeout=10.0)
+
+    window = webview.create_window(
+        title=config.app_name,
+        url=url,
+        width=1050,
+        height=700,
+        min_size=(860, 560),
+        background_color="#0d1117",
+    )
+    state["window"] = window
+
+    def _on_closing() -> bool:
+        # Hide to System Tray when user closes the window unless explicitly quitting from Tray
+        if not state["quitting"]:
+            try:
+                window.hide()
+                return False
+            except Exception:
+                return True
+        return True
+
+    window.events.closing += _on_closing
+
+    try:
+        webview.start()
+    finally:
+        state["quitting"] = True
+        server.should_exit = True
+        registry.stop_all_backgrounds()
 
 
 if __name__ == "__main__":

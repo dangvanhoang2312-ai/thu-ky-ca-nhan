@@ -346,3 +346,33 @@ def test_gemini_config_secret_storage_vision_and_fallback(client_and_ctx):
     del_res = client.delete("/api/capture/gemini-config").json()
     assert del_res["configured"] is False
     assert not (tmp / "gemini_secret.json").exists()
+
+
+def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
+    import webview  # Verify pywebview desktop runtime dependency is installed
+
+    assert hasattr(webview, "create_window")
+    client, _ctx, _tmp = client_and_ctx
+
+    index_res = client.get("/")
+    assert index_res.status_code == 200
+    html = index_res.text
+
+    # Single-screen 3-region layout elements
+    assert "btn-open-goals" in html
+    assert "btn-quick-capture" in html
+    assert "btn-open-settings" in html
+    assert "quick-command-input" in html
+    assert "btn-mic-toggle" in html
+    assert "btn-upload-trigger" in html
+    assert "next-action-card" in html
+    assert "timeline-list" in html
+    assert "capture-results-list" in html
+    assert "gemini-api-key" in html
+
+    # Old 5-tab navigation removed
+    assert 'class="tabs"' not in html
+
+    # Static assets served locally
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200

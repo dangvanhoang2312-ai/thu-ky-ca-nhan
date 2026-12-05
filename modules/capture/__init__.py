@@ -18,8 +18,13 @@ class CaptureModule(BaseModule):
     version = "1.0.0"
     description = "Phím tắt Ctrl+Shift+S chụp vùng màn hình, kéo-thả ảnh/HTML portal và tự suy luận ngữ cảnh."
 
-    def __init__(self, enable_desktop_hotkey: bool = True) -> None:
+    def __init__(
+        self,
+        enable_desktop_hotkey: bool = True,
+        on_open_dashboard: Any = None,
+    ) -> None:
         self.enable_desktop_hotkey = enable_desktop_hotkey
+        self.on_open_dashboard = on_open_dashboard
         self.service: CaptureService | None = None
         self.gemini_store: GeminiConfigStore | None = None
         self.gemini_analyzer: GeminiVisionAnalyzer | None = None
@@ -41,6 +46,7 @@ class CaptureModule(BaseModule):
             capture_service=self.service,
             captures_dir=ctx.config.captures_dir,
             dashboard_url_provider=_url_provider,
+            on_open_dashboard=self.on_open_dashboard,
         )
         ctx.register_service("desktop_capture", self.desktop)
         self._router = create_capture_router(

@@ -35,10 +35,12 @@ class DesktopCaptureManager:
         capture_service: CaptureService,
         captures_dir: Path,
         dashboard_url_provider: Callable[[], str],
+        on_open_dashboard: Callable[[], None] | None = None,
     ) -> None:
         self.capture_service = capture_service
         self.captures_dir = Path(captures_dir)
         self.dashboard_url_provider = dashboard_url_provider
+        self.on_open_dashboard = on_open_dashboard
 
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stop_event = threading.Event()
@@ -315,7 +317,10 @@ class DesktopCaptureManager:
             ).pack(side="left", padx=(0, 6))
 
         def _open_dash():
-            webbrowser.open(self.dashboard_url_provider())
+            if self.on_open_dashboard:
+                self.on_open_dashboard()
+            else:
+                webbrowser.open(self.dashboard_url_provider())
             win.destroy()
 
         tk.Button(

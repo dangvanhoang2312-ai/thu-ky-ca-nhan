@@ -20,10 +20,12 @@ class NotifierModule(BaseModule):
         self,
         enable_tray: bool = True,
         send_os_toast: bool = True,
+        on_open_dashboard: Callable[[], None] | None = None,
         on_quit: Callable[[], None] | None = None,
     ) -> None:
         self.enable_tray = enable_tray
         self.send_os_toast = send_os_toast
+        self.on_open_dashboard = on_open_dashboard
         self.on_quit = on_quit
         self.service: NotifierService | None = None
         self.tray: SystemTrayController | None = None
@@ -40,6 +42,7 @@ class NotifierModule(BaseModule):
         self.tray = SystemTrayController(
             app_name=ctx.config.app_name,
             dashboard_url_provider=lambda: f"http://{ctx.config.host}:{ctx.config.port}/",
+            on_open_dashboard=self.on_open_dashboard,
             on_capture_region=capture_cb,
             on_show_next_action=self.service.notify_next_action_now,
             on_quit=self.on_quit,

@@ -16,6 +16,7 @@ def build_default_modules(
     enable_desktop_hotkey: bool = True,
     enable_tray: bool = True,
     send_os_toast: bool = True,
+    on_open_dashboard: Callable[[], None] | None = None,
     on_quit: Callable[[], None] | None = None,
 ) -> list[BaseModule]:
     """Instantiate all registered feature modules in dependency order."""
@@ -23,10 +24,14 @@ def build_default_modules(
         GoalsModule(),
         SchedulerModule(),
         VoiceModule(),
-        CaptureModule(enable_desktop_hotkey=enable_desktop_hotkey),
+        CaptureModule(
+            enable_desktop_hotkey=enable_desktop_hotkey,
+            on_open_dashboard=on_open_dashboard,
+        ),
         NotifierModule(
             enable_tray=enable_tray,
             send_os_toast=send_os_toast,
+            on_open_dashboard=on_open_dashboard,
             on_quit=on_quit,
         ),
     ]
