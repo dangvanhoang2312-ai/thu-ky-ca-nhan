@@ -53,11 +53,13 @@ const state = {
   undoStack: [],
   pendingDeleteFn: null,
   scheduleScope: "day",
-  goalsByScope: { day: [], week: [], month: [] },
+  goalsByScope: { day: [], week: [], month: [], year: [] },
   periodItemsById: {},
   goalsById: {},
   notesById: {},
   quickEditTarget: null,
+  lastAnalytics: null,
+  rulerEditingItemId: null,
 };
 
 function priorityLabel(p) {
@@ -68,8 +70,16 @@ function priorityLabel(p) {
 function formatDayMonth(val) {
   const raw = String(val || "").trim();
   const m = raw.match(/(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}))?/);
-  if (!m) return raw;
+  if (!m) return raw.replace(/(\d{1,2})[\/\-](\d{1,2})[\/\-](?:19|20)\d{2}/g, "$1/$2");
   return m[4] ? `${m[3]}/${m[2]} • ${m[4]}` : `${m[3]}/${m[2]}`;
+}
+
+function stripYearInFeedback(val) {
+  return String(val ?? "")
+    .replace(/(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}))?(?::\d{2}(?:\.\d+)?Z?)?/g, (_, _y, m, d, t) => (t ? `${d}/${m} • ${t}` : `${d}/${m}`))
+    .replace(/(\d{1,2})[\/\-](\d{1,2})[\/\-](?:19|20)\d{2}/g, "$1/$2")
+    .replace(/(?:,\s*|\s+)năm\s+(?:19|20)\d{2}\b/gi, "")
+    .replace(/\((?:19|20)\d{2}\)/g, "");
 }
 
 function stitchSpokenTranscript(partsOrText) {
@@ -114,14 +124,51 @@ function requestConfirmDelete(triggerEl, confirmFn) {
 
 function pushUndoRecord(record) {
   state.undoStack.push(record);
-  if (state.undoStack.length > 20) state.undoStack.shift();
+  if (state.undoStack.length > 30) state.undoStack.shift();
 }
 
-async function undoLastDeletion() {
+async function undoLastAction() {
   const rec = state.undoStack.pop();
   if (!rec) return;
   try {
-    if (rec.kind === "schedule") {
+    if (rec.kind === "checkin") {
+      const res = await api(`/api/journal/checkin/${rec.id}?target_date=${encodeURIComponent(rec.target_date || getLocalDateStr())}`, {
+        method: "DELETE",
+      });
+      if (res.analytics) renderTimeAnalytics(res.analytics);
+    } else if (rec.kind === "sleep_hours") {
+      const res = await api("/api/journal/sleep-hours", {
+        method: "POST",
+        body: JSON.stringify({
+          sleep_hours: rec.prev_hours ?? 8,
+          target_date: rec.target_date || getLocalDateStr(),
+          sleep_start: rec.prev_sleep_start || null,
+          sleep_end: rec.prev_sleep_end || null,
+        }),
+      });
+      const inp = document.getElementById("sleep-hours-input");
+      if (inp) inp.value = rec.prev_hours ?? 8;
+      if (res.analytics) renderTimeAnalytics(res.analytics);
+    } else if (rec.kind === "schedule_patch") {
+      await api(`/api/scheduler/items/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "schedule_created") {
+      const ids = Array.isArray(rec.ids) ? rec.ids : [rec.id];
+      for (const itemId of ids) {
+        await api(`/api/scheduler/items/${itemId}`, { method: "DELETE" }).catch(() => {});
+      }
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "goal_patch") {
+      await api(`/api/goals/items/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      await loadGoalsContext();
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "schedule") {
       const created = await api("/api/scheduler/items", {
         method: "POST",
         body: JSON.stringify({
@@ -141,7 +188,7 @@ async function undoLastDeletion() {
       if (rec.item.status === "done" && created?.id) {
         await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
       }
-      await loadTimeline();
+      await reloadCurrentScheduleScope();
     } else if (rec.kind === "goal") {
       await api("/api/goals/items", {
         method: "POST",
@@ -173,19 +220,18 @@ async function undoLastDeletion() {
           summary: rec.item.summary || "",
         }),
       });
-      await loadNotes();
     } else if (rec.kind === "qa_snapshot") {
       await api("/api/qa/restore", {
         method: "POST",
         body: JSON.stringify(rec.snapshot),
       });
-      await loadQACategories();
     }
-    showBanner(`Đã khôi phục: "${rec.label}"`);
+    showBanner(`Đã hoàn tác: "${rec.label || "thao tác vừa rồi"}"`);
   } catch (err) {
-    showBanner(`Không thể khôi phục: ${err.message}`, true);
+    showBanner(`Không thể hoàn tác: ${err.message}`, true);
   }
 }
+const undoLastDeletion = undoLastAction;
 
 function esc(str) {
   const div = document.createElement("div");
@@ -392,16 +438,24 @@ function setupModalsAndAuth() {
       if (!target || !newTitle) return;
       try {
         if (target.type === "schedule") {
+          const prevTitle = (state.scheduleById[target.id] || state.periodItemsById[target.id])?.title || target.title;
           await api(`/api/scheduler/items/${target.id}`, {
             method: "PATCH",
             body: JSON.stringify({ title: newTitle }),
           });
+          if (prevTitle && prevTitle !== newTitle) {
+            pushUndoRecord({ kind: "schedule_patch", id: target.id, patch: { title: prevTitle }, label: `Sửa "${newTitle}"` });
+          }
           await reloadCurrentScheduleScope();
         } else if (target.type === "goal") {
+          const prevTitle = state.goalsById[target.id]?.title || target.title;
           await api(`/api/goals/items/${target.id}`, {
             method: "PATCH",
             body: JSON.stringify({ title: newTitle }),
           });
+          if (prevTitle && prevTitle !== newTitle) {
+            pushUndoRecord({ kind: "goal_patch", id: target.id, patch: { title: prevTitle }, label: `Sửa "${newTitle}"` });
+          }
           await loadGoalsContext();
           await reloadCurrentScheduleScope();
         } else if (target.type === "note") {
@@ -410,10 +464,9 @@ function setupModalsAndAuth() {
             method: "PATCH",
             body: JSON.stringify({ title: newTitle, content: newContent || newTitle }),
           });
-          await loadNotes();
         }
         closeQuickEditModal();
-        showBanner("Đã cập nhật!");
+        showBanner("Đã cập nhật! (Ctrl+Z để hoàn tác)");
       } catch (err) {
         showBanner(err.message, true);
       }
@@ -973,6 +1026,7 @@ async function loadTimeAnalytics() {
 
 function renderTimeAnalytics(data) {
   if (!data) return;
+  state.lastAnalytics = data;
   const pcts = data.percentages || {};
   const badge = document.getElementById("analytics-now-badge");
   const liveClock = document.getElementById("ruler-live-clock");
@@ -1054,12 +1108,16 @@ function renderTimeAnalytics(data) {
 
 window.addQuickWorkMinutes = async (mins) => {
   try {
+    const targetDate = state.selectedDate || getLocalDateStr();
     const res = await api("/api/journal/checkin", {
       method: "POST",
-      body: JSON.stringify({ status: "work", duration_minutes: Number(mins), target_date: state.selectedDate || getLocalDateStr() }),
+      body: JSON.stringify({ status: "work", duration_minutes: Number(mins), target_date: targetDate }),
     });
+    if (res.checkin?.id) {
+      pushUndoRecord({ kind: "checkin", id: res.checkin.id, target_date: targetDate, label: `+${mins}p Học/Làm` });
+    }
     if (res.analytics) renderTimeAnalytics(res.analytics);
-    showBanner(`Đã cộng +${mins}p vào thời gian Học / Làm!`);
+    showBanner(`Đã cộng +${mins}p Học/Làm (Ctrl+Z để hoàn tác)`);
   } catch (err) {
     showBanner(err.message, true);
   }
@@ -1070,13 +1128,17 @@ function setup888AnalyticsHandlers() {
     const inp = document.getElementById("sleep-hours-input");
     if (!inp) return;
     const hours = Math.max(0, Math.min(16, Number(inp.value || 8)));
+    const prevHours = state.lastAnalytics?.sleep_hours ?? 8;
+    const targetDate = state.selectedDate || getLocalDateStr();
     try {
       const res = await api("/api/journal/sleep-hours", {
         method: "POST",
-        body: JSON.stringify({ sleep_hours: hours, target_date: state.selectedDate || getLocalDateStr() }),
+        body: JSON.stringify({ sleep_hours: hours, target_date: targetDate }),
       });
+      pushUndoRecord({ kind: "sleep_hours", prev_hours: prevHours, target_date: targetDate, label: `Giờ ngủ ${hours}h` });
+      inp.blur();
       if (res.analytics) renderTimeAnalytics(res.analytics);
-      showBanner(`Đã cập nhật giờ ngủ: ${hours}h`);
+      showBanner(`Đã cập nhật giờ ngủ: ${hours}h (Ctrl+Z để hoàn tác)`);
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -1086,6 +1148,175 @@ function setup888AnalyticsHandlers() {
     if (e.key === "Enter") {
       e.preventDefault();
       saveSleep();
+    }
+  });
+  setupInteractiveRuler();
+}
+
+function minToHHMM(m) {
+  const clamped = Math.max(0, Math.min(1439, Math.round(m)));
+  const hh = String(Math.floor(clamped / 60)).padStart(2, "0");
+  const mm = String(clamped % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function hhmmToMin(str) {
+  if (!str || !str.includes(":")) return 0;
+  const [h, m] = str.split(":").map(Number);
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+
+function setupInteractiveRuler() {
+  const ruler = document.getElementById("day-ruler-track");
+  const editorBox = document.getElementById("ruler-editor-box");
+  if (!ruler || !editorBox) return;
+
+  let dragging = false;
+  let startMin = 0;
+  let endMin = 0;
+
+  const snapFromY = (clientY) => {
+    const rect = ruler.getBoundingClientRect();
+    const rel = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    return Math.min(1440, Math.max(0, Math.round((rel * 1440) / 30) * 30));
+  };
+
+  const updatePreview = () => {
+    let prev = ruler.querySelector(".ruler-drag-preview");
+    if (!dragging) {
+      prev?.remove();
+      return;
+    }
+    if (!prev) {
+      prev = document.createElement("div");
+      prev.className = "ruler-drag-preview";
+      ruler.appendChild(prev);
+    }
+    const lo = Math.min(startMin, endMin);
+    const hi = Math.max(lo + 30, Math.max(startMin, endMin));
+    prev.style.top = `${(lo / 1440) * 100}%`;
+    prev.style.height = `${Math.max(2.2, ((hi - lo) / 1440) * 100)}%`;
+    prev.textContent = `${minToHHMM(lo)} – ${hi >= 1440 ? "23:59" : minToHHMM(hi)}`;
+  };
+
+  const openEditor = (lo, hi) => {
+    const loClamped = Math.max(0, Math.min(1410, lo));
+    const hiClamped = Math.max(loClamped + 30, Math.min(1439, hi >= 1440 ? 1439 : hi));
+    // Check if user clicked on an existing timed task to edit it directly
+    const existing = Object.values(state.scheduleById || {}).find(
+      (it) => it.start_time && it.start_min <= lo && lo < (it.end_min || it.start_min + 60)
+    );
+    state.rulerEditingItemId = existing ? (existing.item_id || existing.id) : null;
+    document.getElementById("ruler-edit-start").value = existing ? existing.start_time : minToHHMM(loClamped);
+    document.getElementById("ruler-edit-end").value = existing ? (existing.end_time || minToHHMM(hiClamped)) : minToHHMM(hiClamped);
+    document.getElementById("ruler-edit-title").value = existing ? existing.title : "";
+    editorBox.classList.remove("hidden");
+  };
+
+  ruler.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    startMin = snapFromY(e.clientY);
+    endMin = startMin;
+    updatePreview();
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    endMin = snapFromY(e.clientY);
+    updatePreview();
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    updatePreview();
+    const lo = Math.min(startMin, endMin);
+    const hi = Math.max(startMin, endMin);
+    if (hi - lo < 30) {
+      openEditor(lo, Math.min(1439, lo + 60));
+    } else {
+      openEditor(lo, hi);
+    }
+  });
+
+  document.getElementById("btn-ruler-close")?.addEventListener("click", () => {
+    editorBox.classList.add("hidden");
+    state.rulerEditingItemId = null;
+  });
+
+  const saveRulerSchedule = async (markDone) => {
+    const startVal = document.getElementById("ruler-edit-start").value || "09:00";
+    const endVal = document.getElementById("ruler-edit-end").value || "10:00";
+    const titleVal = document.getElementById("ruler-edit-title").value.trim() || "Học tập / Làm việc";
+    const sMin = hhmmToMin(startVal);
+    const eMin = hhmmToMin(endVal);
+    const dur = eMin > sMin ? eMin - sMin : Math.max(30, 1440 - sMin + eMin);
+    const targetDate = state.selectedDate || getLocalDateStr();
+    try {
+      if (state.rulerEditingItemId && state.scheduleById[state.rulerEditingItemId]) {
+        const prev = { ...state.scheduleById[state.rulerEditingItemId] };
+        const patch = { title: titleVal, start_time: startVal, end_time: endVal, duration_minutes: dur };
+        if (markDone) patch.status = "done";
+        await api(`/api/scheduler/items/${state.rulerEditingItemId}`, { method: "PATCH", body: JSON.stringify(patch) });
+        pushUndoRecord({
+          kind: "schedule_patch",
+          id: state.rulerEditingItemId,
+          patch: { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || 60, status: prev.status },
+          label: `Sửa trục "${titleVal}"`,
+        });
+      } else {
+        const created = await api("/api/scheduler/items", {
+          method: "POST",
+          body: JSON.stringify({
+            title: titleVal,
+            target_date: targetDate,
+            start_time: startVal,
+            end_time: endVal,
+            duration_minutes: dur,
+            item_type: "task",
+            priority: 3,
+          }),
+        });
+        if (markDone && created?.id) {
+          await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
+        }
+        if (created?.id) {
+          pushUndoRecord({ kind: "schedule_created", id: created.id, label: titleVal });
+        }
+      }
+      editorBox.classList.add("hidden");
+      state.rulerEditingItemId = null;
+      await reloadCurrentScheduleScope();
+      showBanner(`${markDone ? "Đã ghi nhận Học/Làm" : "Đã xếp lịch"} ${startVal}–${endVal} (Ctrl+Z để hoàn tác)`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+
+  document.getElementById("btn-ruler-save-work")?.addEventListener("click", () => saveRulerSchedule(true));
+  document.getElementById("btn-ruler-save-plan")?.addEventListener("click", () => saveRulerSchedule(false));
+  document.getElementById("btn-ruler-save-sleep")?.addEventListener("click", async () => {
+    const startVal = document.getElementById("ruler-edit-start").value || "23:00";
+    const endVal = document.getElementById("ruler-edit-end").value || "07:00";
+    const sMin = hhmmToMin(startVal);
+    const eMin = hhmmToMin(endVal);
+    const durMin = eMin >= sMin ? Math.max(30, eMin - sMin) : (1440 - sMin + eMin);
+    const sleepHours = Math.max(0.5, Math.min(16, Math.round((durMin / 60) * 10) / 10));
+    const prevHours = state.lastAnalytics?.sleep_hours ?? 8;
+    const targetDate = state.selectedDate || getLocalDateStr();
+    try {
+      const res = await api("/api/journal/sleep-hours", {
+        method: "POST",
+        body: JSON.stringify({ sleep_hours: sleepHours, target_date: targetDate, sleep_start: startVal, sleep_end: endVal }),
+      });
+      pushUndoRecord({ kind: "sleep_hours", prev_hours: prevHours, target_date: targetDate, label: `Ngủ ${startVal}–${endVal}` });
+      editorBox.classList.add("hidden");
+      state.rulerEditingItemId = null;
+      if (res.analytics) renderTimeAnalytics(res.analytics);
+      showBanner(`Đã cập nhật giấc ngủ ${startVal}–${endVal} (${sleepHours}h) • Ctrl+Z để hoàn tác`);
+    } catch (err) {
+      showBanner(err.message, true);
     }
   });
 }
@@ -1125,7 +1356,7 @@ async function switchScheduleScope(scope) {
 }
 
 async function reloadCurrentScheduleScope() {
-  if (state.scheduleScope === "week" || state.scheduleScope === "month") {
+  if (state.scheduleScope === "week" || state.scheduleScope === "month" || state.scheduleScope === "year") {
     await loadPeriodView(state.scheduleScope);
     loadTimeAnalytics();
   } else {
@@ -1135,12 +1366,19 @@ async function reloadCurrentScheduleScope() {
 
 async function loadPeriodView(scope) {
   const data = await api(`/api/scheduler/period?scope=${scope}&target_date=${state.selectedDate}`);
+  const yr = data.start_date.slice(0, 4);
   document.getElementById("period-goals-heading").textContent =
-    scope === "week"
-      ? `Mục tiêu tuần (${formatDayMonth(data.start_date)} – ${formatDayMonth(data.end_date)})`
-      : `Mục tiêu tháng ${data.start_date.slice(5, 7)}`;
+    scope === "year"
+      ? `Mục tiêu năm ${yr}`
+      : scope === "week"
+        ? `Mục tiêu tuần (${formatDayMonth(data.start_date)} – ${formatDayMonth(data.end_date)})`
+        : `Mục tiêu tháng ${data.start_date.slice(5, 7)}`;
   document.getElementById("period-tasks-heading").textContent =
-    scope === "week" ? "Bảng lịch tuần (T2 – CN)" : `Bảng lịch tháng ${data.start_date.slice(5, 7)}`;
+    scope === "year"
+      ? `Bảng lịch năm ${yr}`
+      : scope === "week"
+        ? "Bảng lịch tuần (T2 – CN)"
+        : `Bảng lịch tháng ${data.start_date.slice(5, 7)}`;
 
   const ptDate = document.getElementById("pt-date");
   if (ptDate && !ptDate.value) ptDate.value = state.selectedDate || getLocalDateStr();
@@ -1160,13 +1398,16 @@ async function loadPeriodView(scope) {
           </div>`
         )
         .join("")
-    : `<div class="empty-state">Chưa có mục tiêu ${scope === "week" ? "tuần này" : "tháng này"}.</div>`;
+    : `<div class="empty-state">Chưa có mục tiêu ${scope === "year" ? `năm ${yr}` : scope === "week" ? "tuần này" : "tháng này"}.</div>`;
 
   const ptList = document.getElementById("period-tasks-list");
   const todayIso = getLocalDateStr();
   const itemsByDate = {};
   for (const it of data.items || []) {
     (itemsByDate[it.target_date] ||= []).push(it);
+  }
+  for (const arr of Object.values(itemsByDate)) {
+    arr.sort((a, b) => (a.start_time || "99:99").localeCompare(b.start_time || "99:99"));
   }
   const fixedCount = (data.fixed_routines || []).length;
 
@@ -1194,30 +1435,62 @@ async function loadPeriodView(scope) {
       </div>`;
   };
 
-  const weekdayHeaders = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].map((d) => `<div class="cal-day-head">${d}</div>`).join("");
-  const [sy, sm, sd] = data.start_date.split("-").map(Number);
-  const [ey, em, ed] = data.end_date.split("-").map(Number);
-  const startDt = new Date(sy, sm - 1, sd);
-  const endDt = new Date(ey, em - 1, ed);
-
-  if (scope === "week") {
-    let cells = "";
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(sy, sm - 1, sd + i);
-      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      cells += buildCellHtml(iso, formatDayMonth(iso));
+  if (scope === "year") {
+    const curMonthPrefix = todayIso.slice(0, 7);
+    let monthCards = "";
+    for (let m = 1; m <= 12; m++) {
+      const mStr = `${yr}-${String(m).padStart(2, "0")}`;
+      const mItems = (data.items || [])
+        .filter((it) => (it.target_date || "").startsWith(mStr))
+        .sort((a, b) => (a.target_date || "").localeCompare(b.target_date || "") || (a.start_time || "99:99").localeCompare(b.start_time || "99:99"));
+      const mDone = mItems.filter((it) => it.status === "done").length;
+      const rowsHtml = mItems.slice(0, 4).map((it) => {
+        const isDone = it.status === "done";
+        const prio = Math.max(1, Math.min(4, Number(it.priority) || 3));
+        const cls = it.item_type === "deadline" || it.item_type === "exam" ? "cg-deadline" : `prio-${prio}`;
+        return `
+          <div class="cal-mini-task ${cls} ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}">
+            <span class="cal-mini-title"><b>${formatDayMonth(it.target_date)}</b> ${esc(it.title)}</span>
+            <button class="check-btn ${isDone ? "checked" : ""}" style="width:16px;height:16px;border-radius:4px;" onclick="markItemDone(${it.id}, '${isDone ? "pending" : "done"}')">${svgIcon("check", true)}</button>
+          </div>`;
+      }).join("");
+      monthCards += `
+        <div class="cal-year-card ${mStr === curMonthPrefix ? "is-current-month" : ""}">
+          <div class="section-row">
+            <span class="cal-cell-date">Tháng ${String(m).padStart(2, "0")}/${yr}</span>
+            <span class="muted-xs">${mDone}/${mItems.length}</span>
+          </div>
+          ${rowsHtml || `<div class="muted-xs">Trống</div>`}
+        </div>`;
     }
-    ptList.className = "cal-week-grid";
-    ptList.innerHTML = weekdayHeaders + cells;
+    ptList.className = "cal-year-grid";
+    ptList.innerHTML = monthCards;
   } else {
-    const firstPad = (startDt.getDay() + 6) % 7;
-    let cells = `<div class="cal-cell is-empty"></div>`.repeat(firstPad);
-    for (let d = new Date(startDt); d <= endDt; d.setDate(d.getDate() + 1)) {
-      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      cells += buildCellHtml(iso, formatDayMonth(iso));
+    const weekdayHeaders = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].map((d) => `<div class="cal-day-head">${d}</div>`).join("");
+    const [sy, sm, sd] = data.start_date.split("-").map(Number);
+    const [ey, em, ed] = data.end_date.split("-").map(Number);
+    const startDt = new Date(sy, sm - 1, sd);
+    const endDt = new Date(ey, em - 1, ed);
+
+    if (scope === "week") {
+      let cells = "";
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(sy, sm - 1, sd + i);
+        const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        cells += buildCellHtml(iso, formatDayMonth(iso));
+      }
+      ptList.className = "cal-week-grid";
+      ptList.innerHTML = weekdayHeaders + cells;
+    } else {
+      const firstPad = (startDt.getDay() + 6) % 7;
+      let cells = `<div class="cal-cell is-empty"></div>`.repeat(firstPad);
+      for (let d = new Date(startDt); d <= endDt; d.setDate(d.getDate() + 1)) {
+        const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        cells += buildCellHtml(iso, formatDayMonth(iso));
+      }
+      ptList.className = "cal-month-grid";
+      ptList.innerHTML = weekdayHeaders + cells;
     }
-    ptList.className = "cal-month-grid";
-    ptList.innerHTML = weekdayHeaders + cells;
   }
 
   const s = data.stats || {};
@@ -1291,48 +1564,36 @@ function renderConflicts(conflicts) {
 
 function renderTimeline(blocks) {
   const el = document.getElementById("timeline-list");
-  const fixedSec = document.getElementById("fixed-routines-section");
-  const fixedGrid = document.getElementById("fixed-routines-grid");
   const leftFixedSummary = document.getElementById("left-fixed-summary");
 
-  const fixedBlocks = blocks.filter((b) => b.item_type === "fixed_routine");
-  const dayBlocks = blocks.filter((b) => b.item_type !== "fixed_routine");
+  const sortedBlocks = [...(blocks || [])].sort(
+    (a, b) => (Number(a.start_min) || 0) - (Number(b.start_min) || 0) || (Number(a.end_min) || 0) - (Number(b.end_min) || 0)
+  );
+  const fixedCount = sortedBlocks.filter((b) => b.item_type === "fixed_routine").length;
   const shortDate = formatDayMonth(state.selectedDate);
 
-  if (leftFixedSummary) leftFixedSummary.textContent = `${fixedBlocks.length} việc cố định • ${shortDate}`;
-  const rightDateEl = document.getElementById("right-date-short");
-  if (rightDateEl) rightDateEl.textContent = shortDate;
+  if (leftFixedSummary) leftFixedSummary.textContent = `${fixedCount} việc cố định • ${shortDate}`;
 
-  if (fixedSec && fixedGrid) {
-    fixedSec.classList.toggle("hidden", fixedBlocks.length === 0);
-    fixedGrid.innerHTML = fixedBlocks
-      .map(
-        (b) => `
-        <div class="tl-item cg-fixed">
-          <div class="tl-body">
-            <div class="tl-title">${esc(b.title)}</div>
-            <div class="tl-sub"><span class="tl-est-time">${esc(b.start_time)} - ${esc(b.end_time)}</span></div>
-          </div>
-        </div>`
-      )
-      .join("");
-  }
-
-  if (!dayBlocks.length) {
-    el.innerHTML = `<div class="empty-state">Chưa có việc phát sinh trong ngày ${shortDate}.</div>`;
+  if (!sortedBlocks.length) {
+    el.innerHTML = `<div class="empty-state">Chưa có lịch trình trong ngày ${shortDate}.</div>`;
     return;
   }
-  el.innerHTML = dayBlocks
+  el.innerHTML = sortedBlocks
     .map((b) => {
       const isDone = b.status === "done";
+      const isFixed = b.item_type === "fixed_routine";
       const isItem = Boolean(b.item_id);
       const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
-      const colorCls = b.color_group === "deadline" ? "cg-deadline" : (b.color_group === "free_optimized" ? "cg-free_optimized" : `prio-${normPrio}`);
+      const colorCls = isFixed
+        ? "cg-fixed"
+        : (b.color_group === "deadline" ? "cg-deadline" : (b.color_group === "free_optimized" ? "cg-free_optimized" : `prio-${normPrio}`));
 
       const subParts = [
         `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
       ];
-      if (isItem) {
+      if (isFixed) {
+        subParts.push(`<span class="badge">Cố định</span>`);
+      } else if (isItem) {
         subParts.push(`<span class="prio-pill prio-${normPrio}">Mức ${normPrio}</span>`);
       }
 
@@ -1387,11 +1648,22 @@ function renderUntimed(items) {
 
 window.openGoalsModal = openGoalsModal;
 window.markItemDone = async (id, status) => {
+  const existing = state.scheduleById[id] || state.periodItemsById[id];
+  const prevStatus = existing?.status || (status === "done" ? "pending" : "done");
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+  if (prevStatus !== status) {
+    pushUndoRecord({ kind: "schedule_patch", id, patch: { status: prevStatus }, label: existing?.title || "Đổi trạng thái" });
+  }
   await reloadCurrentScheduleScope();
 };
 window.changeItemPriority = async (id, priority) => {
-  await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ priority: Number(priority) }) });
+  const existing = state.scheduleById[id] || state.periodItemsById[id];
+  const prevPriority = Math.max(1, Math.min(4, Number(existing?.priority) || 3));
+  const nextPriority = Number(priority);
+  await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ priority: nextPriority }) });
+  if (prevPriority !== nextPriority) {
+    pushUndoRecord({ kind: "schedule_patch", id, patch: { priority: prevPriority }, label: `Ưu tiên "${existing?.title || ""}"` });
+  }
   await reloadCurrentScheduleScope();
 };
 window.deleteScheduleItem = (id, btnEl) => {
@@ -1408,11 +1680,14 @@ window.deleteScheduleItem = (id, btnEl) => {
   });
 };
 window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
-  await api("/api/scheduler/items", {
+  const created = await api("/api/scheduler/items", {
     method: "POST",
     body: JSON.stringify({ title, target_date: state.selectedDate, start_time, end_time, item_type: "task", priority, source: "free_optimized" }),
   });
-  showBanner("Đã đưa gợi ý vào lịch!");
+  if (created?.id) {
+    pushUndoRecord({ kind: "schedule_created", id: created.id, label: title });
+  }
+  showBanner("Đã đưa gợi ý vào lịch! (Ctrl+Z để hoàn tác)");
   await loadTimeline();
 };
 
@@ -1444,7 +1719,7 @@ function setupTimelineHandlers() {
       body: JSON.stringify({
         title,
         priority: Number(document.getElementById("pg-prio").value || 3),
-        scope: state.scheduleScope === "month" ? "month" : "week",
+        scope: state.scheduleScope === "year" ? "year" : state.scheduleScope === "month" ? "month" : "week",
       }),
     });
     document.getElementById("pg-title").value = "";
@@ -1458,7 +1733,7 @@ function setupTimelineHandlers() {
     const title = document.getElementById("pt-title").value.trim();
     const targetDate = document.getElementById("pt-date").value || state.selectedDate;
     if (!title) return;
-    await api("/api/scheduler/items", {
+    const saved = await api("/api/scheduler/items", {
       method: "POST",
       body: JSON.stringify({
         title,
@@ -1467,9 +1742,12 @@ function setupTimelineHandlers() {
         priority: 3,
       }),
     });
+    if (saved?.id) {
+      pushUndoRecord({ kind: "schedule_created", id: saved.id, label: title });
+    }
     document.getElementById("pt-title").value = "";
     await loadPeriodView(state.scheduleScope);
-    showBanner("Đã thêm công việc!");
+    showBanner("Đã thêm công việc! (Ctrl+Z để hoàn tác)");
   });
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
@@ -1489,6 +1767,9 @@ function setupTimelineHandlers() {
         priority: 3,
       }),
     });
+    if (saved?.id) {
+      pushUndoRecord({ kind: "schedule_created", id: saved.id, label: title });
+    }
     document.getElementById("qt-title").value = "";
     document.getElementById("qt-start").value = "";
     document.getElementById("qt-end").value = "";
@@ -1769,7 +2050,6 @@ async function executeQuickQA(questionOverride = null, imageOverride = null, for
     }
 
     renderQAResultInFeed(qaRes);
-    await loadQACategories();
     if (questionOverride === null) {
       input.value = "";
       clearPendingPastedImage();
@@ -1819,6 +2099,9 @@ function setupQuickActionBar() {
           body: JSON.stringify({ items: proposal.proposed_items }),
         });
         appliedIds = (applyRes.saved_items || []).map((x) => x.id);
+        if (appliedIds.length) {
+          pushUndoRecord({ kind: "schedule_created", ids: appliedIds, label: proposal.proposed_items[0]?.title || "Lịch giọng nói" });
+        }
         await loadTimeline();
         input.value = "";
         showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
@@ -1954,6 +2237,7 @@ function setupQuickActionBar() {
           switchRightPane("feed");
           const appliedIds = (res.applied?.saved_items || []).map((x) => x.id);
           if (appliedIds.length) {
+            pushUndoRecord({ kind: "schedule_created", ids: appliedIds, label: res.plan.proposed_items?.[0]?.title || "Lịch giọng nói" });
             await loadTimeline();
             input.value = "";
             showBanner(`Đã thu âm trên RAM & xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
@@ -2034,12 +2318,12 @@ function renderVoiceProposalInFeed(p, appliedIds = []) {
   `;
 
   if (p.conflicts?.length) {
-    html += `<div class="alert-danger">${p.conflicts.map((c) => `• ${esc(c.message)}`).join("<br/>")}</div>`;
+    html += `<div class="alert-danger">${p.conflicts.map((c) => `• ${esc(stripYearInFeedback(c.message))}`).join("<br/>")}</div>`;
   }
 
   html += (p.proposed_items || [])
     .map(
-      (it) => `<div class="editor-row"><span><strong>${esc(it.start_time || "Chưa gán giờ")}</strong> (${it.duration_minutes || 60}p) — [${esc(priorityLabel(it.priority))}] ${esc(it.title)}</span><span class="muted-xs">${esc(it.goal_title || "")}</span></div>`
+      (it) => `<div class="editor-row"><span><strong>${esc(it.start_time || "Chưa gán giờ")}</strong> (${it.duration_minutes || 60}p) — [${esc(priorityLabel(it.priority))}] ${esc(stripYearInFeedback(it.title))}</span><span class="muted-xs">${esc(stripYearInFeedback(it.goal_title || ""))}</span></div>`
     )
     .join("");
 
@@ -2080,10 +2364,10 @@ function renderQAResultInFeed(res) {
       </div>
       <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
     </div>
-    <strong>${esc(res.question)}</strong>
+    <strong>${esc(stripYearInFeedback(res.question))}</strong>
     ${res.image_url ? `<img class="qa-inline-thumb" src="${esc(res.image_url)}" alt="Ảnh đính kèm" />` : ""}
-    <div class="qa-answer-text">${esc(res.answer)}</div>
-    <div class="muted-xs">${esc(res.classification_reason)} • ${esc(res.search_engine)}</div>
+    <div class="qa-answer-text">${esc(stripYearInFeedback(res.answer))}</div>
+    <div class="muted-xs">${esc(stripYearInFeedback(res.classification_reason))} • ${esc(res.search_engine)}</div>
     ${sourcesHtml ? `<div class="qa-sources">${sourcesHtml}</div>` : ""}
   `;
 }
@@ -2169,7 +2453,7 @@ function buildCaptureCardHtml(c, isHero = false, autoSaved = false) {
   if (cat === "schedule" && a.events?.length) {
     details = a.events
       .map(
-        (ev) => `<div class="muted">• ${esc(ev.target_date)} ${esc(ev.start_time || "--:--")} — <strong>${esc(ev.title)}</strong> ${ev.already_exists ? '<span class="badge">Đã có</span>' : '<span class="badge badge-note">Mới</span>'}</div>`
+        (ev) => `<div class="muted">• ${esc(formatDayMonth(ev.target_date))} ${esc(ev.start_time || "--:--")} — <strong>${esc(stripYearInFeedback(ev.title))}</strong> ${ev.already_exists ? '<span class="badge">Đã có</span>' : '<span class="badge badge-note">Mới</span>'}</div>`
       )
       .join("");
     if (c.status !== "confirmed") {
@@ -2179,14 +2463,14 @@ function buildCaptureCardHtml(c, isHero = false, autoSaved = false) {
       </div>`;
     }
   } else if (cat === "exercise") {
-    details = (a.solution_hints || []).map((h) => `<div class="muted icon-heading">${svgIcon("bulb", true)} <span>${esc(h)}</span></div>`).join("");
+    details = (a.solution_hints || []).map((h) => `<div class="muted icon-heading">${svgIcon("bulb", true)} <span>${esc(stripYearInFeedback(h))}</span></div>`).join("");
   } else if (cat === "note") {
-    details = `<div class="muted">${esc(a.summary || "")}</div>`;
+    details = `<div class="muted">${esc(stripYearInFeedback(a.summary || ""))}</div>`;
     if (c.status !== "confirmed" && !autoSaved) {
       details += `<div class="row-actions"><button class="btn btn-sm btn-success btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_note')">${svgIcon("note", true)} <span>Lưu ghi chú</span></button></div>`;
     }
   } else {
-    details = (a.clarifying_questions || []).map((q) => `<div class="muted icon-heading">${svgIcon("help", true)} <span>${esc(q)}</span></div>`).join("");
+    details = (a.clarifying_questions || []).map((q) => `<div class="muted icon-heading">${svgIcon("help", true)} <span>${esc(stripYearInFeedback(q))}</span></div>`).join("");
   }
 
   return `
@@ -2195,12 +2479,12 @@ function buildCaptureCardHtml(c, isHero = false, autoSaved = false) {
         <div class="row-actions" style="margin-top:0;">
           <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
           ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
-          ${autoSaved ? `<span class="badge badge-note">Đã lưu vào Ghi chú</span>` : ""}
+          ${autoSaved ? `<span class="badge badge-note">Đã lưu</span>` : ""}
         </div>
-        <span class="muted-xs">${c.status === "confirmed" || autoSaved ? "Đã lưu" : esc(c.created_at)}</span>
+        <span class="muted-xs">${c.status === "confirmed" || autoSaved ? "Đã lưu" : esc(formatDayMonth(c.created_at))}</span>
       </div>
-      <strong>${esc(a.headline || "")}</strong>
-      ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
+      <strong>${esc(stripYearInFeedback(a.headline || ""))}</strong>
+      ${a.fallback_notice ? `<div class="error-text">${esc(stripYearInFeedback(a.fallback_notice))}</div>` : ""}
       <div style="margin-top:4px;">${details}</div>
     </div>
   `;
@@ -2231,17 +2515,19 @@ window.confirmCaptureAction = async (captureId, action) => {
 
 /* ==================== QUICK Q&A CATEGORIES PANE ==================== */
 async function loadQACategories() {
+  const countEl = document.getElementById("qa-count");
+  if (!countEl && !document.getElementById("qa-categories-list")) return;
   state.qaCategories = await api("/api/qa/categories");
   const totalItems = state.qaCategories.reduce((acc, c) => acc + (c.item_count || 0), 0);
-  document.getElementById("qa-count").textContent = totalItems;
-  const rStats = document.getElementById("right-stats-text");
-  if (rStats) rStats.textContent = `${state.notes.length} ghi chú • ${totalItems} hỏi đáp`;
+  if (countEl) countEl.textContent = totalItems;
   renderQACategories();
 }
 
 function renderQACategories() {
-  const q = (document.getElementById("qa-search").value || "").toLowerCase();
+  const searchEl = document.getElementById("qa-search");
   const container = document.getElementById("qa-categories-list");
+  if (!searchEl || !container) return;
+  const q = (searchEl.value || "").toLowerCase();
   const filteredCats = state.qaCategories
     .map((cat) => {
       if (!q) return cat;
@@ -2343,8 +2629,8 @@ window.deleteQACategory = (id, btnEl) => {
 };
 
 function setupQAHandlers() {
-  document.getElementById("qa-search").addEventListener("input", renderQACategories);
-  document.getElementById("btn-refresh-qa").addEventListener("click", loadQACategories);
+  document.getElementById("qa-search")?.addEventListener("input", renderQACategories);
+  document.getElementById("btn-refresh-qa")?.addEventListener("click", loadQACategories);
 }
 
 /* ==================== GEMINI CONFIG ==================== */
@@ -2440,20 +2726,21 @@ function setupGeminiHandlers() {
 
 /* ==================== NOTES ==================== */
 async function loadNotes() {
+  const countEl = document.getElementById("notes-count");
+  if (!countEl && !document.getElementById("notes-list")) return;
   state.notes = await api("/api/capture/notes");
   state.notesById = {};
   for (const n of state.notes) state.notesById[n.id] = n;
-  document.getElementById("notes-count").textContent = state.notes.length;
-  const qaCount = Number(document.getElementById("qa-count")?.textContent || 0);
-  const rStats = document.getElementById("right-stats-text");
-  if (rStats) rStats.textContent = `${state.notes.length} ghi chú • ${qaCount} hỏi đáp`;
+  if (countEl) countEl.textContent = state.notes.length;
   renderNotes();
 }
 
 function renderNotes() {
-  const q = (document.getElementById("notes-search").value || "").toLowerCase();
-  const filtered = state.notes.filter((n) => `${n.title} ${n.summary} ${n.content} ${n.tags}`.toLowerCase().includes(q));
+  const searchEl = document.getElementById("notes-search");
   const el = document.getElementById("notes-list");
+  if (!searchEl || !el) return;
+  const q = (searchEl.value || "").toLowerCase();
+  const filtered = state.notes.filter((n) => `${n.title} ${n.summary} ${n.content} ${n.tags}`.toLowerCase().includes(q));
   if (!filtered.length) {
     el.innerHTML = `<div class="empty-state">Chưa có ghi chú nào.</div>`;
     return;
@@ -2487,7 +2774,7 @@ window.deleteNote = (id, btnEl) => {
 };
 
 function setupNotesHandlers() {
-  document.getElementById("manual-note-form").addEventListener("submit", async (e) => {
+  document.getElementById("manual-note-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     await api("/api/capture/notes", {
       method: "POST",
@@ -2503,7 +2790,7 @@ function setupNotesHandlers() {
     await loadNotes();
     showBanner("Đã lưu ghi chú!");
   });
-  document.getElementById("notes-search").addEventListener("input", renderNotes);
+  document.getElementById("notes-search")?.addEventListener("input", renderNotes);
 }
 
 /* ==================== RIGHT-CLICK CONTEXT MENU & BOOTSTRAP ==================== */
@@ -2600,18 +2887,24 @@ function setupRightClickContextMenu() {
           await reloadCurrentScheduleScope();
         }
       } else if (action === "move_tomorrow" && type === "schedule") {
-        const nextDate = shiftIsoDate(item.target_date || state.selectedDate, 1);
+        const prevDate = item.target_date || state.selectedDate;
+        const nextDate = shiftIsoDate(prevDate, 1);
         await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ target_date: nextDate }) });
+        pushUndoRecord({ kind: "schedule_patch", id, patch: { target_date: prevDate }, label: `Dời "${item.title}"` });
         await reloadCurrentScheduleScope();
-        showBanner(`Đã chuyển sang ngày mai (${nextDate})`);
+        showBanner(`Đã chuyển sang ${formatDayMonth(nextDate)} (Ctrl+Z để hoàn tác)`);
       } else if (action === "move_next_week" && type === "schedule") {
-        const nextWeek = shiftIsoDate(item.target_date || state.selectedDate, 7);
+        const prevDate = item.target_date || state.selectedDate;
+        const nextWeek = shiftIsoDate(prevDate, 7);
         await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ target_date: nextWeek }) });
+        pushUndoRecord({ kind: "schedule_patch", id, patch: { target_date: prevDate }, label: `Dời "${item.title}"` });
         await reloadCurrentScheduleScope();
-        showBanner(`Đã chuyển sang tuần sau (${nextWeek})`);
+        showBanner(`Đã chuyển sang ${formatDayMonth(nextWeek)} (Ctrl+Z để hoàn tác)`);
       } else if (action === "goal_week" || action === "goal_month") {
+        const prevScope = item.scope || "day";
         const sc = action === "goal_week" ? "week" : "month";
         await api(`/api/goals/items/${id}`, { method: "PATCH", body: JSON.stringify({ scope: sc }) });
+        pushUndoRecord({ kind: "goal_patch", id, patch: { scope: prevScope }, label: `Chuyển mục tiêu "${item.title}"` });
         await loadGoalsContext();
         await reloadCurrentScheduleScope();
         showBanner(`Đã chuyển mục tiêu sang ${sc === "week" ? "Tuần này" : "Tháng này"}`);
@@ -2675,11 +2968,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       const isEditingText =
         active &&
         (active.tagName === "TEXTAREA" ||
-          (active.tagName === "INPUT" && !["button", "submit", "checkbox", "radio", "date", "time"].includes(active.type)));
+          (active.tagName === "INPUT" && ["text", "search", "password"].includes(active.type)));
       if (isEditingText && active.value) return;
       if (!state.undoStack.length) return;
       e.preventDefault();
-      await undoLastDeletion();
+      await undoLastAction();
     }
   });
 

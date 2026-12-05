@@ -410,7 +410,9 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     # Static assets served locally
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
-    assert "qa-categories-list" in html
+    assert "qa-categories-list" not in html
+    assert 'id="pane-qa"' not in html
+    assert 'id="pane-notes"' not in html
     assert "/assets/icon.svg" in html
 
     # Verify local date fix, spoken routine parser & 1-step voice auto-schedule
@@ -1197,8 +1199,8 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
     assert 'id="app-birthday-val"' in index_html
     assert "05/12/2026" in index_html
     assert 'id="left-fixed-widget"' in index_html
-    assert 'id="right-summary-strip"' in index_html
-    assert 'id="fixed-routines-grid"' in index_html
+    assert 'id="right-summary-strip"' not in index_html
+    assert 'id="fixed-routines-grid"' not in index_html
 
     assert "--fixed: #a78bfa" in styles_css
     assert "--deadline: #ef4444" in styles_css
@@ -1212,3 +1214,78 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
     assert "Sinh hoạt & Rảnh" in app_js
     assert app_js.index("Cố định / Ngủ") < app_js.index("Học tập & Làm việc") < app_js.index("Sinh hoạt & Rảnh")
     assert "summary-chart-card" in app_js
+
+
+def test_universal_ctrl_z_interactive_ruler_chronological_order_year_scope_and_clean_ui(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+
+    # 1. Universal Ctrl+Z backend primitives: DELETE /api/journal/checkin/{id} & sleep_start/sleep_end
+    chk = client.post(
+        "/api/journal/checkin",
+        json={"status": "work", "duration_minutes": 60, "target_date": "2026-12-05"},
+    ).json()
+    assert chk["analytics"]["quick_work_minutes"] == 60
+    cid = chk["checkin"]["id"]
+
+    undone_chk = client.delete(f"/api/journal/checkin/{cid}?target_date=2026-12-05").json()
+    assert undone_chk["deleted"] is True
+    assert undone_chk["analytics"]["quick_work_minutes"] == 0
+
+    slp = client.post(
+        "/api/journal/sleep-hours",
+        json={"sleep_hours": 6.5, "target_date": "2026-12-05", "sleep_start": "00:30", "sleep_end": "07:00"},
+    ).json()
+    assert slp["sleep_hours"] == 6.5
+    assert any(seg["start_min"] == 30 and seg["end_min"] == 420 and seg["category"] == "hygiene" for seg in slp["analytics"]["ruler_segments"])
+
+    # 2. Year scope ('Năm này') API & Goals scope='year'
+    yg = client.post("/api/goals/items", json={"title": "Mục tiêu năm 2026: Tốt nghiệp", "priority": 4, "scope": "year"})
+    assert yg.status_code == 200
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Bảo vệ đồ án", "target_date": "2026-12-20", "start_time": "08:30", "end_time": "10:30", "priority": 4, "item_type": "exam"},
+    )
+    yr_view = client.get("/api/scheduler/period?scope=year&target_date=2026-12-05").json()
+    assert yr_view["start_date"] == "2026-01-01"
+    assert yr_view["end_date"] == "2026-12-31"
+    assert any("Tốt nghiệp" in g["title"] for g in yr_view["goals"])
+    assert any(it["title"] == "Bảo vệ đồ án" for it in yr_view["items"])
+
+    # 3. Chronological ordering from 00:00 downwards
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc tối", "target_date": "2026-12-05", "start_time": "21:00", "end_time": "22:00", "priority": 2, "item_type": "task"},
+    )
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc sáng", "target_date": "2026-12-05", "start_time": "07:30", "end_time": "08:30", "priority": 3, "item_type": "task"},
+    )
+    tl = client.get("/api/scheduler/timeline?target_date=2026-12-05").json()["timeline"]
+    starts = [b["start_min"] for b in tl]
+    assert starts == sorted(starts)
+
+    # 4. Frontend checks: clean ruler title (no '(30p)'), interactive ruler editor, Năm này tab, hidden scrollbars, clean right column, full Ctrl+Z
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert "Trục 00:00 – 24:00 (30p)" not in index_html
+    assert "Trục 00:00 – 24:00" in index_html
+    assert 'id="ruler-editor-box"' in index_html
+    assert 'data-scope="year">Năm này<' in index_html
+    assert 'id="pane-qa"' not in index_html
+    assert 'id="pane-notes"' not in index_html
+
+    assert "scrollbar-width: none" in styles_css
+    assert "::-webkit-scrollbar" in styles_css
+    assert ".cal-year-grid" in styles_css
+    assert ".timeline-grid {\n  display: flex;\n  flex-direction: column;" in styles_css
+
+    assert "setupInteractiveRuler" in app_js
+    assert "stripYearInFeedback" in app_js
+    assert "undoLastAction" in app_js
+    assert 'rec.kind === "checkin"' in app_js
+    assert 'rec.kind === "sleep_hours"' in app_js
+    assert 'rec.kind === "schedule_patch"' in app_js
+    assert 'rec.kind === "schedule_created"' in app_js

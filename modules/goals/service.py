@@ -48,7 +48,7 @@ class GoalsService:
     def get_current_context(self, scope: str | None = None) -> dict[str, Any]:
         """Return ONLY currently active goals, routines, and free-time activities."""
         with self.db.session() as conn:
-            if scope in ("day", "week", "month"):
+            if scope in ("day", "week", "month", "year"):
                 goals = self.db.rows_to_dicts(
                     conn.execute(
                         "SELECT * FROM goals WHERE is_active = 1 AND COALESCE(scope, 'day') = ? ORDER BY priority DESC, id ASC",
@@ -84,6 +84,7 @@ class GoalsService:
             "day": [g for g in all_active_goals if (g.get("scope") or "day") == "day"],
             "week": [g for g in all_active_goals if g.get("scope") == "week"],
             "month": [g for g in all_active_goals if g.get("scope") == "month"],
+            "year": [g for g in all_active_goals if g.get("scope") == "year"],
         }
         return {
             "onboarding_completed": self.is_onboarding_completed(),
@@ -184,7 +185,7 @@ class GoalsService:
     # Individual CRUD helpers
     def add_goal(self, title: str, description: str = "", priority: int = 3, keywords: str = "", scope: str = "day") -> dict[str, Any]:
         now = utc_now_iso()
-        norm_scope = scope if scope in ("day", "week", "month") else "day"
+        norm_scope = scope if scope in ("day", "week", "month", "year") else "day"
         with self.db.session() as conn:
             cur = conn.execute(
                 """
@@ -201,7 +202,7 @@ class GoalsService:
     def update_goal(self, goal_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {"title", "priority", "scope", "description"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
-        if "scope" in fields and fields["scope"] not in ("day", "week", "month"):
+        if "scope" in fields and fields["scope"] not in ("day", "week", "month", "year"):
             fields.pop("scope")
         if not fields:
             with self.db.session() as conn:

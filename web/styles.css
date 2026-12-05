@@ -26,7 +26,16 @@
   --radius-sm: 8px;
 }
 
-* { box-sizing: border-box; }
+* {
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+*::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
 
 html, body {
   margin: 0;
@@ -299,14 +308,14 @@ html, body {
 .dot-prio3 { background: var(--prio3); }
 .dot-prio4 { background: var(--prio4); }
 
-/* Calendar / Grid Schedule Cards */
+/* Continuous Chronological Schedule Stream (00:00 -> 24:00) */
 .timeline-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: 7px;
-  max-height: 360px;
+  max-height: 400px;
   overflow-y: auto;
-  padding-right: 2px;
+  padding-right: 0;
 }
 .fixed-section { padding-top: 6px; border-top: 1px solid var(--border); }
 .fixed-routines-grid {
@@ -896,6 +905,59 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(56
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
+  cursor: crosshair;
+  user-select: none;
+}
+.ruler-drag-preview {
+  position: absolute;
+  left: 40px;
+  right: 4px;
+  background: rgba(56, 189, 248, 0.25);
+  border: 1px dashed #38bdf8;
+  border-radius: 4px;
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.66rem;
+  font-weight: 700;
+  color: #e0f2fe;
+}
+.ruler-editor-box {
+  margin-top: 6px;
+  padding: 7px 8px;
+  background: var(--surface-2);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ruler-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ruler-editor-row input[type="time"] {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  font-size: 0.75rem;
+}
+.ruler-editor-box input[type="text"] {
+  padding: 4px 7px;
+  font-size: 0.77rem;
+}
+.ruler-editor-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.ruler-editor-actions .btn-sm {
+  flex: 1;
+  padding: 3px 6px;
+  font-size: 0.72rem;
 }
 .ruler-seg {
   position: absolute;
@@ -1122,6 +1184,25 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(56
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 4px;
+}
+.cal-year-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.cal-year-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 7px;
+  min-height: 82px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cal-year-card.is-current-month {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.06);
 }
 .cal-day-head {
   font-size: 0.68rem;

@@ -15,13 +15,13 @@ class GoalPayload(BaseModel):
     description: str = ""
     priority: int = Field(default=3, ge=1, le=5)
     keywords: str = ""
-    scope: str = Field(default="day", pattern=r"^(day|week|month)$")
+    scope: str = Field(default="day", pattern=r"^(day|week|month|year)$")
 
 
 class GoalUpdatePayload(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     priority: int | None = Field(default=None, ge=1, le=5)
-    scope: str | None = Field(default=None, pattern=r"^(day|week|month)$")
+    scope: str | None = Field(default=None, pattern=r"^(day|week|month|year)$")
 
 
 class RoutinePayload(BaseModel):

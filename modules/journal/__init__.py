@@ -21,6 +21,8 @@ class GenerateSummaryPayload(BaseModel):
 class SleepHoursPayload(BaseModel):
     sleep_hours: float = Field(..., ge=0.0, le=16.0)
     target_date: str | None = None
+    sleep_start: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    sleep_end: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
 
 
 class MorningLogPayload(BaseModel):
@@ -156,10 +158,32 @@ class JournalService:
             "analytics": self.compute_daily_time_analytics(resolved_date, now_dt=now_obj),
         }
 
-    def save_sleep_hours(self, sleep_hours: float, target_date: str | None = None) -> dict[str, Any]:
-        """Store quick-entered daily sleep hours for 8-8-8 analytics."""
+    def delete_time_checkin(self, checkin_id: int, target_date: str | None = None) -> dict[str, Any]:
+        """Remove a quick time check-in (e.g., Ctrl+Z undo for +30p/+60p/+90p)."""
+        resolved_date = target_date or date.today().isoformat()
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT log_date FROM time_checkins WHERE id = ?", (checkin_id,)).fetchone()
+            if row:
+                resolved_date = row["log_date"]
+            cur = conn.execute("DELETE FROM time_checkins WHERE id = ?", (checkin_id,))
+        return {
+            "ok": True,
+            "deleted": cur.rowcount > 0,
+            "analytics": self.compute_daily_time_analytics(resolved_date),
+        }
+
+    def save_sleep_hours(
+        self,
+        sleep_hours: float,
+        target_date: str | None = None,
+        sleep_start: str | None = None,
+        sleep_end: str | None = None,
+    ) -> dict[str, Any]:
+        """Store quick-entered daily sleep hours (and optional sleep/wake window) for 8-8-8 analytics."""
         resolved_date = target_date or date.today().isoformat()
         sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
+        s_time = sleep_start or "23:00"
+        e_time = sleep_end or "07:00"
         now = utc_now_iso()
         with self.ctx.db.session() as conn:
             conn.execute(
@@ -167,11 +191,13 @@ class JournalService:
                 INSERT INTO daily_morning_logs(
                     log_date, sleep_time, wake_time, morning_summary, sleep_minutes, hygiene_minutes, created_at
                 )
-                VALUES (?, '23:00', '07:00', '', ?, 45, ?)
+                VALUES (?, ?, ?, '', ?, 45, ?)
                 ON CONFLICT(log_date) DO UPDATE SET
-                    sleep_minutes = excluded.sleep_minutes
+                    sleep_minutes = excluded.sleep_minutes,
+                    sleep_time = COALESCE(?, daily_morning_logs.sleep_time),
+                    wake_time = COALESCE(?, daily_morning_logs.wake_time)
                 """,
-                (resolved_date, sleep_mins, now),
+                (resolved_date, s_time, e_time, sleep_mins, now, sleep_start, sleep_end),
             )
         self.record_event("sleep_updated", f"Ngủ {round(sleep_mins / 60.0, 1)}h", "", resolved_date)
         return {"ok": True, "sleep_hours": round(sleep_mins / 60.0, 1), "analytics": self.compute_daily_time_analytics(resolved_date)}
@@ -217,7 +243,18 @@ class JournalService:
         # 8-8-8 Sleep: user-entered sleep_minutes or standard 8h (480m)
         sleep_minutes = int(morning["sleep_minutes"]) if morning and morning["sleep_minutes"] is not None else 480
         sleep_minutes = max(0, min(960, sleep_minutes))
-        _fill_range(0, min(480, sleep_minutes), "hygiene")
+        if morning and morning["sleep_time"] and morning["wake_time"] and (
+            morning["sleep_time"] != "23:00" or morning["wake_time"] != "07:00"
+        ):
+            ms = time_to_minutes(morning["sleep_time"])
+            me = time_to_minutes(morning["wake_time"])
+            if me > ms:
+                _fill_range(ms, me, "hygiene")
+            elif me < ms:
+                _fill_range(0, me, "hygiene")
+                _fill_range(ms, 1440, "hygiene")
+        else:
+            _fill_range(0, min(480, sleep_minutes), "hygiene")
 
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
@@ -670,9 +707,18 @@ def create_journal_router(service: JournalService) -> APIRouter:
     def post_checkin(payload: TimeCheckinPayload) -> dict[str, Any]:
         return service.record_time_checkin(**payload.model_dump())
 
+    @router.delete("/checkin/{checkin_id}")
+    def remove_checkin(checkin_id: int, target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+        return service.delete_time_checkin(checkin_id=checkin_id, target_date=target_date)
+
     @router.post("/sleep-hours")
     def set_sleep_hours(payload: SleepHoursPayload) -> dict[str, Any]:
-        return service.save_sleep_hours(sleep_hours=payload.sleep_hours, target_date=payload.target_date)
+        return service.save_sleep_hours(
+            sleep_hours=payload.sleep_hours,
+            target_date=payload.target_date,
+            sleep_start=payload.sleep_start,
+            sleep_end=payload.sleep_end,
+        )
 
     return router
 

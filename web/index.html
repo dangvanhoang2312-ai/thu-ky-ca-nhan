@@ -317,10 +317,26 @@
 
           <div class="ruler-section">
             <div class="ruler-header">
-              <span class="muted-xs">Trục 00:00 – 24:00 (30p)</span>
+              <span class="muted-xs">Trục 00:00 – 24:00</span>
               <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
             </div>
-            <div id="day-ruler-track" class="day-ruler-track"></div>
+            <div id="day-ruler-track" class="day-ruler-track" title="Click hoặc kéo để thêm/sửa khung giờ ngủ, học/làm"></div>
+            <div id="ruler-editor-box" class="ruler-editor-box hidden">
+              <div class="ruler-editor-row">
+                <input type="time" id="ruler-edit-start" />
+                <span class="muted-xs">–</span>
+                <input type="time" id="ruler-edit-end" />
+                <button type="button" id="btn-ruler-close" class="btn-icon" title="Đóng">
+                  <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                </button>
+              </div>
+              <input type="text" id="ruler-edit-title" placeholder="Tên việc (tùy chọn)..." />
+              <div class="ruler-editor-actions">
+                <button type="button" id="btn-ruler-save-work" class="btn btn-primary btn-sm" title="Ghi nhận Học/Làm và cập nhật biểu đồ">Học/Làm</button>
+                <button type="button" id="btn-ruler-save-plan" class="btn btn-secondary btn-sm" title="Đưa vào lịch trình">Đặt lịch</button>
+                <button type="button" id="btn-ruler-save-sleep" class="btn btn-secondary btn-sm" title="Cập nhật khung giờ ngủ">Ngủ</button>
+              </div>
+            </div>
           </div>
 
           <div id="left-fixed-widget" class="left-widget-footer">
@@ -356,6 +372,7 @@
               <button type="button" class="scope-tab active" data-scope="day">Hôm nay</button>
               <button type="button" class="scope-tab" data-scope="week">Tuần này</button>
               <button type="button" class="scope-tab" data-scope="month">Tháng này</button>
+              <button type="button" class="scope-tab" data-scope="year">Năm này</button>
             </div>
             <div class="panel-head-right">
               <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
@@ -381,11 +398,6 @@
             </div>
 
             <div id="timeline-list" class="timeline-grid"></div>
-
-            <div id="fixed-routines-section" class="fixed-section hidden">
-              <div class="untimed-label">Việc cố định hàng ngày</div>
-              <div id="fixed-routines-grid" class="fixed-routines-grid"></div>
-            </div>
 
             <!-- Compact Inline Task Adder -->
             <form id="quick-task-form" class="inline-task-form">
@@ -440,28 +452,17 @@
         </div>
       </section>
 
-      <!-- RIGHT COLUMN (40%): Assistant Feed, Quick Q&A Taxonomy & Notes -->
+      <!-- RIGHT COLUMN: Clean Assistant Feed -->
       <aside class="col-right">
         <div class="panel assistant-panel">
           <div class="panel-head">
-            <div class="seg-switch">
-              <button class="seg-btn active btn-ico" data-pane="feed">
-                <svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
-                <span>Phản hồi</span>
-              </button>
-              <button class="seg-btn btn-ico" data-pane="qa">
-                <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <span>Hỏi đáp (<span id="qa-count">0</span>)</span>
-              </button>
-              <button class="seg-btn btn-ico" data-pane="notes">
-                <svg class="ico" viewBox="0 0 24 24"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/></svg>
-                <span>Ghi chú (<span id="notes-count">0</span>)</span>
-              </button>
+            <div class="panel-title-group">
+              <h3>Phản hồi</h3>
             </div>
             <span id="mic-status" class="muted-xs"></span>
           </div>
 
-          <!-- Pane 1: Assistant Feed (Voice Plan, Quick Q&A Google Grounding & Pasted Image Info) -->
+          <!-- Assistant Feed (Voice Plan, Quick Q&A Google Grounding & Pasted Image Info) -->
           <div id="pane-feed" class="right-pane active">
             <div id="active-assistant-card" class="assistant-live-box hidden"></div>
             <div class="feed-subhead">
@@ -469,34 +470,6 @@
               <button id="btn-refresh-captures" class="btn-link">Làm mới</button>
             </div>
             <div id="capture-results-list" class="capture-results-list"></div>
-          </div>
-
-          <!-- Pane 2: Quick Q&A Categories & Stored Answers -->
-          <div id="pane-qa" class="right-pane">
-            <div class="qa-quick-row">
-              <input type="search" id="qa-search" placeholder="Tìm trong kho hỏi đáp đã phân loại..." class="search-input" style="flex:1;" />
-              <button id="btn-refresh-qa" class="btn-link">Làm mới</button>
-            </div>
-            <div id="qa-categories-list" class="qa-categories-list"></div>
-          </div>
-
-          <!-- Pane 3: Quick Notes -->
-          <div id="pane-notes" class="right-pane">
-            <form id="manual-note-form" class="inline-note-form">
-              <input type="text" id="note-title" placeholder="Tiêu đề ghi chú..." required />
-              <textarea id="note-content" rows="2" placeholder="Nội dung cần nhớ..." required></textarea>
-              <div class="settings-row">
-                <input type="text" id="note-tags" placeholder="Nhãn (tùy chọn)" />
-                <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
-              </div>
-            </form>
-            <input type="search" id="notes-search" placeholder="Tìm nhanh ghi chú..." class="search-input" />
-            <div id="notes-list" class="notes-list"></div>
-          </div>
-
-          <div id="right-summary-strip" class="right-summary-strip">
-            <span class="muted-xs" id="right-stats-text">0 ghi chú • 0 hỏi đáp</span>
-            <span class="muted-xs" id="right-date-short">--/--</span>
           </div>
         </div>
       </aside>

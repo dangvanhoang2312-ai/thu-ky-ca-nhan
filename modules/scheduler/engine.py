@@ -161,9 +161,12 @@ class SchedulerService:
         scope: str = "week",
         target_date_str: str | None = None,
     ) -> dict[str, Any]:
-        """Return scope-specific Goals and Schedule items for Week or Month tabs."""
+        """Return scope-specific Goals and Schedule items for Week, Month, or Year tabs."""
         anchor = date.fromisoformat(target_date_str) if target_date_str else date.today()
-        if scope == "month":
+        if scope == "year":
+            start_d = anchor.replace(month=1, day=1)
+            end_d = anchor.replace(month=12, day=31)
+        elif scope == "month":
             start_d = anchor.replace(day=1)
             next_month = (start_d.replace(day=28) + timedelta(days=4)).replace(day=1)
             end_d = next_month - timedelta(days=1)
