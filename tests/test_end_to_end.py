@@ -1822,3 +1822,77 @@ def test_phase2_non_breaking_command_palette_focus_timer_finish_estimate_and_gly
     assert "openCommandPalette" in app_js
     assert "renderStatusRingSvg" in app_js
     assert "renderSignalBarsSvg" in app_js
+
+
+def test_gui_startup_path_executes_without_config_or_icon_errors(tmp_path: Path, monkeypatch):
+    """Regression test: ensure main.py desktop window startup executes cleanly without AttributeError."""
+    import types
+    import main as app_main
+
+    monkeypatch.setenv("LPA_DB_PATH", str(tmp_path / "gui_boot.db"))
+    monkeypatch.setattr(app_main.sys, "argv", ["main.py", "--port", "18890"])
+
+    started = {"window_title": None, "icon": None, "hooked_shown": False}
+
+    class _FakeEvents:
+        def __init__(self):
+            self.closing = []
+            self.shown = []
+
+        def __iadd__(self, fn):
+            return self
+
+    class _FakeEventSlot:
+        def __init__(self, on_add):
+            self.on_add = on_add
+
+        def __iadd__(self, fn):
+            self.on_add(fn)
+            return self
+
+    class _FakeWindow:
+        def __init__(self, title, url, **_kw):
+            started["window_title"] = title
+            self.native = None
+            self.events = types.SimpleNamespace(
+                closing=_FakeEventSlot(lambda _fn: None),
+                shown=_FakeEventSlot(lambda _fn: started.__setitem__("hooked_shown", True)),
+                loaded=_FakeEventSlot(lambda _fn: None),
+            )
+
+        def show(self):
+            pass
+
+        def restore(self):
+            pass
+
+        def hide(self):
+            pass
+
+        def destroy(self):
+            pass
+
+    fake_webview = types.SimpleNamespace(
+        create_window=lambda title, url, **kw: _FakeWindow(title, url, **kw),
+        start=lambda func=None, icon=None, **_kw: (started.__setitem__("icon", icon), func() if func else None),
+    )
+    monkeypatch.setitem(app_main.sys.modules, "webview", fake_webview)
+
+    # Also skip tray/toast background startup in unit test by stubbing build_default_modules cleanly
+    orig_build = app_main.build_default_modules
+    monkeypatch.setattr(
+        app_main,
+        "build_default_modules",
+        lambda **kw: orig_build(
+            enable_desktop_hotkey=False,
+            enable_tray=False,
+            send_os_toast=False,
+            on_open_dashboard=kw.get("on_open_dashboard"),
+            on_quit=kw.get("on_quit"),
+        ),
+    )
+
+    app_main.main()
+    assert started["window_title"] == "Thư ký của Hoàng"
+    assert started["icon"] and started["icon"].endswith("icon.ico")
+    assert started["hooked_shown"] is True

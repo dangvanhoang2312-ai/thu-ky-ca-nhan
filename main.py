@@ -15,7 +15,7 @@ import webbrowser
 
 import uvicorn
 
-from core.config import ALLOWED_HOST, DATA_DIR, load_config
+from core.config import ALLOWED_HOST, BASE_DIR, DATA_DIR, load_config
 from core.server import create_app
 from core.win_icon import APP_USER_MODEL_ID, apply_window_icon_and_app_id, set_process_app_user_model_id
 from modules import build_default_modules
@@ -34,14 +34,16 @@ def _ensure_safe_stdio_for_pythonw() -> None:
 
 def _find_free_loopback_port(preferred_port: int) -> int:
     """Bind strictly on 127.0.0.1 to verify port availability."""
-    for candidate in [preferred_port] + list(range(preferred_port + 1, preferred_port + 20)):
+    for candidate in [preferred_port] + list(range(preferred_port + 1, preferred_port + 100)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind((ALLOWED_HOST, candidate))
                 return candidate
             except OSError:
                 continue
-    raise RuntimeError(f"Không tìm thấy cổng trống trên {ALLOWED_HOST}.")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((ALLOWED_HOST, 0))
+        return int(s.getsockname()[1])
 
 
 def _wait_for_local_server(url: str, timeout: float = 8.0) -> bool:
@@ -166,48 +168,55 @@ def main() -> None:
 
     ico_path = config.assets_dir / "icon.ico"
     icon_arg = str(ico_path) if ico_path.exists() else None
-    pythonw_exe = config.base_dir / ".venv" / "Scripts" / "pythonw.exe"
+    pythonw_exe = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
     relaunch_cmd = (
-        f'"{pythonw_exe}" "{config.base_dir / "main.py"}"'
+        f'"{pythonw_exe}" "{BASE_DIR / "main.py"}"'
         if pythonw_exe.exists()
-        else f'"{sys.executable}" "{config.base_dir / "main.py"}"'
+        else f'"{sys.executable}" "{BASE_DIR / "main.py"}"'
     )
 
-    def _apply_native_icon() -> None:
+    def _apply_native_icon(*_args) -> None:
         native = getattr(window, "native", None)
         if native is None or not icon_arg:
             return
-        try:
-            hwnd = int(native.Handle.ToInt64())
-            apply_window_icon_and_app_id(
-                hwnd=hwnd,
-                icon_path=ico_path,
-                app_name=config.app_name,
-                relaunch_cmd=relaunch_cmd,
-                app_id=APP_USER_MODEL_ID,
-            )
-        except Exception:
-            pass
+
+        def _apply_on_ui_thread() -> None:
+            try:
+                import System.Drawing
+
+                native.ShowIcon = True
+                native.Icon = System.Drawing.Icon(icon_arg)
+            except Exception:
+                pass
+            try:
+                hwnd = int(native.Handle.ToInt64())
+                apply_window_icon_and_app_id(
+                    hwnd=hwnd,
+                    icon_path=ico_path,
+                    app_name=config.app_name,
+                    relaunch_cmd=relaunch_cmd,
+                    app_id=APP_USER_MODEL_ID,
+                )
+            except Exception:
+                pass
+
         try:
             import System
-            import System.Drawing
-
-            def _set_winforms_icon() -> None:
-                try:
-                    native.ShowIcon = True
-                    native.Icon = System.Drawing.Icon(icon_arg)
-                except Exception:
-                    pass
 
             if getattr(native, "InvokeRequired", False):
-                native.BeginInvoke(System.Action(_set_winforms_icon))
+                native.BeginInvoke(System.Action(_apply_on_ui_thread))
             else:
-                _set_winforms_icon()
+                _apply_on_ui_thread()
         except Exception:
-            pass
+            _apply_on_ui_thread()
 
     def _on_started() -> None:
         native = getattr(window, "native", None)
+        for _ in range(30):
+            if native is not None:
+                break
+            time.sleep(0.1)
+            native = getattr(window, "native", None)
         if native is None:
             return
 
@@ -267,6 +276,8 @@ def main() -> None:
 
     window.events.closing += _on_closing
     window.events.shown += _apply_native_icon
+    if hasattr(window.events, "loaded"):
+        window.events.loaded += _apply_native_icon
 
     try:
         webview.start(func=_on_started, icon=icon_arg)
