@@ -833,3 +833,101 @@ def test_voice_evening_today_system_time_and_ram_only_audio(client_and_ctx):
     audio_exts = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".aac"}
     found_audio = [p for p in tmp.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts]
     assert found_audio == []
+
+
+def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    voice_service = ctx.get_service("voice")
+
+    # 1. Hesitation & pause fragments stitched into one coherent task
+    hesitant = "tối hôm nay... ừm... , đọc sách... ờ... 45 phút"
+    plan_hesitant = voice_service.plan_from_transcript(
+        hesitant,
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 14, 10),
+    )
+    assert len(plan_hesitant["proposed_items"]) == 1
+    assert "Đọc sách" in plan_hesitant["proposed_items"][0]["title"]
+    assert plan_hesitant["proposed_items"][0]["start_time"] >= "18:30"
+    assert plan_hesitant["proposed_items"][0]["duration_minutes"] == 45
+    # Start time was only a period hint, so clarification asks for exact clock start time
+    assert plan_hesitant["needs_clarification"] is True
+    assert len(plan_hesitant["clarification_questions"]) == 1
+    assert plan_hesitant["clarification_questions"][0]["missing_start"] is True
+    assert plan_hesitant["clarification_questions"][0]["missing_duration"] is False
+
+    # 2. Missing both start time & duration -> clarification question generated
+    plan_missing_both = voice_service.plan_from_transcript(
+        "Ôn từ vựng tiếng Anh",
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 14, 10),
+    )
+    assert plan_missing_both["needs_clarification"] is True
+    q_both = plan_missing_both["clarification_questions"][0]
+    assert q_both["missing_start"] is True
+    assert q_both["missing_duration"] is True
+    assert "bắt đầu lúc mấy giờ" in q_both["question"]
+
+    # Explicit start + duration -> NO clarification needed
+    plan_exact = voice_service.plan_from_transcript(
+        "Họp nhóm từ 19h đến 20h",
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 14, 10),
+    )
+    assert plan_exact["needs_clarification"] is False
+    assert plan_exact["clarification_questions"] == []
+
+    # 3. Priority levels standardized to "Ưu tiên mức 1..4" (no P1..P5 labels in UI/summary)
+    client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Làm bài tập SQL",
+            "target_date": "2026-12-05",
+            "start_time": "16:00",
+            "end_time": "17:00",
+            "priority": 4,
+        },
+    )
+    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    assert "Ưu tiên mức 4" in summary["summary_text"]
+    assert "[P" not in summary["summary_text"]
+
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+    for lvl in ("Ưu tiên mức 1", "Ưu tiên mức 2", "Ưu tiên mức 3", "Ưu tiên mức 4"):
+        assert lvl in index_html
+    assert ">P5<" not in index_html and ">P4<" not in index_html and ">P1<" not in index_html
+    assert "Bạn có thực sự muốn hủy cái này không?" in index_html
+    assert "requestConfirmDelete" in app_js
+    assert "undoLastDeletion" in app_js
+    assert "stitchSpokenTranscript" in app_js
+    assert "Dự kiến:" in app_js
+
+    # 4. Q&A snapshot restore endpoint works for Ctrl+Z undo
+    snapshot = {
+        "category_name": "Lập trình Backend",
+        "essence_summary": "API và Web Framework",
+        "domain_key": "software",
+        "items": [
+            {
+                "subtopic": "FastAPI",
+                "question": "FastAPI là gì?",
+                "answer": "Framework Python hiệu năng cao.",
+                "sources": [],
+                "classification_reason": "Cùng chủ đề kỹ thuật",
+                "search_engine": "local",
+            }
+        ],
+    }
+    res_restore1 = client.post("/api/qa/restore", json=snapshot)
+    assert res_restore1.status_code == 200
+    cats_before = client.get("/api/qa/categories").json()
+    assert len(cats_before) == 1
+    cat_id = cats_before[0]["id"]
+    assert client.delete(f"/api/qa/categories/{cat_id}").status_code == 200
+    assert client.get("/api/qa/categories").json() == []
+    assert client.post("/api/qa/restore", json=snapshot).status_code == 200
+    cats_after = client.get("/api/qa/categories").json()
+    assert len(cats_after) == 1
+    assert cats_after[0]["items"][0]["question"] == "FastAPI là gì?"

@@ -262,7 +262,7 @@ class GeminiVisionAnalyzer:
     ) -> str:
         today_str = date.today().isoformat()
         active_goals = [
-            f"- [P{g.get('priority', 3)}] {g.get('title', '')}"
+            f"- [Ưu tiên mức {min(4, max(1, int(g.get('priority', 3))))}] {g.get('title', '')}"
             for g in goals_ctx.get("goals", [])
         ]
         goals_block = "\n".join(active_goals) if active_goals else "- (Người dùng chưa thiết lập mục tiêu)"

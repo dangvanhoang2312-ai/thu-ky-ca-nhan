@@ -24,6 +24,22 @@ class AskQuestionPayload(BaseModel):
     force_mode: str | None = None
 
 
+class QARestoreItem(BaseModel):
+    subtopic: str = ""
+    question: str = Field(..., min_length=1)
+    answer: str = ""
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    classification_reason: str = ""
+    search_engine: str = ""
+
+
+class QARestorePayload(BaseModel):
+    category_name: str = Field(..., min_length=1)
+    essence_summary: str = ""
+    domain_key: str = ""
+    items: list[QARestoreItem] = Field(..., min_length=1)
+
+
 class QAService:
     """Orchestrates live Google/Web search (text + image), semantic classification, diagnostics, and SQLite storage."""
 
@@ -239,6 +255,52 @@ class QAService:
             cur = conn.execute("DELETE FROM qa_categories WHERE id = ?", (category_id,))
             return cur.rowcount > 0
 
+    def restore_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Restore deleted Q&A category and its items into SQLite (Ctrl+Z undo)."""
+        now = utc_now_iso()
+        cat_name = payload["category_name"].strip()
+        with self.ctx.db.session() as conn:
+            existing = conn.execute(
+                "SELECT id FROM qa_categories WHERE LOWER(name) = LOWER(?)",
+                (cat_name,),
+            ).fetchone()
+            if existing:
+                cat_id = int(existing["id"])
+                conn.execute("UPDATE qa_categories SET updated_at = ? WHERE id = ?", (now, cat_id))
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO qa_categories(name, essence_summary, domain_key, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cat_name, payload.get("essence_summary", ""), payload.get("domain_key", ""), now, now),
+                )
+                cat_id = int(cur.lastrowid)
+
+            restored_ids: list[int] = []
+            for it in payload.get("items", []):
+                cur_it = conn.execute(
+                    """
+                    INSERT INTO qa_items(
+                        category_id, subtopic, question, answer, image_path, sources_json,
+                        classification_reason, search_engine, created_at
+                    )
+                    VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)
+                    """,
+                    (
+                        cat_id,
+                        it.get("subtopic", ""),
+                        it["question"],
+                        it.get("answer", ""),
+                        json.dumps(it.get("sources") or [], ensure_ascii=False),
+                        it.get("classification_reason", ""),
+                        it.get("search_engine", ""),
+                        now,
+                    ),
+                )
+                restored_ids.append(int(cur_it.lastrowid))
+        return {"ok": True, "category_id": cat_id, "restored_count": len(restored_ids)}
+
 
 def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
     router = APIRouter(prefix="/api/qa", tags=["qa"])
@@ -305,6 +367,10 @@ def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
         if not service.delete_category(category_id):
             raise HTTPException(status_code=404, detail="Không tìm thấy chủ đề.")
         return {"ok": True}
+
+    @router.post("/restore")
+    def restore_qa(payload: QARestorePayload) -> dict[str, Any]:
+        return service.restore_snapshot(payload.model_dump())
 
     return router
 

@@ -118,7 +118,7 @@ class JournalService:
             lines.append("\nViệc còn dang dở / cần tiếp tục:")
             for t in pending_tasks:
                 win = f"{t['start_time']}–{t['end_time']}" if t.get("start_time") else "Linh hoạt"
-                lines.append(f"  • [P{t['priority']}] {t['title']} ({win})")
+                lines.append(f"  • [Ưu tiên mức {min(4, max(1, int(t['priority'])))}] {t['title']} ({win})")
 
         if qa_rows:
             lines.append(f"\nCâu hỏi đã giải đáp ({len(qa_rows)}):")

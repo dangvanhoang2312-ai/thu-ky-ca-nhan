@@ -304,7 +304,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 12px;
+  padding: 7px 11px;
   background: var(--surface-2);
   border-radius: 9px;
   border: 1px solid transparent;
@@ -329,9 +329,10 @@ html, body {
   min-width: 92px;
   font-variant-numeric: tabular-nums;
 }
-.tl-body { flex: 1; min-width: 0; }
-.tl-title { font-weight: 550; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tl-sub { font-size: 0.77rem; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.tl-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tl-title { font-weight: 550; font-size: 0.89rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-sub { font-size: 0.75rem; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.tl-est-time { color: #7dd3fc; font-weight: 500; display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; }
 .tl-actions { display: flex; align-items: center; gap: 5px; }
 
 .check-btn {
@@ -737,6 +738,38 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(56
   font-size: 0.86rem;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
+
+.delete-popover {
+  position: fixed;
+  z-index: 1300;
+  background: #151b26;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 225px;
+  max-width: 270px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.delete-popover.hidden { display: none !important; }
+.delete-popover-msg { font-size: 0.82rem; font-weight: 550; color: var(--text); line-height: 1.35; }
+.delete-popover-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+.clarify-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.clarify-q { font-size: 0.82rem; color: #fde68a; font-weight: 500; }
+.clarify-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.clarify-controls input { padding: 4px 6px; font-size: 0.78rem; }
 
 @media (max-width: 880px) {
   .workspace, .goals-grid, .summary-layout { grid-template-columns: 1fr; }

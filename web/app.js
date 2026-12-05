@@ -49,7 +49,118 @@ const state = {
   isRecording: false,
   activeGoalMicBtn: null,
   sessionToken: null,
+  scheduleById: {},
+  undoStack: [],
+  pendingDeleteFn: null,
 };
+
+function priorityLabel(p) {
+  const n = Math.max(1, Math.min(4, Number(p) || 3));
+  return `Ưu tiên mức ${n}`;
+}
+
+function stitchSpokenTranscript(partsOrText) {
+  const raw = Array.isArray(partsOrText) ? partsOrText.filter(Boolean).join(" ") : String(partsOrText || "");
+  return raw
+    .replace(/[…]+|\.{2,}/g, " ")
+    .replace(/(?:^|[\s,;]+)(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+)(?=$|[\s,;!?]+)/gi, " ")
+    .replace(/\s*,\s*(?=,)/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,.;:-]+|[\s,.;:-]+$/g, "");
+}
+
+function closeDeletePopover() {
+  const pop = document.getElementById("delete-confirm-popover");
+  if (pop) pop.classList.add("hidden");
+  state.pendingDeleteFn = null;
+}
+
+function requestConfirmDelete(triggerEl, confirmFn) {
+  const pop = document.getElementById("delete-confirm-popover");
+  if (!pop) {
+    Promise.resolve(confirmFn()).catch((err) => showBanner(err.message, true));
+    return;
+  }
+  state.pendingDeleteFn = confirmFn;
+  pop.classList.remove("hidden");
+
+  if (triggerEl && typeof triggerEl.getBoundingClientRect === "function") {
+    const rect = triggerEl.getBoundingClientRect();
+    const popW = pop.offsetWidth || 240;
+    const popH = pop.offsetHeight || 88;
+    let left = rect.right - popW;
+    if (left < 10) left = Math.min(window.innerWidth - popW - 10, rect.left);
+    let top = rect.bottom + 6;
+    if (top + popH > window.innerHeight - 10) {
+      top = Math.max(10, rect.top - popH - 6);
+    }
+    pop.style.left = `${Math.max(10, Math.round(left))}px`;
+    pop.style.top = `${Math.max(10, Math.round(top))}px`;
+  }
+}
+
+function pushUndoRecord(record) {
+  state.undoStack.push(record);
+  if (state.undoStack.length > 20) state.undoStack.shift();
+}
+
+async function undoLastDeletion() {
+  const rec = state.undoStack.pop();
+  if (!rec) return;
+  try {
+    if (rec.kind === "schedule") {
+      const created = await api("/api/scheduler/items", {
+        method: "POST",
+        body: JSON.stringify({
+          title: rec.item.title,
+          target_date: rec.item.target_date,
+          start_time: rec.item.start_time || null,
+          end_time: rec.item.end_time || null,
+          duration_minutes: rec.item.duration_minutes || 60,
+          item_type: rec.item.item_type || "task",
+          priority: Math.max(1, Math.min(4, Number(rec.item.priority) || 3)),
+          source: rec.item.source || "manual",
+          goal_id: rec.item.goal_id || null,
+          location: rec.item.location || "",
+          notes: rec.item.notes || "",
+        }),
+      });
+      if (rec.item.status === "done" && created?.id) {
+        await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
+      }
+      await loadTimeline();
+    } else if (rec.kind === "draft_goal") {
+      state.draftGoals.splice(Math.min(rec.index, state.draftGoals.length), 0, rec.item);
+      renderGoalsEditor();
+    } else if (rec.kind === "draft_routine") {
+      state.draftRoutines.splice(Math.min(rec.index, state.draftRoutines.length), 0, rec.item);
+      renderGoalsEditor();
+    } else if (rec.kind === "draft_free") {
+      state.draftFree.splice(Math.min(rec.index, state.draftFree.length), 0, rec.item);
+      renderGoalsEditor();
+    } else if (rec.kind === "note") {
+      await api("/api/capture/notes", {
+        method: "POST",
+        body: JSON.stringify({
+          title: rec.item.title,
+          content: rec.item.content || rec.item.summary || rec.item.title,
+          tags: rec.item.tags || "",
+          summary: rec.item.summary || "",
+        }),
+      });
+      await loadNotes();
+    } else if (rec.kind === "qa_snapshot") {
+      await api("/api/qa/restore", {
+        method: "POST",
+        body: JSON.stringify(rec.snapshot),
+      });
+      await loadQACategories();
+    }
+    showBanner(`Đã khôi phục: "${rec.label}"`);
+  } catch (err) {
+    showBanner(`Không thể khôi phục: ${err.message}`, true);
+  }
+}
 
 function esc(str) {
   const div = document.createElement("div");
@@ -329,7 +440,7 @@ function renderGoalsEditor() {
   document.getElementById("goals-editor-list").innerHTML = state.draftGoals.length
     ? state.draftGoals
         .map(
-          (g, idx) => `<div class="editor-row"><span><strong>[P${g.priority}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
+          (g, idx) => `<div class="editor-row"><span><strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có mục tiêu</div>`;
@@ -337,7 +448,7 @@ function renderGoalsEditor() {
   document.getElementById("routines-editor-list").innerHTML = state.draftRoutines.length
     ? state.draftRoutines
         .map(
-          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn-icon" onclick="removeDraftRoutine(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
+          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn-icon" onclick="removeDraftRoutine(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có khung giờ cố định</div>`;
@@ -349,15 +460,42 @@ function renderGoalsEditor() {
   document.getElementById("free-editor-list").innerHTML = state.draftFree.length
     ? state.draftFree
         .map(
-          (f, idx) => `<div class="editor-row"><span><strong>[P${f.priority}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn-icon" onclick="removeDraftFree(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
+          (f, idx) => `<div class="editor-row"><span><strong>[${esc(priorityLabel(f.priority))}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn-icon" onclick="removeDraftFree(${idx}, this)" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có việc lúc rảnh</div>`;
 }
 
-window.removeDraftGoal = (idx) => { state.draftGoals.splice(idx, 1); renderGoalsEditor(); };
-window.removeDraftRoutine = (idx) => { state.draftRoutines.splice(idx, 1); renderGoalsEditor(); };
-window.removeDraftFree = (idx) => { state.draftFree.splice(idx, 1); renderGoalsEditor(); };
+window.removeDraftGoal = (idx, btnEl) => {
+  const item = state.draftGoals[idx];
+  if (!item) return;
+  requestConfirmDelete(btnEl, () => {
+    state.draftGoals.splice(idx, 1);
+    pushUndoRecord({ kind: "draft_goal", index: idx, item: { ...item }, label: item.title });
+    renderGoalsEditor();
+    showBanner(`Đã xóa "${item.title}" • Nhấn Ctrl+Z để hoàn tác.`);
+  });
+};
+window.removeDraftRoutine = (idx, btnEl) => {
+  const item = state.draftRoutines[idx];
+  if (!item) return;
+  requestConfirmDelete(btnEl, () => {
+    state.draftRoutines.splice(idx, 1);
+    pushUndoRecord({ kind: "draft_routine", index: idx, item: { ...item }, label: item.title });
+    renderGoalsEditor();
+    showBanner(`Đã xóa "${item.title}" • Nhấn Ctrl+Z để hoàn tác.`);
+  });
+};
+window.removeDraftFree = (idx, btnEl) => {
+  const item = state.draftFree[idx];
+  if (!item) return;
+  requestConfirmDelete(btnEl, () => {
+    state.draftFree.splice(idx, 1);
+    pushUndoRecord({ kind: "draft_free", index: idx, item: { ...item }, label: item.title });
+    renderGoalsEditor();
+    showBanner(`Đã xóa "${item.title}" • Nhấn Ctrl+Z để hoàn tác.`);
+  });
+};
 
 function encodePCMChunksToWavBuffer(chunks, inputSampleRate) {
   let totalLen = 0;
@@ -434,7 +572,7 @@ async function toggleClickVoiceCapture({
 
   const session = {
     stopped: false,
-    committedText: "",
+    segments: [],
     interimText: "",
     speechRec: null,
     stream: null,
@@ -443,12 +581,12 @@ async function toggleClickVoiceCapture({
     gain: null,
     pcmChunks: [],
     inputSampleRate: 16000,
-    maxSamples: 16000 * 120,
+    maxSamples: 16000 * 600,
     totalSamples: 0,
     stop: async () => {},
   };
 
-  // Start continuous in-RAM AudioContext capture (zero disk writes)
+  // Start continuous in-RAM AudioContext capture (never stops during silence; zero disk writes)
   let hasMicStream = false;
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     try {
@@ -468,7 +606,7 @@ async function toggleClickVoiceCapture({
       session.processor = processor;
       session.gain = gain;
       session.inputSampleRate = audioCtx.sampleRate || 16000;
-      session.maxSamples = session.inputSampleRate * 120;
+      session.maxSamples = session.inputSampleRate * 600;
 
       processor.onaudioprocess = (ev) => {
         if (session.stopped || session.totalSamples >= session.maxSamples) return;
@@ -492,7 +630,7 @@ async function toggleClickVoiceCapture({
     return;
   }
 
-  // Run Web Speech API in continuous keepalive mode alongside RAM recorder
+  // Keep Web Speech API continuously alive across silent/hesitation pauses until user clicks Stop
   if (SpeechRec) {
     const startSpeechRec = () => {
       if (session.stopped) return;
@@ -512,19 +650,21 @@ async function toggleClickVoiceCapture({
         }
         segmentFinal = segFinal.trim();
         session.interimText = segInterim.trim();
-        const combined = [session.committedText, segmentFinal, session.interimText].filter(Boolean).join(" ").trim();
+        const combined = stitchSpokenTranscript([...session.segments, segmentFinal, session.interimText]);
         if (inputEl && combined) inputEl.value = combined;
       };
 
       rec.onerror = () => {
-        // Keep RAM audio recording alive even if cloud SpeechRecognition errors
+        // Ignore transient no-speech/network errors; never abort user recording
       };
 
       rec.onend = () => {
-        if (segmentFinal) {
-          session.committedText = [session.committedText, segmentFinal].filter(Boolean).join(" ").trim();
-          segmentFinal = "";
+        // Preserve both finalized and still-interim chunk when engine auto-pauses
+        const chunk = (segmentFinal || session.interimText || "").trim();
+        if (chunk) {
+          session.segments.push(chunk);
         }
+        segmentFinal = "";
         session.interimText = "";
         if (!session.stopped) {
           setTimeout(() => {
@@ -532,10 +672,10 @@ async function toggleClickVoiceCapture({
               try {
                 startSpeechRec();
               } catch {
-                // ignore restart failures while RAM audio continues
+                // Keep trying seamlessly on next pause cycle while AudioContext captures RAM
               }
             }
-          }, 120);
+          }, 80);
         }
       };
 
@@ -554,7 +694,11 @@ async function toggleClickVoiceCapture({
   state.activeGoalMicBtn = buttonEl || null;
   if (buttonEl) buttonEl.classList.add("recording-pulse");
   if (labelSpan && activeLabel) labelSpan.textContent = activeLabel;
-  if (statusEl) statusEl.textContent = hasMicStream ? "Đang thu âm (RAM)... Bấm lại để dừng." : "Đang nghe tiếng Việt... Bấm lại để dừng.";
+  if (statusEl) {
+    statusEl.textContent = hasMicStream
+      ? "Đang thu âm liên tục (không tự ngắt)... Bấm Dừng khi nói xong."
+      : "Đang nghe tiếng Việt liên tục... Bấm Dừng khi nói xong.";
+  }
 
   session.stop = async () => {
     if (session.stopped) return;
@@ -585,8 +729,8 @@ async function toggleClickVoiceCapture({
       // ignore cleanup errors
     }
 
-    await new Promise((r) => setTimeout(r, 120));
-    const spokenText = [session.committedText, session.interimText].filter(Boolean).join(" ").trim() || (inputEl ? inputEl.value.trim() : "");
+    await new Promise((r) => setTimeout(r, 140));
+    const spokenText = stitchSpokenTranscript([...session.segments, session.interimText]) || stitchSpokenTranscript(inputEl ? inputEl.value : "");
 
     const clearWavRam = () => {
       if (wavBuffer) {
@@ -807,6 +951,19 @@ function setupGoalsHandlers() {
 /* ==================== LEFT COLUMN: NEXT ACTION & TIMELINE ==================== */
 async function loadTimeline() {
   const data = await api(`/api/scheduler/timeline?target_date=${state.selectedDate}`);
+  state.scheduleById = {};
+  for (const b of data.timeline || []) {
+    if (b.item_id) {
+      state.scheduleById[b.item_id] = {
+        ...b,
+        target_date: data.date,
+        duration_minutes: Math.max(5, (b.end_min || 0) - (b.start_min || 0) || 60),
+      };
+    }
+  }
+  for (const u of data.untimed_tasks || []) {
+    state.scheduleById[u.id] = { ...u, item_id: u.id };
+  }
   renderNextAction(data.next_action);
   renderConflicts(data.conflicts);
   renderTimeline(data.timeline);
@@ -821,7 +978,7 @@ function renderNextAction(na) {
   document.getElementById("na-reason").textContent = na.reason || "";
   const tags = [];
   if (na.time_window) tags.push(`<span class="badge badge-info">${svgIcon("clock", true)} ${esc(na.time_window)}</span>`);
-  if (na.priority) tags.push(`<span class="badge">P${na.priority}</span>`);
+  if (na.priority) tags.push(`<span class="badge">${esc(priorityLabel(na.priority))}</span>`);
   document.getElementById("na-meta").innerHTML = tags.join("");
 
   const actions = document.getElementById("na-actions");
@@ -855,33 +1012,36 @@ function renderTimeline(blocks) {
     .map((b) => {
       const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
-      const subParts = [];
+      const durMin = Math.max(5, Number(b.duration_minutes || (b.end_min - b.start_min) || 30));
+      const subParts = [
+        `<span class="tl-est-time">${svgIcon("clock", true)} Dự kiến: ${esc(b.start_time)}–${esc(b.end_time)} (${durMin} phút)</span>`,
+      ];
       if (b.goal_title) subParts.push(`<span class="icon-heading">${svgIcon("target", true)} ${esc(b.goal_title)}</span>`);
       if (b.location) subParts.push(`<span class="icon-heading">${svgIcon("pin", true)} ${esc(b.location)}</span>`);
       if (b.item_type === "free_optimized" && b.suggestion) {
-        subParts.push(`<span>Gợi ý: ${esc(b.suggestion.goal_title)} (~${b.suggestion.est_minutes}p)</span>`);
+        subParts.push(`<span>Gợi ý: ${esc(b.suggestion.goal_title)}</span>`);
       }
 
       let rightControls = "";
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
+        const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
         rightControls = `
           <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
-          <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Ưu tiên">
-            ${[5, 4, 3, 2, 1].map((p) => `<option value="${p}" ${Number(b.priority) === p ? "selected" : ""}>P${p}</option>`).join("")}
+          <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Mức ưu tiên">
+            ${[4, 3, 2, 1].map((p) => `<option value="${p}" ${normPrio === p ? "selected" : ""}>Ưu tiên mức ${p}</option>`).join("")}
           </select>
-          <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id})" title="Xóa">${svgIcon("x", true)}</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         `;
       } else if (b.item_type === "free_optimized" && b.suggestion) {
-        rightControls = `<button class="btn btn-secondary btn-sm" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${b.suggestion.priority})">+ Chọn</button>`;
+        rightControls = `<button class="btn btn-secondary btn-sm" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${Math.max(1, Math.min(4, Number(b.suggestion.priority) || 3))})">+ Chọn</button>`;
       }
 
       return `
         <div class="tl-item cg-${esc(b.color_group)} ${isDone ? "is-done" : ""}">
-          <div class="tl-time">${esc(b.start_time)}–${esc(b.end_time)}</div>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
-            ${subParts.length ? `<div class="tl-sub">${subParts.join("")}</div>` : ""}
+            <div class="tl-sub">${subParts.join("")}</div>
           </div>
           <div class="tl-actions">${rightControls}</div>
         </div>
@@ -902,10 +1062,13 @@ function renderUntimed(items) {
     .map(
       (i) => `
       <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
-        <span><strong>[P${i.priority}]</strong> ${esc(i.title)}</span>
+        <div class="tl-body">
+          <div><strong>[${esc(priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
+          <div class="tl-sub"><span class="tl-est-time">${svgIcon("clock", true)} Dự kiến: ${i.duration_minutes || 60} phút (chưa gán giờ bắt đầu)</span></div>
+        </div>
         <div class="tl-actions">
           <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
-          <button class="btn-icon" onclick="deleteScheduleItem(${i.id})">${svgIcon("x", true)}</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${i.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         </div>
       </div>`
     )
@@ -921,9 +1084,16 @@ window.changeItemPriority = async (id, priority) => {
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ priority: Number(priority) }) });
   await loadTimeline();
 };
-window.deleteScheduleItem = async (id) => {
-  await api(`/api/scheduler/items/${id}`, { method: "DELETE" });
-  await loadTimeline();
+window.deleteScheduleItem = (id, btnEl) => {
+  const snapshot = state.scheduleById[id] ? { ...state.scheduleById[id] } : null;
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/scheduler/items/${id}`, { method: "DELETE" });
+    if (snapshot) {
+      pushUndoRecord({ kind: "schedule", item: snapshot, label: snapshot.title });
+    }
+    await loadTimeline();
+    showBanner(`Đã xóa "${snapshot?.title || "mục lịch"}" • Nhấn Ctrl+Z để khôi phục.`);
+  });
 };
 window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
   await api("/api/scheduler/items", {
@@ -952,13 +1122,15 @@ function setupTimelineHandlers() {
     e.preventDefault();
     const title = document.getElementById("qt-title").value.trim();
     if (!title) return;
-    await api("/api/scheduler/items", {
+    const qtStart = document.getElementById("qt-start").value || null;
+    const qtEnd = document.getElementById("qt-end").value || null;
+    const saved = await api("/api/scheduler/items", {
       method: "POST",
       body: JSON.stringify({
         title,
         target_date: state.selectedDate,
-        start_time: document.getElementById("qt-start").value || null,
-        end_time: document.getElementById("qt-end").value || null,
+        start_time: qtStart,
+        end_time: qtEnd,
         item_type: document.getElementById("qt-type").value,
         priority: 3,
       }),
@@ -967,6 +1139,27 @@ function setupTimelineHandlers() {
     document.getElementById("qt-start").value = "";
     document.getElementById("qt-end").value = "";
     await loadTimeline();
+    if (!qtStart || !qtEnd) {
+      const q = !qtStart && !qtEnd
+        ? `Với việc '${title}', bạn muốn bắt đầu lúc mấy giờ và dự kiến làm trong bao lâu?`
+        : !qtStart
+          ? `Với việc '${title}', bạn dự định bắt đầu lúc mấy giờ?`
+          : `Với việc '${title}' (bắt đầu ${qtStart}), bạn dự kiến thực hiện trong bao nhiêu phút?`;
+      renderClarificationOnlyCard({
+        target_date: state.selectedDate,
+        proposed_items: [{ temp_id: 1, title, start_time: qtStart, duration_minutes: saved.duration_minutes || 60, priority: 3 }],
+        clarification_questions: [{
+          temp_id: 1,
+          item_id: saved.id,
+          title,
+          missing_start: !qtStart,
+          missing_duration: !qtEnd,
+          suggested_start: qtStart || "",
+          suggested_duration: saved.duration_minutes || 60,
+          question: q,
+        }],
+      }, [saved.id]);
+    }
     showBanner("Đã thêm vào lịch!");
   });
 
@@ -999,7 +1192,7 @@ function renderSummaryDetail(s) {
     .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)}</span></div>`)
     .join("");
   const pendingList = (d.pending_tasks || [])
-    .map((t) => `<div class="editor-row"><span>[P${t.priority}] ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || "Linh hoạt")}</span></div>`)
+    .map((t) => `<div class="editor-row"><span>[${esc(priorityLabel(t.priority))}] ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || "Linh hoạt")}</span></div>`)
     .join("");
 
   document.getElementById("summary-detail-box").innerHTML = `
@@ -1290,6 +1483,55 @@ function setupQuickActionBar() {
   document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
 }
 
+function renderClarificationQuestionsHtml(questions, proposedItems, appliedIds) {
+  if (!questions || !questions.length) return "";
+  return questions
+    .map((q, idx) => {
+      const propIdx = (proposedItems || []).findIndex((it) => it.temp_id === q.temp_id);
+      const itemId = q.item_id || (propIdx >= 0 ? appliedIds[propIdx] : null) || "";
+      const defStart = q.suggested_start || "09:00";
+      const defDur = q.suggested_duration || 60;
+      return `
+        <div class="clarify-box">
+          <div class="clarify-q">${esc(q.question)}</div>
+          <div class="clarify-controls">
+            <label class="muted-xs">Bắt đầu:</label>
+            <input type="time" id="clarify-start-${idx}" value="${esc(defStart)}" />
+            <label class="muted-xs">Dự kiến (phút):</label>
+            <input type="number" id="clarify-dur-${idx}" value="${Number(defDur)}" min="5" max="720" style="width:68px;" />
+            <button type="button" class="btn btn-primary btn-sm" onclick="applyClarificationTime(${itemId || 0}, ${idx})">Cập nhật</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderClarificationOnlyCard(p, appliedIds = []) {
+  switchRightPane("feed");
+  renderVoiceProposalInFeed(p, appliedIds);
+}
+
+window.applyClarificationTime = async (itemId, idx) => {
+  const startVal = (document.getElementById(`clarify-start-${idx}`)?.value || "").trim();
+  const durVal = Math.max(5, Math.min(720, Number(document.getElementById(`clarify-dur-${idx}`)?.value || 60)));
+  if (!startVal) {
+    showBanner("Hãy chọn giờ bắt đầu trước.", true);
+    return;
+  }
+  const [hh, mm] = startVal.split(":").map(Number);
+  const endMin = Math.min(1440, hh * 60 + mm + durVal);
+  const endVal = endMin === 1440 ? "24:00" : `${String(Math.floor(endMin / 60)).padStart(2, "0")}:${String(endMin % 60).padStart(2, "0")}`;
+  if (itemId) {
+    await api(`/api/scheduler/items/${itemId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ start_time: startVal, end_time: endVal, duration_minutes: durVal }),
+    });
+    await loadTimeline();
+    showBanner(`Đã cập nhật lịch: ${startVal}–${endVal} (${durVal} phút)!`);
+  }
+};
+
 function renderVoiceProposalInFeed(p, appliedIds = []) {
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
@@ -1309,15 +1551,19 @@ function renderVoiceProposalInFeed(p, appliedIds = []) {
     html += `<div class="alert-danger">${p.conflicts.map((c) => `• ${esc(c.message)}`).join("<br/>")}</div>`;
   }
 
-  html += p.proposed_items
+  html += (p.proposed_items || [])
     .map(
-      (it) => `<div class="editor-row"><span><strong>${esc(it.start_time || "Linh hoạt")}</strong> — [P${it.priority}] ${esc(it.title)}</span><span class="muted-xs">${esc(it.goal_title || "")}</span></div>`
+      (it) => `<div class="editor-row"><span><strong>${esc(it.start_time || "Chưa gán giờ")}</strong> (${it.duration_minutes || 60}p) — [${esc(priorityLabel(it.priority))}] ${esc(it.title)}</span><span class="muted-xs">${esc(it.goal_title || "")}</span></div>`
     )
     .join("");
 
+  if (p.clarification_questions?.length) {
+    html += renderClarificationQuestionsHtml(p.clarification_questions, p.proposed_items, appliedIds);
+  }
+
   if (appliedIds.length) {
     html += `<div class="row-actions"><button class="btn btn-secondary btn-sm" onclick="undoAutoVoiceItems([${appliedIds.join(",")}])">Hoàn tác</button></div>`;
-  } else if (p.proposed_items.length) {
+  } else if (p.proposed_items?.length) {
     html += `<button class="btn btn-success btn-sm btn-block btn-ico" onclick="applyVoiceProposal()">${svgIcon("check", true)} <span>Áp dụng vào lịch trình</span></button>`;
   }
   liveBox.innerHTML = html;
@@ -1532,7 +1778,7 @@ function renderQACategories() {
       <details class="qa-cat-card" ${idx === 0 || q ? "open" : ""}>
         <summary>
           <span class="icon-heading">${svgIcon("folder", true)} ${esc(cat.name)} <span class="badge badge-info">${cat.items.length}</span></span>
-          <button type="button" class="btn-icon" onclick="event.preventDefault(); deleteQACategory(${cat.id})" title="Xóa chủ đề">${svgIcon("x", true)}</button>
+          <button type="button" class="btn-icon" onclick="event.preventDefault(); event.stopPropagation(); deleteQACategory(${cat.id}, this)" title="Xóa chủ đề">${svgIcon("x", true)}</button>
         </summary>
         ${cat.essence_summary ? `<div class="qa-cat-essence">${esc(cat.essence_summary)}</div>` : ""}
         <div class="qa-items-stack">
@@ -1545,7 +1791,7 @@ function renderQACategories() {
                     ${it.subtopic ? `<span class="badge">${esc(it.subtopic)}</span>` : ""}
                     <span class="muted-xs">${esc(it.created_at)}</span>
                   </div>
-                  <button class="btn-icon" onclick="deleteQAItem(${it.id})" title="Xóa câu hỏi">${svgIcon("x", true)}</button>
+                  <button class="btn-icon" onclick="deleteQAItem(${it.id}, this)" title="Xóa câu hỏi">${svgIcon("x", true)}</button>
                 </div>
                 <strong>${esc(it.question)}</strong>
                 ${it.image_url ? `<img class="qa-inline-thumb" src="${esc(it.image_url)}" alt="Ảnh đính kèm" />` : ""}
@@ -1567,13 +1813,45 @@ function renderQACategories() {
     .join("");
 }
 
-window.deleteQAItem = async (id) => {
-  await api(`/api/qa/items/${id}`, { method: "DELETE" });
-  await loadQACategories();
+window.deleteQAItem = (id, btnEl) => {
+  let snapshot = null;
+  for (const cat of state.qaCategories) {
+    const found = (cat.items || []).find((x) => x.id === id);
+    if (found) {
+      snapshot = {
+        category_name: cat.name,
+        essence_summary: cat.essence_summary || "",
+        domain_key: cat.domain_key || "",
+        items: [{ ...found, sources: found.sources || [] }],
+      };
+      break;
+    }
+  }
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/qa/items/${id}`, { method: "DELETE" });
+    if (snapshot) {
+      pushUndoRecord({ kind: "qa_snapshot", snapshot, label: snapshot.items[0].question });
+    }
+    await loadQACategories();
+    showBanner(`Đã xóa câu hỏi • Nhấn Ctrl+Z để khôi phục.`);
+  });
 };
-window.deleteQACategory = async (id) => {
-  await api(`/api/qa/categories/${id}`, { method: "DELETE" });
-  await loadQACategories();
+window.deleteQACategory = (id, btnEl) => {
+  const cat = state.qaCategories.find((c) => c.id === id);
+  const snapshot = cat && cat.items?.length ? {
+    category_name: cat.name,
+    essence_summary: cat.essence_summary || "",
+    domain_key: cat.domain_key || "",
+    items: cat.items.map((x) => ({ ...x, sources: x.sources || [] })),
+  } : null;
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/qa/categories/${id}`, { method: "DELETE" });
+    if (snapshot) {
+      pushUndoRecord({ kind: "qa_snapshot", snapshot, label: snapshot.category_name });
+    }
+    await loadQACategories();
+    showBanner(`Đã xóa chủ đề • Nhấn Ctrl+Z để khôi phục.`);
+  });
 };
 
 function setupQAHandlers() {
@@ -1693,7 +1971,7 @@ function renderNotes() {
     <div class="note-card">
       <div class="section-row">
         <strong>${esc(n.title)}</strong>
-        <button class="btn-icon" onclick="deleteNote(${n.id})">${svgIcon("x", true)}</button>
+        <button class="btn-icon" onclick="deleteNote(${n.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
       </div>
       <div class="muted">${esc(n.summary || n.content)}</div>
       <div class="muted-xs">${esc(n.tags)} • ${esc(n.created_at)}</div>
@@ -1702,9 +1980,17 @@ function renderNotes() {
     .join("");
 }
 
-window.deleteNote = async (id) => {
-  await api(`/api/capture/notes/${id}`, { method: "DELETE" });
-  await loadNotes();
+window.deleteNote = (id, btnEl) => {
+  const found = state.notes.find((x) => x.id === id);
+  const snapshot = found ? { ...found } : null;
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/capture/notes/${id}`, { method: "DELETE" });
+    if (snapshot) {
+      pushUndoRecord({ kind: "note", item: snapshot, label: snapshot.title });
+    }
+    await loadNotes();
+    showBanner(`Đã xóa ghi chú "${snapshot?.title || ""}" • Nhấn Ctrl+Z để khôi phục.`);
+  });
 };
 
 function setupNotesHandlers() {
@@ -1742,6 +2028,44 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupQAHandlers();
   setupGeminiHandlers();
   setupNotesHandlers();
+
+  document.getElementById("btn-confirm-delete-yes").addEventListener("click", async () => {
+    const fn = state.pendingDeleteFn;
+    closeDeletePopover();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    if (fn) {
+      try {
+        await fn();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    }
+  });
+  document.getElementById("btn-confirm-delete-no").addEventListener("click", closeDeletePopover);
+  document.addEventListener("click", (e) => {
+    const pop = document.getElementById("delete-confirm-popover");
+    if (!pop || pop.classList.contains("hidden")) return;
+    if (pop.contains(e.target) || e.target.closest?.("[onclick*='delete'],[onclick*='removeDraft']")) return;
+    closeDeletePopover();
+  });
+  document.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") {
+      closeDeletePopover();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+      const active = document.activeElement;
+      const isEditingText =
+        active &&
+        (active.tagName === "TEXTAREA" ||
+          (active.tagName === "INPUT" && !["button", "submit", "checkbox", "radio", "date", "time"].includes(active.type)));
+      if (isEditingText && active.value) return;
+      if (!state.undoStack.length) return;
+      e.preventDefault();
+      await undoLastDeletion();
+    }
+  });
+
   await checkAuthAndBoot();
 
   window.addEventListener("focus", syncDateIfMidnightPassed);

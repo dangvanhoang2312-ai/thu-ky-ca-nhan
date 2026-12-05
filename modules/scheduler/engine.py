@@ -202,7 +202,7 @@ class SchedulerService:
                 {
                     "event_type": ev_type,
                     "title": res["title"],
-                    "details": f"Trạng thái: {res['status']} • P{res['priority']}",
+                    "details": f"Trạng thái: {res['status']} • Ưu tiên mức {min(4, max(1, int(res['priority'])))}",
                     "log_date": res["target_date"],
                 },
             )

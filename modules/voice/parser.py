@@ -18,6 +18,21 @@ STOPWORDS = {
 }
 
 
+_FILLER_PAT = re.compile(
+    r"(?:(?<![A-Za-zÀ-ỹ0-9_])(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+)(?![A-Za-zÀ-ỹ0-9_])(?:\s*[,.;…]+)?)",
+    re.IGNORECASE,
+)
+
+
+def stitch_hesitation_transcript(text: str) -> str:
+    """Clean pause ellipses/fillers and stitch hesitant speech segments into one smooth sentence."""
+    cleaned = re.sub(r"[…]+|\.{2,}", " ", text or "")
+    cleaned = _FILLER_PAT.sub(" ", cleaned)
+    cleaned = re.sub(r"\s*,\s*(?=,)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:-")
+    return cleaned
+
+
 def strip_accents(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c)).replace("đ", "d").replace("Đ", "D")
@@ -68,11 +83,14 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
             "end_time": end_t,
             "deadline_time": None,
             "duration_minutes": max(15, time_to_minutes(end_t) - time_to_minutes(start_t)),
+            "has_explicit_start": True,
+            "has_explicit_duration": True,
             "cleaned_title": cleaned,
         }
 
     # 2. Duration extraction: "khoảng 45 phút", "2 tiếng", "1.5 giờ"
     duration_minutes = 60
+    has_explicit_duration = False
     dur_pat = re.compile(r"(?:khoảng|tầm)?\s*(\d+(?:[.,]\d+)?)\s*(phút|tiếng|giờ)", re.IGNORECASE)
     # Only treat "X giờ" as duration if not preceded by "trước"/"lúc" and X <= 6 with decimal or "tiếng"/"phút"
     for m_dur in dur_pat.finditer(lower):
@@ -80,16 +98,19 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
         prefix = lower[max(0, m_dur.start() - 10) : m_dur.start()]
         if unit == "phút":
             duration_minutes = max(10, int(float(m_dur.group(1).replace(",", "."))))
+            has_explicit_duration = True
             cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
             break
         elif unit == "tiếng" or ("." in m_dur.group(1) or "," in m_dur.group(1)):
             duration_minutes = max(15, int(float(m_dur.group(1).replace(",", ".")) * 60))
+            has_explicit_duration = True
             cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
             break
         elif "trước" not in prefix and "lúc" not in prefix and "từ" not in prefix:
             val = float(m_dur.group(1).replace(",", "."))
             if val <= 4:
                 duration_minutes = int(val * 60)
+                has_explicit_duration = True
                 cleaned = (cleaned[: m_dur.start()] + " " + cleaned[m_dur.end() :]).strip()
                 break
 
@@ -111,6 +132,8 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
             "end_time": None,
             "deadline_time": dl_time,
             "duration_minutes": duration_minutes,
+            "has_explicit_start": False,
+            "has_explicit_duration": has_explicit_duration,
             "cleaned_title": cleaned,
         }
 
@@ -133,6 +156,8 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
             "end_time": end_t,
             "deadline_time": None,
             "duration_minutes": duration_minutes,
+            "has_explicit_start": True,
+            "has_explicit_duration": has_explicit_duration,
             "cleaned_title": cleaned,
         }
 
@@ -154,6 +179,8 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
         "deadline_time": None,
         "period_window": period_window,
         "duration_minutes": duration_minutes,
+        "has_explicit_start": False,
+        "has_explicit_duration": has_explicit_duration,
         "cleaned_title": cleaned,
     }
 
@@ -209,8 +236,9 @@ class VoicePlannerService:
                             {"inlineData": {"mimeType": mime_type, "data": b64_data}},
                             {
                                 "text": (
-                                    "Nghe chính xác đoạn ghi âm tiếng Việt này và chuyển thành văn bản tiếng Việt thuần túy. "
-                                    "Chỉ trả về đúng câu nói nguyên văn, không thêm bình luận hay dấu ngoặc kép."
+                                    "Nghe chính xác đoạn ghi âm tiếng Việt này và chuyển thành một câu văn bản tiếng Việt hoàn chỉnh, mạch lạc. "
+                                    "Nếu người nói bị ngắt quãng, im lặng giữa chừng hoặc ngập ngừng ('ừm', 'ờ', 'à'), hãy tự động nối các mảnh câu lại cho liền mạch và bỏ tiếng ngập ngừng. "
+                                    "Chỉ trả về đúng câu nói đã nối hoàn chỉnh, không thêm bình luận hay dấu ngoặc kép."
                                 )
                             },
                         ],
@@ -231,7 +259,7 @@ class VoicePlannerService:
             transcript = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
             if not transcript:
                 raise RuntimeError("Không nghe rõ nội dung giọng nói.")
-            return transcript
+            return stitch_hesitation_transcript(transcript) or transcript
         finally:
             # Wipe in-memory audio buffers immediately after transcription
             b64_data = ""
@@ -269,15 +297,30 @@ class VoicePlannerService:
 
     def _split_clauses(self, transcript: str) -> list[str]:
         parts = re.split(r"[,;\n]+|\b(?:rồi|sau đó|tiếp theo)\b", transcript, flags=re.IGNORECASE)
-        clauses: list[str] = []
+        raw_clauses: list[str] = []
         for p in parts:
             # Also split "và" if both sides look like separate tasks with verbs/times
             subparts = re.split(r"\bvà\b", p, flags=re.IGNORECASE)
             if len(subparts) > 1 and all(len(s.strip().split()) >= 2 for s in subparts):
-                clauses.extend(s.strip() for s in subparts if s.strip())
+                raw_clauses.extend(s.strip() for s in subparts if s.strip())
             elif p.strip():
-                clauses.append(p.strip())
-        return [c for c in clauses if len(c) >= 2]
+                raw_clauses.append(p.strip())
+
+        # Merge dangling time/hesitation-only fragments onto the next clause so pauses don't break intent
+        merged: list[str] = []
+        pending_prefix = ""
+        for chunk in raw_clauses:
+            candidate = f"{pending_prefix} {chunk}".strip() if pending_prefix else chunk
+            info = _extract_time_constraints(candidate)
+            cleaned_title = _clean_task_title(info["cleaned_title"])
+            if not cleaned_title:
+                pending_prefix = candidate
+                continue
+            merged.append(candidate)
+            pending_prefix = ""
+        if pending_prefix and merged:
+            merged[-1] = f"{merged[-1]} {pending_prefix}".strip()
+        return [c for c in merged if len(c) >= 2]
 
     def plan_from_transcript(
         self,
@@ -286,9 +329,9 @@ class VoicePlannerService:
         now_dt: datetime | None = None,
     ) -> dict[str, Any]:
         """Parse Vietnamese speech transcript, align with Current Goals, detect conflicts & allocate slots."""
-        cleaned_transcript = transcript.strip()
+        cleaned_transcript = stitch_hesitation_transcript(transcript)
         if not cleaned_transcript:
-            return {"error": "Nội dung giọng nói đang trống.", "proposed_items": [], "conflicts": []}
+            return {"error": "Nội dung giọng nói đang trống.", "proposed_items": [], "conflicts": [], "clarification_questions": []}
 
         now = now_dt or datetime.now()
         resolved_date = self._detect_target_date(cleaned_transcript, target_date)
@@ -314,6 +357,7 @@ class VoicePlannerService:
         clauses = self._split_clauses(cleaned_transcript)
         proposed_items: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
+        clarification_questions: list[dict[str, Any]] = []
         allocated_busy = list(existing_busy)
 
         for idx, clause in enumerate(clauses):
@@ -388,6 +432,45 @@ class VoicePlannerService:
                     assigned_end = minutes_to_time(e_min)
                     allocated_busy.append((s_min, e_min, title))
 
+            missing_start = not bool(info.get("has_explicit_start"))
+            missing_duration = not bool(info.get("has_explicit_duration"))
+            if missing_start and missing_duration:
+                clarification_questions.append(
+                    {
+                        "temp_id": idx + 1,
+                        "title": title,
+                        "missing_start": True,
+                        "missing_duration": True,
+                        "suggested_start": assigned_start or "",
+                        "suggested_duration": duration,
+                        "question": f"Với việc '{title}', bạn muốn bắt đầu lúc mấy giờ và dự kiến làm trong bao lâu?",
+                    }
+                )
+            elif missing_start:
+                clarification_questions.append(
+                    {
+                        "temp_id": idx + 1,
+                        "title": title,
+                        "missing_start": True,
+                        "missing_duration": False,
+                        "suggested_start": assigned_start or "",
+                        "suggested_duration": duration,
+                        "question": f"Với việc '{title}' (khoảng {duration} phút), bạn dự định bắt đầu lúc mấy giờ?",
+                    }
+                )
+            elif missing_duration:
+                clarification_questions.append(
+                    {
+                        "temp_id": idx + 1,
+                        "title": title,
+                        "missing_start": False,
+                        "missing_duration": True,
+                        "suggested_start": assigned_start or info.get("deadline_time") or "",
+                        "suggested_duration": duration,
+                        "question": f"Với việc '{title}' (lúc {assigned_start or info.get('deadline_time')}), bạn dự kiến thực hiện trong khoảng bao nhiêu phút?",
+                    }
+                )
+
             proposed_items.append(
                 {
                     "temp_id": idx + 1,
@@ -397,12 +480,14 @@ class VoicePlannerService:
                     "end_time": assigned_end,
                     "duration_minutes": duration,
                     "item_type": item_type,
-                    "priority": priority,
+                    "priority": min(4, max(1, priority)),
                     "goal_id": matched_goal["id"] if matched_goal else None,
                     "goal_title": matched_goal["title"] if matched_goal else None,
                     "notes": " | ".join(note_parts),
                     "mode": info["mode"],
                     "deadline_time": info.get("deadline_time"),
+                    "has_explicit_start": not missing_start,
+                    "has_explicit_duration": not missing_duration,
                 }
             )
 
@@ -434,6 +519,8 @@ class VoicePlannerService:
                 key=lambda x: (x["start_time"] or "99:99", -x["priority"]),
             ),
             "conflicts": conflicts,
+            "clarification_questions": clarification_questions,
+            "needs_clarification": bool(clarification_questions),
             "remaining_free_slots": free_suggestions,
         }
 
