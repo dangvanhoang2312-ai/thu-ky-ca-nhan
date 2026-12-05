@@ -400,9 +400,14 @@ function closeSettingsModal() { document.getElementById("settings-modal").classL
 function openSummaryModal() { document.getElementById("summary-modal").classList.remove("hidden"); }
 function closeSummaryModal() { document.getElementById("summary-modal").classList.add("hidden"); }
 
-function switchRightPane(paneName) {
-  document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.pane === paneName));
-  document.querySelectorAll(".right-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${paneName}`));
+function switchMainTab(tabName) {
+  document.querySelectorAll("[data-main-tab]").forEach((b) => b.classList.toggle("active", b.dataset.mainTab === tabName));
+  document.querySelectorAll("[data-tab-panel]").forEach((p) => p.classList.toggle("active", p.dataset.tabPanel === tabName));
+  if (tabName === "analytics") loadTimeAnalytics();
+}
+
+function switchRightPane(_paneName) {
+  switchMainTab("ai");
 }
 
 /* ==================== AUTH / PIN ==================== */
@@ -475,6 +480,10 @@ function setupModalsAndAuth() {
   document.getElementById("btn-open-settings").addEventListener("click", openSettingsModal);
   document.getElementById("close-settings-modal").addEventListener("click", closeSettingsModal);
   document.getElementById("close-summary-modal").addEventListener("click", closeSummaryModal);
+
+  document.querySelectorAll("[data-main-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchMainTab(btn.dataset.mainTab));
+  });
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchRightPane(btn.dataset.pane));

@@ -1,0 +1,28 @@
+# Project Rules — Thư ký của Hoàng (Local-Only Personal Assistant)
+
+## 1. An toàn cục bộ & Quyền riêng tư
+- **100% Local-Only:** Server FastAPI chỉ được phép bind `127.0.0.1` (`ALLOWED_HOST`), tuyệt đối không mở `0.0.0.0` hay cổng mạng bên ngoài.
+- **Không lưu file âm thanh/ảnh gốc xuống ổ cứng:**
+  - Âm thanh micro chỉ xử lý thuần trên **RAM** (`/api/voice/transcribe-ram`), giải phóng bộ nhớ ngay sau khi chuyển văn bản; chỉ lưu văn bản đã bóc tách.
+  - Ảnh dán (`Ctrl+V`) xử lý trên RAM / xóa file tạm ngay lập tức sau khi trích xuất nội dung; tuyệt đối không giữ file ảnh gốc lâu dài trên đĩa.
+
+## 2. Bảo vệ dữ liệu & Khóa bảo mật
+- **Tuyệt đối không xóa hoặc làm hỏng:**
+  - Cơ sở dữ liệu SQLite cục bộ: `data/assistant.db`
+  - Kho ghi chú cô đặc (`notes`) và nhật ký tiến trình (`activity_logs`, `daily_summaries`)
+  - File cấu hình khóa API: `data/gemini_secret.json`
+- Khi chạy kiểm thử hoặc probe server thực tế, luôn dùng DB tạm qua biến môi trường `LPA_DB_PATH` (ví dụ trong `%TEMP%`) để không chạm vào dữ liệu thật của người dùng.
+
+## 3. Quy chuẩn Giao diện (UI/UX)
+- **Ngôn ngữ & Bố cục:** Giao diện tiếng Việt tối giản, bố cục **1 cột duy nhất** chia **3 tab chính**:
+  1. `Lịch trình` (mặc định)
+  2. `Hiệu suất & Thời gian`
+  3. `Phản hồi AI`
+- **Thanh cuộn & Không gian thoáng:** Ẩn toàn bộ thanh cuộn màu trắng thô (`scrollbar-width: none` / `::-webkit-scrollbar` 0px) trên mọi cột và danh sách, vẫn giữ khả năng cuộn bằng con lăn chuột. Không nhồi nhét widget phụ vào khoảng trống tự nhiên.
+- **Định dạng ngày giờ & Năm:** Ẩn số năm thừa trên giao diện ngày/tuần/tháng và cột `Phản hồi AI` (`DD/MM • HH:MM`); chỉ hiển thị thông tin năm gọn gàng trong bộ chọn `Hôm nay / Tuần này / Tháng này / Năm này`.
+- **4 mức ưu tiên dạng chữ:** Luôn dùng `Ưu tiên mức 1` đến `Ưu tiên mức 4` (tuyệt đối không dùng nhãn `P1..P5`).
+- **Hoàn tác toàn diện (`Ctrl + Z`):** Mọi thao tác người dùng (`+30p`, `+60p`, `+90p`, lưu giờ ngủ, tick hoàn thành, chỉnh trên trục `00:00 – 24:00`, thêm/sửa/dời/xóa việc, mục tiêu) phải đẩy vào Undo stack để nhấn `Ctrl + Z` là khôi phục ngay.
+
+## 4. Quy trình Kỹ thuật Bắt buộc
+- **Luôn đọc `ARCHITECTURE.md` trước khi sửa code** để nắm đúng cấu trúc module, endpoint và schema.
+- **Cập nhật lại `ARCHITECTURE.md` ngay sau khi hoàn tất nâng cấp**, kèm bổ sung test case và chạy pass `pytest` trước khi bàn giao.

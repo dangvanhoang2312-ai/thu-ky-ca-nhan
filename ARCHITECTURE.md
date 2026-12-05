@@ -20,6 +20,9 @@
 
 ```text
 local-personal-assistant/
+├── .agent/
+│   ├── rules/project-rules.md  # Quy chuẩn bảo mật cục bộ, UI 1 cột 3 tab, ẩn scrollbar & Ctrl+Z
+│   └── workflows/update.md     # Workflow /update 4 bước (Commit trước -> Sửa -> Kiểm thử -> Cập nhật ARCHITECTURE & Commit)
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
 ├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
 ├── ThuKyCuaHoang.lnk           # Shortcut Windows "Thư ký của Hoàng" gắn icon assets/icon.ico
@@ -71,7 +74,7 @@ local-personal-assistant/
 │       ├── toast.py            # Gửi thông báo Windows Toast (winotify / PowerShell fallback)
 │       ├── tray.py             # Biểu tượng System Tray (pystray) với menu nhanh
 │       └── service.py          # Vòng lặp nền kiểm tra lịch sắp tới & khoảng trống để nhắc việc
-├── web/                        # Giao diện Dashboard thuần cục bộ (HTML/CSS/Vanilla JS)
+├── web/                        # Giao diện Dashboard thuần cục bộ 1 cột chia 3 Tab (Lịch trình | Hiệu suất & Thời gian | Phản hồi AI)
 │   ├── index.html
 │   ├── styles.css
 │   └── app.js
@@ -243,8 +246,11 @@ class BaseModule(ABC):
 ```
 
 - `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/lock`, `POST /api/auth/disable`: Bảo mật mã PIN cục bộ (`boot_nonce` xoay vòng mỗi lần khởi động app; cấp session qua `HttpOnly` cookie lẫn `X-Session-Token` RAM cho WebView2; ẩn `#app-shell` cho tới khi mở khóa).
-- `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** (`request.body()` -> xóa bộ nhớ ngay sau khi chuyển văn bản, tuyệt đối không lưu file audio xuống ổ cứng), đối chiếu ngày giờ hệ thống hiện tại (sáng/trưa/chiều/tối hôm nay) để tự động xếp lịch.
-- `GET/POST /api/capture/*`: Chụp vùng / đọc ảnh `Ctrl+V` trên bộ nhớ, lưu kho ghi chú.
+- `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** (`request.body()` -> xóa bộ nhớ ngay sau khi chuyển văn bản, tuyệt đối không lưu file audio xuống ổ cứng), đối chiếu ngày giờ hệ thống hiện tại (sáng/trưa/chiều/tối hôm nay) để tự động xếp đúng 1 đầu việc duy nhất mỗi lượt nói.
+- `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`: Trả lịch trình sắp xếp tăng dần liên tục từ `00:00`, hỗ trợ xem Theo ngày / Tuần / Tháng / Năm.
+- `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`: Cập nhật phân bổ 8-8-8, chỉnh trực tiếp khung ngủ/học trên `Trục 00:00 – 24:00`, hỗ trợ `Ctrl + Z` hoàn tác toàn diện.
+- `GET/POST /api/capture/*`: Đọc ảnh `Ctrl+V` trên bộ nhớ, lưu kho ghi chú cô đặc & xóa ảnh tạm ngay lập tức.
+- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`):** Tab `Lịch trình` (mặc định), Tab `Hiệu suất & Thời gian` (biểu đồ tròn 24h theo chiều kim đồng hồ từ 12h + trục `00:00 – 24:00` tương tác trực tiếp), Tab `Phản hồi AI` (ẩn số năm thừa, ẩn thanh cuộn trắng thô). Sinh nhật Thư ký cố định tại `core.config.app_birthday` (`05/12/2026`).
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).

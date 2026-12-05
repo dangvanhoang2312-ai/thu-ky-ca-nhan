@@ -1289,3 +1289,29 @@ def test_universal_ctrl_z_interactive_ruler_chronological_order_year_scope_and_c
     assert 'rec.kind === "sleep_hours"' in app_js
     assert 'rec.kind === "schedule_patch"' in app_js
     assert 'rec.kind === "schedule_created"' in app_js
+
+
+def test_single_column_three_main_tabs_and_project_agent_rules_workflow(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    html = client.get("/").text
+    assert 'id="main-view-tabs"' in html
+    assert 'data-main-tab="schedule"' in html
+    assert 'data-main-tab="analytics"' in html
+    assert 'data-main-tab="ai"' in html
+    assert 'data-tab-panel="schedule"' in html
+    assert 'data-tab-panel="analytics"' in html
+    assert 'data-tab-panel="ai"' in html
+
+    root_dir = Path(__file__).resolve().parent.parent
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+    assert ".main-nav-tabs" in styles_css
+    assert ".main-tab-pane.active" in styles_css
+    assert "switchMainTab" in app_js
+
+    rules_file = root_dir / ".agent" / "rules" / "project-rules.md"
+    wf_file = root_dir / ".agent" / "workflows" / "update.md"
+    arch_file = root_dir / "ARCHITECTURE.md"
+    assert rules_file.exists() and "127.0.0.1" in rules_file.read_text(encoding="utf-8")
+    assert wf_file.exists() and "ARCHITECTURE.md" in wf_file.read_text(encoding="utf-8")
+    assert "Phản hồi AI" in arch_file.read_text(encoding="utf-8")
