@@ -55,6 +55,15 @@ def routine_applies_to_date(days_of_week: str, target_d: date) -> bool:
     return bool(tokens & DAY_ALIASES[wd])
 
 
+class FixedConflictError(ValueError):
+    """Raised when a schedule item overlaps a protected fixed routine or sleep window."""
+
+    def __init__(self, message: str, conflict: dict[str, Any], suggested_slot: dict[str, str] | None = None) -> None:
+        super().__init__(message)
+        self.conflict = conflict
+        self.suggested_slot = suggested_slot
+
+
 class SchedulerService:
     """Builds daily schedules, detects conflicts, and optimizes free time strictly from current goals."""
 
@@ -72,6 +81,94 @@ class SchedulerService:
         if self.ctx:
             self.ctx.emit_event("schedule_updated", None)
 
+    def _protected_intervals_for_date(self, target_date: str, exclude_item_id: int | None = None) -> list[tuple[int, int, str]]:
+        """Return fixed routines, fixed classes, and sleep intervals that regular tasks must not overlap."""
+        target_d = date.fromisoformat(target_date)
+        goals_ctx = self._get_goals_context()
+        routines = goals_ctx.get("fixed_routines", [])
+        protected: list[tuple[int, int, str]] = []
+        has_sleep_routine = False
+
+        for r in routines:
+            if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
+                continue
+            low_t = (r.get("title") or "").lower()
+            if "ngủ" in low_t or "sleep" in low_t or r.get("category") == "sleep":
+                has_sleep_routine = True
+            for b in self._expand_routines_for_date(target_d, [r]):
+                protected.append((b["start_min"], b["end_min"], b["title"]))
+
+        with self.db.session() as conn:
+            morning = conn.execute(
+                "SELECT sleep_time, wake_time, sleep_minutes FROM daily_morning_logs WHERE log_date = ?",
+                (target_date,),
+            ).fetchone()
+
+        if morning and morning["sleep_time"] and morning["wake_time"] and int(morning["sleep_minutes"] or 0) > 0:
+            ms = time_to_minutes(morning["sleep_time"])
+            me = time_to_minutes(morning["wake_time"])
+            if me > ms:
+                protected.append((ms, me, "Giờ ngủ cố định"))
+            elif me < ms:
+                protected.append((0, me, "Giờ ngủ cố định"))
+                protected.append((ms, 1440, "Giờ ngủ cố định"))
+        elif not has_sleep_routine and morning is None:
+            # Default 8-8-8 sleep protection (00:00 - 08:00)
+            protected.append((0, 480, "Giờ ngủ cố định (00:00 – 08:00)"))
+
+        return protected
+
+    def suggest_valid_free_slot(self, target_date: str, duration_minutes: int, exclude_item_id: int | None = None) -> dict[str, str] | None:
+        """Find the nearest valid non-overlapping free window on target_date."""
+        protected = self._protected_intervals_for_date(target_date, exclude_item_id=exclude_item_id)
+        existing_items = self.list_items(target_date=target_date, include_done=False)
+        busy: list[dict[str, Any]] = [{"start_min": s, "end_min": e, "status": "fixed"} for s, e, _ in protected]
+        for it in existing_items:
+            if exclude_item_id is not None and it["id"] == exclude_item_id:
+                continue
+            if it.get("start_time"):
+                s_m = time_to_minutes(it["start_time"])
+                e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + int(it.get("duration_minutes") or 60))
+                busy.append({"start_min": s_m, "end_min": e_m, "status": it["status"]})
+
+        dur = max(15, int(duration_minutes or 60))
+        slots = self.compute_free_slots(busy, day_start_min=360, day_end_min=1410, min_slot_minutes=dur)
+        if not slots:
+            slots = self.compute_free_slots(busy, day_start_min=0, day_end_min=1440, min_slot_minutes=dur)
+        if not slots:
+            return None
+        fs, _fe = slots[0]
+        return {"start_time": minutes_to_time(fs), "end_time": minutes_to_time(min(1440, fs + dur))}
+
+    def check_fixed_conflict(
+        self,
+        target_date: str,
+        start_time: str | None,
+        end_time: str | None,
+        duration_minutes: int = 60,
+        item_type: str = "task",
+        exclude_item_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Check whether [start_time, end_time) overlaps any protected fixed routine or sleep window."""
+        if not start_time or item_type in ("fixed_class", "fixed_routine"):
+            return None
+        s_min = time_to_minutes(start_time)
+        e_min = time_to_minutes(end_time) if end_time else min(1440, s_min + max(5, int(duration_minutes or 60)))
+        if e_min <= s_min:
+            e_min = min(1440, s_min + max(5, int(duration_minutes or 60)))
+        protected = self._protected_intervals_for_date(target_date, exclude_item_id=exclude_item_id)
+        for ps, pe, ptitle in protected:
+            if max(s_min, ps) < min(e_min, pe):
+                sug = self.suggest_valid_free_slot(target_date, e_min - s_min, exclude_item_id=exclude_item_id)
+                sug_txt = f" Gợi ý khung trống: {sug['start_time']}–{sug['end_time']}." if sug else ""
+                return {
+                    "with_task": ptitle,
+                    "window": f"{minutes_to_time(ps)}–{minutes_to_time(pe)}",
+                    "message": f"Khung giờ {start_time}–{minutes_to_time(e_min)} bị trùng với '{ptitle}' ({minutes_to_time(ps)}–{minutes_to_time(pe)}).{sug_txt}",
+                    "suggested_slot": sug,
+                }
+        return None
+
     def add_item(
         self,
         title: str,
@@ -86,14 +183,26 @@ class SchedulerService:
         location: str = "",
         notes: str = "",
         skip_if_duplicate: bool = True,
+        enforce_fixed_conflict: bool = True,
     ) -> dict[str, Any]:
-        """Insert a schedule item, guarding against duplicates via fingerprint."""
+        """Insert a schedule item, guarding against duplicates and fixed/sleep overlaps."""
         now = utc_now_iso()
         if start_time and not end_time:
             end_min = min(1440, time_to_minutes(start_time) + max(5, duration_minutes))
             end_time = minutes_to_time(end_min)
         elif start_time and end_time:
             duration_minutes = max(5, time_to_minutes(end_time) - time_to_minutes(start_time))
+
+        if enforce_fixed_conflict and start_time:
+            c_info = self.check_fixed_conflict(
+                target_date=target_date,
+                start_time=start_time,
+                end_time=end_time,
+                duration_minutes=duration_minutes,
+                item_type=item_type,
+            )
+            if c_info:
+                raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
         fp = make_fingerprint(title, target_date, start_time)
 
@@ -234,6 +343,30 @@ class SchedulerService:
             with self.db.session() as conn:
                 row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (item_id,)).fetchone()
                 return dict(row) if row else None
+
+        with self.db.session() as conn:
+            existing_row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (item_id,)).fetchone()
+            if not existing_row:
+                return None
+            existing_d = dict(existing_row)
+
+        if any(k in fields for k in ("start_time", "end_time", "target_date")):
+            eff_date = str(fields.get("target_date") or existing_d["target_date"])
+            eff_start = fields.get("start_time", existing_d.get("start_time"))
+            eff_end = fields.get("end_time", existing_d.get("end_time"))
+            eff_dur = int(fields.get("duration_minutes") or existing_d.get("duration_minutes") or 60)
+            eff_type = str(fields.get("item_type") or existing_d.get("item_type") or "task")
+            if eff_start:
+                c_info = self.check_fixed_conflict(
+                    target_date=eff_date,
+                    start_time=eff_start,
+                    end_time=eff_end,
+                    duration_minutes=eff_dur,
+                    item_type=eff_type,
+                    exclude_item_id=item_id,
+                )
+                if c_info:
+                    raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
         fields["updated_at"] = utc_now_iso()
         set_clause = ", ".join(f"{k} = ?" for k in fields)
@@ -421,17 +554,6 @@ class SchedulerService:
                 "priority": int(picked.get("priority", 3)),
                 "source": "free_time_activity",
             }
-
-        if goals:
-            picked_goal = goals[rotation_idx % len(goals)]
-            return {
-                "title": f"Dành {min(slot_minutes, 45)} phút cho mục tiêu: {picked_goal['title']}",
-                "goal_id": picked_goal["id"],
-                "goal_title": picked_goal["title"],
-                "est_minutes": min(slot_minutes, 45),
-                "priority": int(picked_goal.get("priority", 3)),
-                "source": "current_goal",
-            }
         return None
 
     def build_daily_timeline(
@@ -505,7 +627,7 @@ class SchedulerService:
                 }
             )
 
-        timeline = sorted(timed_blocks + optimized_free_blocks, key=lambda b: (b["start_min"], b["end_min"]))
+        timeline = sorted(timed_blocks, key=lambda b: (b["start_min"], b["end_min"]))
         next_action = self._compute_next_action(
             target_date_str=target_date_str,
             now=now,

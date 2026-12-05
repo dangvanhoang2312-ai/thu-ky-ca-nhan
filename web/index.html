@@ -365,20 +365,42 @@
         </div>
       </aside>
 
-      <!-- TAB 1 (DEFAULT): Schedule, Goals & Timeline -->
+      <!-- TAB 1 (DEFAULT): Schedule, Weekly Goals & Timeline -->
       <section class="col-left main-tab-pane active" data-tab-panel="schedule">
-        <!-- Next Action Hero Card -->
-        <div class="next-action-card" id="next-action-card">
-          <div class="na-content">
-            <div class="na-eyebrow icon-heading">
-              <svg class="ico" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              <span>VIỆC CẦN LÀM NGAY BÂY GIỜ</span>
+        <div class="schedule-top-split">
+          <!-- Next Action Hero Card (Left 50%) -->
+          <div class="next-action-card" id="next-action-card">
+            <div class="na-content">
+              <div class="na-eyebrow icon-heading">
+                <svg class="ico" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>VIỆC CẦN LÀM NGAY BÂY GIỜ</span>
+              </div>
+              <h2 id="na-title">Đang tải...</h2>
+              <p id="na-reason" class="muted"></p>
+              <div id="na-meta" class="na-meta"></div>
             </div>
-            <h2 id="na-title">Đang tải...</h2>
-            <p id="na-reason" class="muted"></p>
-            <div id="na-meta" class="na-meta"></div>
+            <div id="na-actions"></div>
           </div>
-          <div id="na-actions"></div>
+
+          <!-- Weekly Goals Card with Manual Minutes Allocation (Right 50%) -->
+          <div class="weekly-goals-card" id="weekly-goals-card">
+            <div class="section-row">
+              <span class="na-eyebrow icon-heading">
+                <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+                <span>MỤC TIÊU TRONG TUẦN</span>
+              </span>
+              <span id="wg-count" class="muted-xs">0 mục tiêu</span>
+            </div>
+            <form id="weekly-goal-form" class="wg-form">
+              <input type="text" id="wg-title" placeholder="+ Mục tiêu tuần..." required />
+              <div class="wg-mins-wrap" title="Số phút dự kiến do bạn tự chọn">
+                <input type="number" id="wg-minutes" value="60" min="5" max="1440" step="5" />
+                <span class="muted-xs">p</span>
+              </div>
+              <button type="submit" class="btn btn-secondary btn-sm">+</button>
+            </form>
+            <div id="weekly-goals-card-list" class="wg-list"></div>
+          </div>
         </div>
 
         <!-- Conflicts Banner -->
@@ -500,9 +522,15 @@
               <span id="kr-engine-badge" class="badge badge-info">Gemini</span>
             </div>
             <div class="kr-compose">
-              <textarea id="knowledge-review-input" rows="3" placeholder="Nhập hoặc dán nội dung vừa học hôm nay để Gemini chắt lọc thành ý cốt lõi gọn nhẹ..."></textarea>
+              <div class="kr-input-row">
+                <textarea id="knowledge-review-input" rows="3" placeholder="Nhập hoặc bấm Mic nói nội dung vừa học hôm nay để Gemini chắt lọc 5W1H + 3 ý..."></textarea>
+                <button type="button" id="btn-kr-mic" class="btn btn-secondary btn-ico kr-mic-btn" title="Nói kiến thức vừa học (xử lý trên RAM)">
+                  <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  <span>Mic</span>
+                </button>
+              </div>
               <div class="row-actions" style="justify-content:space-between;margin-top:0;">
-                <span class="muted-xs">Tự động cô đặc &amp; lưu vào hồ sơ SQLite</span>
+                <span class="muted-xs">Chắt lọc 3 ý (5W1H • Ứng dụng • Cần xem lại)</span>
                 <button type="button" id="btn-generate-knowledge" class="btn btn-primary btn-sm">Chắt lọc &amp; Lưu</button>
               </div>
             </div>

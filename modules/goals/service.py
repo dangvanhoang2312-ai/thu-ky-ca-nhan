@@ -183,16 +183,17 @@ class GoalsService:
         return self.get_current_context()
 
     # Individual CRUD helpers
-    def add_goal(self, title: str, description: str = "", priority: int = 3, keywords: str = "", scope: str = "day") -> dict[str, Any]:
+    def add_goal(self, title: str, description: str = "", priority: int = 3, keywords: str = "", scope: str = "day", est_minutes: int = 60) -> dict[str, Any]:
         now = utc_now_iso()
         norm_scope = scope if scope in ("day", "week", "month", "year") else "day"
+        norm_est = max(5, min(1440, int(est_minutes or 60)))
         with self.db.session() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO goals(title, description, priority, keywords, scope, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO goals(title, description, priority, keywords, scope, est_minutes, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (title.strip(), description.strip(), priority, keywords.strip(), norm_scope, now, now),
+                (title.strip(), description.strip(), priority, keywords.strip(), norm_scope, norm_est, now, now),
             )
             row = conn.execute("SELECT * FROM goals WHERE id = ?", (cur.lastrowid,)).fetchone()
         self.db.set_setting("onboarding_completed", "1")
@@ -200,7 +201,7 @@ class GoalsService:
         return dict(row)
 
     def update_goal(self, goal_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
-        allowed = {"title", "priority", "scope", "description"}
+        allowed = {"title", "priority", "scope", "description", "est_minutes"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
         if "scope" in fields and fields["scope"] not in ("day", "week", "month", "year"):
             fields.pop("scope")

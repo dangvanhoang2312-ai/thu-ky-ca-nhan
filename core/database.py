@@ -227,6 +227,8 @@ class DatabaseManager:
             goal_cols = {r["name"] for r in conn.execute("PRAGMA table_info(goals)").fetchall()}
             if "scope" not in goal_cols:
                 conn.execute("ALTER TABLE goals ADD COLUMN scope TEXT NOT NULL DEFAULT 'day'")
+            if "est_minutes" not in goal_cols:
+                conn.execute("ALTER TABLE goals ADD COLUMN est_minutes INTEGER NOT NULL DEFAULT 60")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Fetch a single setting value by key."""

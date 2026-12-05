@@ -1362,7 +1362,7 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     )
     assert kr["ok"] is True
     assert kr["source_engine"].startswith("gemini:")
-    assert len(kr["core_points"]) == 2
+    assert len(kr["core_points"]) == 3
 
     fetched_kr = client.get("/api/journal/knowledge-review?target_date=2026-12-05").json()
     assert fetched_kr["core_points"] == kr["core_points"]
@@ -1384,13 +1384,14 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     client.patch(f"/api/scheduler/items/{t_res['id']}", json={"status": "done"})
     client.post("/api/journal/summary", json={"target_date": "2026-12-05"})
     summary = client.get("/api/journal/summaries/2026-12-05").json()
-    assert len(summary["details"]["knowledge_review"]["core_points"]) == 2
+    assert len(summary["details"]["knowledge_review"]["core_points"]) == 3
     assert "Kiến thức cốt lõi" in summary["summary_text"]
+    assert "ai_commentary" in summary["details"]
     assert summary["total_completed_minutes"] == 90
 
     prog = client.get("/api/journal/progress?target_date=2026-12-05").json()
     assert len(prog["rows"]) >= 1
-    assert prog["rows"][0]["knowledge_count"] == 2
+    assert prog["rows"][0]["knowledge_count"] == 3
     assert prog["week_summary"]["total_minutes"] >= 90
 
     # 3. Verify silent shortcuts script + VBS launcher + UI updates
@@ -1419,3 +1420,85 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     assert "jumpToMonth" in app_js
     assert "jumpToDay" in app_js
     assert "progressTableHtml" in app_js
+
+
+def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1h_commentary(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    journal_svc = ctx.get_service("journal")
+
+    # 1. Fixed/Sleep conflict guard: default sleep 00:00-08:00 blocks task at 02:00-03:00 with HTTP 409 + suggested slot
+    blocked = client.post(
+        "/api/scheduler/items",
+        json={"title": "Làm bài lúc nửa đêm", "target_date": "2026-12-06", "start_time": "02:00", "end_time": "03:00", "item_type": "task"},
+    )
+    assert blocked.status_code == 409
+    detail = blocked.json()["detail"]
+    assert "trùng" in detail["message"].lower()
+    assert detail["suggested_slot"] and detail["suggested_slot"]["start_time"] >= "08:00"
+
+    # Voice apply also blocks overlapping fixed routine & suggests free slot cleanly
+    client.post(
+        "/api/goals/routines",
+        json={"title": "Ngủ cố định", "start_time": "00:00", "end_time": "08:00", "days_of_week": "daily"},
+    )
+    voice_blocked = client.post(
+        "/api/voice/apply",
+        json={"items": [{"title": "Đọc sách khuya", "target_date": "2026-12-06", "start_time": "01:00", "end_time": "02:00", "duration_minutes": 60}]},
+    ).json()
+    assert voice_blocked["saved_count"] == 0
+    assert len(voice_blocked["blocked_conflicts"]) == 1
+    assert voice_blocked["blocked_conflicts"][0]["suggested_slot"] is not None
+
+    # 2. Purple toggle ("fixed_class") + zero synthetic "Dành 45 phút cho mục tiêu" filler in daily timeline
+    wg = client.post(
+        "/api/goals/items",
+        json={"title": "Ôn tập Chương 3 Hàng hải", "priority": 4, "scope": "week", "est_minutes": 90},
+    )
+    assert wg.status_code == 200
+    assert wg.json()["est_minutes"] == 90
+
+    tl = client.get("/api/scheduler/timeline?target_date=2026-12-06").json()
+    assert all("Dành " not in b["title"] for b in tl["timeline"])
+    assert all("Dành " not in (f.get("suggestion") or {}).get("title", "") for f in tl["free_slots"])
+
+    task = client.post(
+        "/api/scheduler/items",
+        json={"title": "Lịch học quan trọng", "target_date": "2026-12-06", "start_time": "09:00", "end_time": "10:30", "item_type": "task"},
+    ).json()
+    purple = client.patch(f"/api/scheduler/items/{task['id']}", json={"item_type": "fixed_class"}).json()
+    assert purple["item_type"] == "fixed_class"
+
+    # 3. 3-part 5W1H knowledge review & AI commentary in summary
+    kr = client.post(
+        "/api/journal/knowledge-review",
+        json={
+            "content": "Mô hình 8-8-8 giúp tối ưu 8h ngủ, 8h học/làm, 8h rảnh; Áp dụng vào quản lý đồ án; Cần xem lại công thức tính ma sát.",
+            "target_date": "2026-12-06",
+            "use_gemini": False,
+        },
+    ).json()
+    assert kr["sections"]["core_5w1h"]
+    assert kr["sections"]["application"]
+    assert kr["sections"]["review_points"]
+    assert len(kr["core_points"]) == 3
+
+    sm = journal_svc.generate_daily_summary(target_date="2026-12-06")
+    assert sm["details"]["ai_commentary"]
+    assert "Nhận xét cuối ngày" in sm["summary_text"]
+
+    # 4. Frontend HTML/CSS/JS checks for 50/50 split, square DnD, purple button, and KR mic button
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'class="schedule-top-split"' in index_html
+    assert 'id="weekly-goals-card"' in index_html
+    assert 'id="wg-minutes"' in index_html
+    assert 'id="btn-kr-mic"' in index_html
+    assert "width: 88px;\n  height: 88px;" in styles_css
+    assert ".purple-mark-btn" in styles_css
+    assert "onZigzagDrop" in app_js
+    assert "toggleFixedPurple" in app_js
+    assert "MỤC TIÊU TRONG TUẦN" in index_html
+    assert "Nhận xét cuối ngày" in app_js

@@ -60,6 +60,9 @@ const state = {
   quickEditTarget: null,
   lastAnalytics: null,
   rulerEditingItemId: null,
+  customZigzagOrderByDate: {},
+  zigzagDragIdx: null,
+  pendingConflictRetry: null,
 };
 
 function priorityLabel(p) {
@@ -311,9 +314,59 @@ async function api(path, options = {}) {
     throw new Error("Ứng dụng đang khóa PIN");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `Lỗi HTTP ${res.status}`);
+  if (!res.ok) {
+    const msg = typeof data.detail === "string" ? data.detail : (data.detail?.message || `Lỗi HTTP ${res.status}`);
+    const err = new Error(msg);
+    if (data.detail && typeof data.detail === "object") {
+      err.conflictDetail = data.detail;
+      err.status = res.status;
+    }
+    throw err;
+  }
   return data;
 }
+
+function showConflictWarning(message, suggestedSlot = null, retryConfig = null) {
+  const box = document.getElementById("conflicts-box");
+  if (!box) {
+    showBanner(message, true);
+    return;
+  }
+  state.pendingConflictRetry = retryConfig && suggestedSlot ? { ...retryConfig, suggestedSlot } : null;
+  const btnHtml = suggestedSlot
+    ? ` <button type="button" class="btn btn-secondary btn-sm" onclick="applySuggestedFreeSlot()">Đặt vào khung trống ${esc(suggestedSlot.start_time)}–${esc(suggestedSlot.end_time)}</button>`
+    : "";
+  box.classList.remove("hidden");
+  box.innerHTML = `<span class="icon-heading">${svgIcon("alert", true)} <strong>Trùng khung giờ:</strong></span> ${esc(message)}${btnHtml}`;
+  showBanner(message, true);
+}
+
+window.applySuggestedFreeSlot = async () => {
+  const ctx = state.pendingConflictRetry;
+  if (!ctx || !ctx.suggestedSlot) return;
+  const s = ctx.suggestedSlot;
+  try {
+    let res;
+    if (ctx.method === "PATCH" && ctx.itemId) {
+      res = await api(`/api/scheduler/items/${ctx.itemId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...ctx.payload, start_time: s.start_time, end_time: s.end_time }),
+      });
+    } else {
+      res = await api("/api/scheduler/items", {
+        method: "POST",
+        body: JSON.stringify({ ...ctx.payload, start_time: s.start_time, end_time: s.end_time }),
+      });
+      if (res?.id) pushUndoRecord({ kind: "schedule_created", id: res.id, label: res.title });
+    }
+    state.pendingConflictRetry = null;
+    document.getElementById("conflicts-box")?.classList.add("hidden");
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã xếp vào khung trống ${s.start_time}–${s.end_time}!`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
 
 function setTimelineDateToToday(reload = false) {
   const today = getLocalDateStr();
@@ -576,7 +629,7 @@ function setupModalsAndAuth() {
 async function loadGoalsContext() {
   const ctx = await api("/api/goals/context");
   state.goalsContext = ctx;
-  state.goalsByScope = ctx.goals_by_scope || { day: ctx.goals || [], week: [], month: [] };
+  state.goalsByScope = ctx.goals_by_scope || { day: ctx.goals || [], week: [], month: [], year: [] };
   state.goalsById = {};
   for (const g of ctx.goals || []) state.goalsById[g.id] = g;
   state.draftGoals = ctx.goals.map((g) => ({ ...g }));
@@ -585,8 +638,45 @@ async function loadGoalsContext() {
   document.getElementById("onboarding-pill").classList.toggle("hidden", ctx.onboarding_completed);
   renderGoalsEditor();
   renderDayGoalsStrip();
+  renderWeeklyGoalsCard();
   if (!ctx.onboarding_completed) openGoalsModal();
 }
+
+function renderWeeklyGoalsCard() {
+  const listEl = document.getElementById("weekly-goals-card-list");
+  const countEl = document.getElementById("wg-count");
+  if (!listEl) return;
+  const weekGoals = state.goalsByScope?.week || [];
+  if (countEl) countEl.textContent = `${weekGoals.length} mục tiêu`;
+  if (!weekGoals.length) {
+    listEl.innerHTML = `<div class="muted-xs">Chưa có mục tiêu tuần. Nhập ở trên kèm số phút dự kiến.</div>`;
+    return;
+  }
+  listEl.innerHTML = weekGoals
+    .map((g) => {
+      const est = Number(g.est_minutes || 60);
+      return `
+        <div class="wg-row" data-ctx-type="goal" data-ctx-id="${g.id}">
+          <span class="wg-row-title" title="${esc(g.title)}">${esc(g.title)}</span>
+          <input type="number" class="wg-est-select" min="5" max="1440" step="5" value="${est}" style="width:52px;" title="Số phút dự kiến" onchange="updateWeeklyGoalMinutes(${g.id}, this.value)" />
+          <span class="muted-xs">p</span>
+          <button type="button" class="btn-icon" onclick="deleteGoalItem(${g.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
+        </div>`;
+    })
+    .join("");
+}
+
+window.updateWeeklyGoalMinutes = async (goalId, minsRaw) => {
+  const est = Math.max(5, Math.min(1440, Number(minsRaw) || 60));
+  const prev = Number(state.goalsById[goalId]?.est_minutes || 60);
+  await api(`/api/goals/items/${goalId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ est_minutes: est }),
+  });
+  pushUndoRecord({ kind: "goal_patch", id: goalId, patch: { est_minutes: prev }, label: `Đổi phút mục tiêu tuần` });
+  await loadGoalsContext();
+  showBanner(`Đã lưu dự kiến ${est} phút (Ctrl+Z để hoàn tác)`);
+};
 
 function scopeBadgeLabel(scope) {
   if (scope === "week") return "Tuần";
@@ -1610,8 +1700,19 @@ function renderZigzagRoadmap(blocks) {
   const cnt = document.getElementById("zigzag-count");
   if (!box) return;
 
-  const nodes = (blocks || []).filter((b) => b.item_type !== "free_optimized");
-  if (cnt) cnt.textContent = `${nodes.length} chặng`;
+  // Strictly real daily tasks/routines only (never weekly goals or filler suggestions)
+  let nodes = (blocks || []).filter((b) => b.item_type !== "free_optimized" && !b.goal_scope);
+  const customOrder = state.customZigzagOrderByDate[state.selectedDate];
+  if (Array.isArray(customOrder) && customOrder.length) {
+    const rankMap = new Map(customOrder.map((k, idx) => [String(k), idx]));
+    nodes = [...nodes].sort((a, b) => {
+      const ra = rankMap.has(String(a.id)) ? rankMap.get(String(a.id)) : 9999;
+      const rb = rankMap.has(String(b.id)) ? rankMap.get(String(b.id)) : 9999;
+      return ra - rb;
+    });
+  }
+  state.zigzagNodes = nodes;
+  if (cnt) cnt.textContent = `${nodes.length} ô`;
 
   if (!nodes.length) {
     box.innerHTML = `<div class="empty-state">Chưa có công việc trong ngày để vẽ sơ đồ lộ trình.</div>`;
@@ -1621,7 +1722,7 @@ function renderZigzagRoadmap(blocks) {
   const COLS = 3;
   const rows = [];
   for (let i = 0; i < nodes.length; i += COLS) {
-    rows.push(nodes.slice(i, i + COLS));
+    rows.push(nodes.slice(i, i + COLS).map((node, localIdx) => ({ node, flatIdx: i + localIdx })));
   }
 
   box.innerHTML = rows
@@ -1629,26 +1730,34 @@ function renderZigzagRoadmap(blocks) {
       const isRev = rIdx % 2 === 1;
       const hArrow = isRev ? "←" : "→";
       const cardsHtml = rowItems
-        .map((b, cIdx) => {
+        .map(({ node: b, flatIdx }, cIdx) => {
           const isDone = b.status === "done";
-          const isFixed = b.item_type === "fixed_routine";
+          const isPurple = b.color_group === "fixed" || b.item_type === "fixed_routine" || b.item_type === "fixed_class";
           const isItem = Boolean(b.item_id);
           const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
-          const colorCls = isFixed
+          const colorCls = isPurple
             ? "cg-fixed"
             : (b.color_group === "deadline" ? "cg-deadline" : `prio-${normPrio}`);
           const checkCtrl = isItem
-            ? `<button type="button" class="check-btn ${isDone ? "checked" : ""}" style="width:18px;height:18px;border-radius:5px;" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
+            ? `<button type="button" class="check-btn zigzag-node-check ${isDone ? "checked" : ""}" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
             : "";
           const clickAttr = isItem
             ? `onclick="jumpToTimelineItem(${b.item_id})"`
             : `onclick="switchMainTab('schedule')"`;
           const arrowEl = cIdx < rowItems.length - 1 ? `<span class="zigzag-arrow">${hArrow}</span>` : "";
-          // Keep node clean: ONLY show task title (no hour strings)
           return `
-            <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""}" ${clickAttr} title="${esc(b.title)}">
-              <span class="zigzag-node-title">${esc(b.title)}</span>
+            <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""}"
+                 draggable="true"
+                 data-zz-idx="${flatIdx}"
+                 ondragstart="onZigzagDragStart(event, ${flatIdx})"
+                 ondragover="onZigzagDragOver(event)"
+                 ondragleave="onZigzagDragLeave(event)"
+                 ondrop="onZigzagDrop(event, ${flatIdx})"
+                 ondragend="onZigzagDragEnd(event)"
+                 ${clickAttr}
+                 title="${esc(b.title)} (Kéo-thả để đổi vị trí)">
               ${checkCtrl}
+              <span class="zigzag-node-title">${esc(b.title)}</span>
             </div>
             ${arrowEl}
           `;
@@ -1664,6 +1773,65 @@ function renderZigzagRoadmap(blocks) {
     .join("");
 }
 
+window.onZigzagDragStart = (e, idx) => {
+  state.zigzagDragIdx = idx;
+  e.currentTarget?.classList.add("dragging");
+  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+};
+
+window.onZigzagDragOver = (e) => {
+  e.preventDefault();
+  e.currentTarget?.classList.add("drag-over");
+};
+
+window.onZigzagDragLeave = (e) => {
+  e.currentTarget?.classList.remove("drag-over");
+};
+
+window.onZigzagDragEnd = (e) => {
+  e.currentTarget?.classList.remove("dragging");
+  document.querySelectorAll(".zigzag-node.drag-over").forEach((el) => el.classList.remove("drag-over"));
+};
+
+window.onZigzagDrop = async (e, toIdx) => {
+  e.preventDefault();
+  e.currentTarget?.classList.remove("drag-over");
+  const fromIdx = state.zigzagDragIdx;
+  state.zigzagDragIdx = null;
+  if (fromIdx === null || fromIdx === undefined || fromIdx === toIdx) return;
+  const nodes = [...(state.zigzagNodes || [])];
+  if (!nodes[fromIdx] || !nodes[toIdx]) return;
+
+  const a = nodes[fromIdx];
+  const b = nodes[toIdx];
+  const tmp = nodes[fromIdx];
+  nodes[fromIdx] = nodes[toIdx];
+  nodes[toIdx] = tmp;
+
+  state.customZigzagOrderByDate[state.selectedDate] = nodes.map((n) => String(n.id));
+  renderZigzagRoadmap(state.lastTimelineBlocks || []);
+
+  // If both are actual scheduled non-fixed-routine items, also swap their start/end times via API
+  if (a.item_id && b.item_id && a.start_time && b.start_time) {
+    try {
+      await api(`/api/scheduler/items/${a.item_id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ start_time: b.start_time, end_time: b.end_time }),
+      });
+      await api(`/api/scheduler/items/${b.item_id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ start_time: a.start_time, end_time: a.end_time }),
+      });
+      await loadTimeline();
+      showBanner(`Đã đổi thứ tự "${a.title}" ⇄ "${b.title}"`);
+      return;
+    } catch (_) {
+      // Visual order still swapped cleanly above
+    }
+  }
+  showBanner(`Đã đổi vị trí "${a.title}" ⇄ "${b.title}" trên sơ đồ!`);
+};
+
 function renderTimeline(blocks) {
   const el = document.getElementById("timeline-list");
   const leftFixedSummary = document.getElementById("left-fixed-summary");
@@ -1674,7 +1842,7 @@ function renderTimeline(blocks) {
   state.lastTimelineBlocks = sortedBlocks;
   renderZigzagRoadmap(sortedBlocks);
 
-  const fixedCount = sortedBlocks.filter((b) => b.item_type === "fixed_routine").length;
+  const fixedCount = sortedBlocks.filter((b) => b.item_type === "fixed_routine" || b.item_type === "fixed_class").length;
   const shortDate = formatDayMonth(state.selectedDate);
 
   if (leftFixedSummary) leftFixedSummary.textContent = `${fixedCount} việc cố định • ${shortDate}`;
@@ -1686,18 +1854,19 @@ function renderTimeline(blocks) {
   el.innerHTML = sortedBlocks
     .map((b) => {
       const isDone = b.status === "done";
-      const isFixed = b.item_type === "fixed_routine";
+      const isFixedRoutine = b.item_type === "fixed_routine";
+      const isPurple = b.color_group === "fixed" || isFixedRoutine || b.item_type === "fixed_class";
       const isItem = Boolean(b.item_id);
       const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
-      const colorCls = isFixed
+      const colorCls = isPurple
         ? "cg-fixed"
-        : (b.color_group === "deadline" ? "cg-deadline" : (b.color_group === "free_optimized" ? "cg-free_optimized" : `prio-${normPrio}`));
+        : (b.color_group === "deadline" ? "cg-deadline" : `prio-${normPrio}`);
 
       const subParts = [
         `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
       ];
-      if (isFixed) {
-        subParts.push(`<span class="badge">Cố định</span>`);
+      if (isPurple) {
+        subParts.push(`<span class="badge">Cố định • Màu tím</span>`);
       } else if (isItem) {
         subParts.push(`<span class="prio-pill prio-${normPrio}">Mức ${normPrio}</span>`);
       }
@@ -1706,11 +1875,10 @@ function renderTimeline(blocks) {
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
         rightControls = `
+          <button type="button" class="purple-mark-btn ${isPurple ? "active" : ""}" onclick="toggleFixedPurple(${b.item_id})" title="Đánh dấu Cố định / Quan trọng (Màu tím)">${svgIcon("pin", true)}</button>
           <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         `;
-      } else if (b.item_type === "free_optimized" && b.suggestion) {
-        rightControls = `<button class="btn btn-secondary btn-sm" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${Math.max(1, Math.min(4, Number(b.suggestion.priority) || 3))})">+ Chọn</button>`;
       }
 
       return `
@@ -1735,21 +1903,33 @@ function renderUntimed(items) {
   }
   sec.classList.remove("hidden");
   el.innerHTML = items
-    .map(
-      (i) => `
-      <div class="editor-row ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
+    .map((i) => {
+      const isPurple = i.item_type === "fixed_class";
+      return `
+      <div class="editor-row ${isPurple ? "cg-fixed" : ""} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
-          <div><strong>[${esc(priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
+          <div><strong>[${esc(isPurple ? "Cố định • Tím" : priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
           <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
         </div>
         <div class="tl-actions">
+          <button type="button" class="purple-mark-btn ${isPurple ? "active" : ""}" onclick="toggleFixedPurple(${i.id})" title="Đánh dấu Cố định / Quan trọng (Màu tím)">${svgIcon("pin", true)}</button>
           <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${i.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         </div>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
+
+window.toggleFixedPurple = async (id) => {
+  const existing = state.scheduleById[id] || state.periodItemsById[id];
+  const prevType = existing?.item_type || "task";
+  const nextType = prevType === "fixed_class" ? "task" : "fixed_class";
+  await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ item_type: nextType }) });
+  pushUndoRecord({ kind: "schedule_patch", id, patch: { item_type: prevType }, label: `Màu tím "${existing?.title || ""}"` });
+  await reloadCurrentScheduleScope();
+  showBanner(nextType === "fixed_class" ? "Đã đánh dấu Cố định / Quan trọng (Màu tím)!" : "Đã bỏ đánh dấu Màu tím.");
+};
 
 window.openGoalsModal = openGoalsModal;
 window.markItemDone = async (id, status) => {
@@ -1855,23 +2035,49 @@ function setupTimelineHandlers() {
     showBanner("Đã thêm công việc! (Ctrl+Z để hoàn tác)");
   });
 
+  document.getElementById("weekly-goal-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = document.getElementById("wg-title").value.trim();
+    const mins = Math.max(5, Math.min(1440, Number(document.getElementById("wg-minutes")?.value || 60)));
+    if (!title) return;
+    await api("/api/goals/items", {
+      method: "POST",
+      body: JSON.stringify({ title, priority: 3, scope: "week", est_minutes: mins }),
+    });
+    document.getElementById("wg-title").value = "";
+    await loadGoalsContext();
+    if (state.scheduleScope === "week") await loadPeriodView("week");
+    showBanner(`Đã thêm mục tiêu tuần (${mins}p)!`);
+  });
+
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const title = document.getElementById("qt-title").value.trim();
     if (!title) return;
     const qtStart = document.getElementById("qt-start").value || null;
     const qtEnd = document.getElementById("qt-end").value || null;
-    const saved = await api("/api/scheduler/items", {
-      method: "POST",
-      body: JSON.stringify({
-        title,
-        target_date: state.selectedDate,
-        start_time: qtStart,
-        end_time: qtEnd,
-        item_type: document.getElementById("qt-type").value,
-        priority: 3,
-      }),
-    });
+    const payload = {
+      title,
+      target_date: state.selectedDate,
+      start_time: qtStart,
+      end_time: qtEnd,
+      item_type: document.getElementById("qt-type").value,
+      priority: 3,
+    };
+    let saved;
+    try {
+      saved = await api("/api/scheduler/items", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if (err.status === 409 && err.conflictDetail) {
+        showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "POST", payload });
+        return;
+      }
+      showBanner(err.message, true);
+      return;
+    }
     if (saved?.id) {
       pushUndoRecord({ kind: "schedule_created", id: saved.id, label: title });
     }
@@ -1926,22 +2132,52 @@ function renderKnowledgeReview(res) {
     badge.textContent = engine.startsWith("gemini:") ? engine.replace("gemini:", "") : engine === "local-condensed" ? "Cô đặc cục bộ" : "Gemini";
   }
 
+  const sec = res?.sections || {};
   const pts = res?.core_points || [];
-  if (!pts.length) {
-    box.innerHTML = `<div class="empty-state">Chưa có bản review kiến thức ngày ${esc(formatDayMonth(state.selectedDate))}. Nhập nội dung vừa học ở trên để cô đặc.</div>`;
+  if (!pts.length && !sec.core_5w1h) {
+    box.innerHTML = `<div class="empty-state">Chưa có bản review kiến thức ngày ${esc(formatDayMonth(state.selectedDate))}. Nhập hoặc bấm Mic nói nội dung vừa học.</div>`;
     return;
   }
 
-  box.innerHTML =
-    pts.map((p) => `<div class="kr-point-card">• ${esc(stripYearInFeedback(p))}</div>`).join("") +
-    (res.updated_at ? `<div class="muted-xs">Lưu lúc ${esc(formatDayMonth(res.updated_at))}</div>` : "");
+  const c5 = sec.core_5w1h || (pts[0] || "").replace(/^Ý cốt lõi[^:]*:\s*/i, "");
+  const appTo = sec.application || (pts[1] || "").replace(/^Ứng dụng[^:]*:\s*/i, "");
+  const rev = sec.review_points || (pts[2] || "").replace(/^Điểm cần xem lại[^:]*:\s*/i, "");
+
+  box.innerHTML = `
+    <div class="kr-point-card"><strong>1. Ý cốt lõi (5W1H):</strong> ${esc(stripYearInFeedback(c5))}</div>
+    <div class="kr-point-card"><strong>2. Ứng dụng vào đâu:</strong> ${esc(stripYearInFeedback(appTo))}</div>
+    <div class="kr-point-card"><strong>3. Điểm cần xem lại:</strong> ${esc(stripYearInFeedback(rev))}</div>
+    ${res.updated_at ? `<div class="muted-xs">Lưu lúc ${esc(formatDayMonth(res.updated_at))}</div>` : ""}
+  `;
 }
 
 function setupKnowledgeReviewHandlers() {
   const btn = document.getElementById("btn-generate-knowledge");
+  const krMicBtn = document.getElementById("btn-kr-mic");
+  const inp = document.getElementById("knowledge-review-input");
+  const micStatus = document.getElementById("mic-status");
+
+  if (krMicBtn && inp) {
+    krMicBtn.addEventListener("click", () => {
+      toggleClickVoiceCapture({
+        buttonEl: krMicBtn,
+        statusEl: micStatus,
+        inputEl: inp,
+        idleLabel: "Mic",
+        activeLabel: "Dừng",
+        mode: "text",
+        onTranscript: (spoken) => {
+          if (spoken) inp.value = spoken;
+        },
+        onServerResult: (res) => {
+          if (res?.transcript) inp.value = res.transcript;
+        },
+      });
+    });
+  }
+
   if (!btn) return;
   btn.addEventListener("click", async () => {
-    const inp = document.getElementById("knowledge-review-input");
     const content = (inp?.value || "").trim();
     btn.disabled = true;
     try {
@@ -1951,7 +2187,7 @@ function setupKnowledgeReviewHandlers() {
       });
       renderKnowledgeReview(res);
       if (inp) inp.value = "";
-      showBanner("Đã chắt lọc kiến thức cốt lõi & lưu SQLite!");
+      showBanner("Đã chắt lọc 5W1H + 3 ý & lưu SQLite!");
     } catch (err) {
       showBanner(err.message, true);
     } finally {
@@ -2043,6 +2279,10 @@ function renderSummaryDetail(s, progressData = null) {
       </div>`
     : "";
 
+  const commentaryHtml = d.ai_commentary
+    ? `<div class="ai-commentary-box"><strong>Nhận xét cuối ngày:</strong><div>${esc(stripYearInFeedback(d.ai_commentary))}</div></div>`
+    : "";
+
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
       <div class="kpi-box"><div class="kpi-val">${s.completed_count}/${s.completed_count + s.pending_count}</div><div class="kpi-lbl">Việc đã làm</div></div>
@@ -2050,6 +2290,7 @@ function renderSummaryDetail(s, progressData = null) {
       <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Hiệu suất ngày (${mon.completion_rate_pct ?? 0}% tháng)</div></div>
     </div>
 
+    ${commentaryHtml}
     ${completedList ? `<div class="summary-chart-card"><strong>Các việc đã làm (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
     ${knowledgeHtml}
 
@@ -2302,7 +2543,15 @@ function setupQuickActionBar() {
         }
         await loadTimeline();
         input.value = "";
-        showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
+        if (applyRes.blocked_conflicts?.length) {
+          const bc = applyRes.blocked_conflicts[0];
+          showConflictWarning(bc.message, bc.suggested_slot, {
+            method: "POST",
+            payload: { title: bc.title, target_date: bc.target_date, item_type: bc.item_type, priority: bc.priority, duration_minutes: bc.duration_minutes },
+          });
+        } else {
+          showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
+        }
       }
       renderVoiceProposalInFeed(proposal, appliedIds);
     } catch (err) {
@@ -3030,8 +3279,12 @@ function setupRightClickContextMenu() {
     const parts = [];
 
     if (type === "schedule") {
+      const isPurple = item.item_type === "fixed_class" || item.color_group === "fixed";
       parts.push(
         `<button type="button" class="ctx-menu-item" onclick="handleCtxAction('toggle_done')">${isDone ? "Đánh dấu chưa xong" : "Đánh dấu hoàn thành"}</button>`
+      );
+      parts.push(
+        `<button type="button" class="ctx-menu-item" onclick="handleCtxAction('toggle_purple')">${isPurple ? "Bỏ đánh dấu Màu tím" : "Đánh dấu Cố định / Quan trọng (Màu tím)"}</button>`
       );
     }
     if (type === "schedule" || type === "goal" || type === "note") {
@@ -3075,6 +3328,8 @@ function setupRightClickContextMenu() {
     try {
       if (action === "toggle_done" && type === "schedule") {
         await window.markItemDone(id, item.status === "done" ? "pending" : "done");
+      } else if (action === "toggle_purple" && type === "schedule") {
+        await window.toggleFixedPurple(id);
       } else if (action === "edit") {
         openQuickEditModal({ type, id, title: item.title, content: item.content, summary: item.summary });
       } else if (action === "prio") {

@@ -478,26 +478,27 @@ class JournalService:
             "top_recurring": top_recurring,
         }
 
-    def _local_condense_knowledge(self, raw_text: str) -> list[str]:
-        """Distill raw study text into at most 5 concise, storage-minimal core bullet points."""
+    def _local_condense_knowledge(self, raw_text: str) -> dict[str, str]:
+        """Distill raw study text into strictly 3 specific 5W1H sections without vague filler."""
         cleaned = re.sub(r"^(?:xin chào|chào bạn|hôm nay|tóm lại|nói chung)[\s,:-]*", "", raw_text or "", flags=re.IGNORECASE)
-        chunks = [c.strip(" -•*\t\r\n") for c in re.split(r"[\r\n;]+|(?<=[.!?])\s+", cleaned) if c.strip(" -•*\t\r\n")]
-        seen: set[str] = set()
-        points: list[str] = []
-        for ch in chunks:
-            short = re.sub(r"\s+", " ", ch).strip()
-            if len(short) < 6:
-                continue
-            if len(short) > 130:
-                short = short[:127].rstrip() + "..."
-            key = short.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            points.append(short)
-            if len(points) >= 5:
-                break
-        return points
+        chunks = [re.sub(r"\s+", " ", c).strip(" -•*\t\r\n") for c in re.split(r"[\r\n;]+|(?<=[.!?])\s+", cleaned) if c.strip(" -•*\t\r\n")]
+        chunks = [c for c in chunks if len(c) >= 6]
+
+        core = "; ".join(chunks[:2])[:180] if chunks else cleaned[:180]
+        app_hits = [c for c in chunks if any(k in c.lower() for k in ("áp dụng", "dùng", "làm", "dự án", "bài", "thi", "thực tế", "code", "app", "báo cáo"))]
+        review_hits = [c for c in chunks if any(k in c.lower() for k in ("chưa", "nhầm", "khó", "xem lại", "ôn", "quên", "cẩn thận", "lưu ý", "lỗi", "kiểm tra"))]
+
+        application = app_hits[0][:150] if app_hits else (
+            f"Áp dụng trực tiếp nội dung '{chunks[0][:65]}' vào bài tập/dự án thực tế đang theo." if chunks else "Đưa vào đầu việc thực hành gần nhất."
+        )
+        review_pts = review_hits[0][:150] if review_hits else (
+            f"Kiểm tra lại điều kiện biên và ví dụ thực hành của '{(chunks[-1] if chunks else core)[:65]}'."
+        )
+        return {
+            "core_5w1h": core,
+            "application": application,
+            "review_points": review_pts,
+        }
 
     def get_knowledge_review(self, target_date: str | None = None) -> dict[str, Any]:
         resolved_date = target_date or date.today().isoformat()
@@ -510,12 +511,19 @@ class JournalService:
             return {
                 "review_date": resolved_date,
                 "core_points": [],
+                "sections": {},
                 "condensed_text": "",
                 "source_engine": "none",
                 "updated_at": "",
             }
         d = dict(row)
-        d["core_points"] = json.loads(d.pop("core_points_json", "[]") or "[]")
+        pts = json.loads(d.pop("core_points_json", "[]") or "[]")
+        d["core_points"] = pts
+        d["sections"] = {
+            "core_5w1h": pts[0].split(":", 1)[-1].strip() if len(pts) >= 1 else "",
+            "application": pts[1].split(":", 1)[-1].strip() if len(pts) >= 2 else "",
+            "review_points": pts[2].split(":", 1)[-1].strip() if len(pts) >= 3 else "",
+        }
         return d
 
     def generate_knowledge_review(
@@ -555,21 +563,23 @@ class JournalService:
         if not combined:
             raise ValueError("Hãy nhập hoặc dán nội dung kiến thức đã học hôm nay trước.")
 
-        points: list[str] = []
+        sections: dict[str, str] | None = None
         source_engine = "local-condensed"
         store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
         cfg = store.load()
 
         if use_gemini and cfg.get("enabled") and cfg.get("api_key"):
             prompt = (
-                "Bạn là trợ lý học tập tối giản. Hãy chắt lọc và cô đặc kiến thức dưới đây thành "
-                "tối đa 5 ý cốt lõi nhất, mỗi ý thật súc tích (dưới 18 từ), bỏ hết lời thừa để tốn ít dung lượng lưu trữ.\n"
-                'Trả về JSON duy nhất: {"points": ["Ý 1", "Ý 2"]}\n\n'
+                "Bạn là trợ lý học tập tối giản. Dựa đúng vào nội dung bên dưới, chắt lọc thành ĐÚNG 3 phần CỤ THỂ (tuyệt đối không viết chung chung/mơ hồ):\n"
+                "1) core_5w1h: Ý cốt lõi sắc nét nêu rõ các yếu tố 5W1H (Cái gì, Ai, Tại sao, Khi nào, Cơ chế/Cách làm) có thật trong bài.\n"
+                "2) application: Ứng dụng vào đâu (chỉ rõ môn học, dự án hoặc công việc thực tế).\n"
+                "3) review_points: Điểm cần xem lại (lỗ hổng, công thức hoặc khái niệm cần ôn tiếp).\n"
+                'Trả về JSON duy nhất: {"core_5w1h": "...", "application": "...", "review_points": "..."}\n\n'
                 f"NỘI DUNG:\n{combined[:3500]}"
             )
             body = {
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.15, "maxOutputTokens": 450},
+                "generationConfig": {"temperature": 0.15, "maxOutputTokens": 500},
             }
             try:
                 resp_json, used_model = post_generate_content_with_fallback(
@@ -582,21 +592,35 @@ class JournalService:
                     .get("text", "")
                 )
                 parsed = _extract_json_block(cand_text)
-                raw_pts = parsed.get("points") if isinstance(parsed, dict) else []
-                if isinstance(raw_pts, list):
-                    points = [re.sub(r"\s+", " ", str(p)).strip()[:140] for p in raw_pts if str(p).strip()][:5]
-                    if points:
+                if isinstance(parsed, dict) and parsed.get("core_5w1h"):
+                    c5 = re.sub(r"\s+", " ", str(parsed.get("core_5w1h", ""))).strip()[:200]
+                    app_to = re.sub(r"\s+", " ", str(parsed.get("application", ""))).strip()[:160]
+                    rev = re.sub(r"\s+", " ", str(parsed.get("review_points", ""))).strip()[:160]
+                    if c5 and app_to and rev:
+                        sections = {"core_5w1h": c5, "application": app_to, "review_points": rev}
                         source_engine = f"gemini:{used_model}"
+                elif isinstance(parsed, dict) and isinstance(parsed.get("points"), list) and parsed["points"]:
+                    raw_l = [re.sub(r"\s+", " ", str(x)).strip()[:160] for x in parsed["points"] if str(x).strip()]
+                    sections = {
+                        "core_5w1h": raw_l[0],
+                        "application": raw_l[1] if len(raw_l) > 1 else "Áp dụng trực tiếp vào bài học/dự án hiện tại.",
+                        "review_points": raw_l[2] if len(raw_l) > 2 else "Ôn lại các khái niệm cốt lõi vừa ghi nhận.",
+                    }
+                    source_engine = f"gemini:{used_model}"
             except Exception:
-                points = []
+                sections = None
 
-        if not points:
-            points = self._local_condense_knowledge(combined)
+        if not sections:
+            sections = self._local_condense_knowledge(combined)
             source_engine = "local-condensed"
 
-        condensed_text = "\n".join(f"• {p}" for p in points)
+        points = [
+            f"Ý cốt lõi (5W1H): {sections['core_5w1h']}",
+            f"Ứng dụng vào đâu: {sections['application']}",
+            f"Điểm cần xem lại: {sections['review_points']}",
+        ]
+        condensed_text = "\n".join(points)
         now = utc_now_iso()
-        # Store compact trimmed raw_input <= 600 chars to keep DB lightweight
         compact_raw = re.sub(r"\s+", " ", combined)[:600]
 
         with self.ctx.db.session() as conn:
@@ -615,15 +639,85 @@ class JournalService:
                 """,
                 (resolved_date, compact_raw, json.dumps(points, ensure_ascii=False), condensed_text, source_engine, now),
             )
-        self.record_event("knowledge_reviewed", "Cô đặc kiến thức ngày", f"{len(points)} ý cốt lõi ({source_engine})", resolved_date)
+        self.record_event("knowledge_reviewed", "Cô đặc kiến thức 5W1H", f"3 phần ({source_engine})", resolved_date)
         return {
             "ok": True,
             "review_date": resolved_date,
+            "sections": sections,
             "core_points": points,
             "condensed_text": condensed_text,
             "source_engine": source_engine,
             "updated_at": now,
         }
+
+    def _generate_daily_ai_commentary(
+        self,
+        resolved_date: str,
+        completed_tasks: list[dict[str, Any]],
+        pending_tasks: list[dict[str, Any]],
+        total_completed_minutes: int,
+        analytics: dict[str, Any],
+        knowledge_review: dict[str, Any],
+        transport: httpx.BaseTransport | None = None,
+    ) -> str:
+        """Write a concise, candid end-of-day commentary (good points, plan drift, next-day tip)."""
+        pcts = analytics.get("percentages") or {}
+        eff = float(pcts.get("work_vs_8h") or 0.0)
+        sleep_h = float(analytics.get("sleep_hours") or 8.0)
+
+        store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
+        cfg = store.load()
+        if cfg.get("enabled") and cfg.get("api_key"):
+            done_titles = ", ".join(t["title"] for t in completed_tasks[:5]) or "Không có"
+            pend_titles = ", ".join(t["title"] for t in pending_tasks[:5]) or "Không có"
+            kr_txt = "; ".join(knowledge_review.get("core_points") or [])[:320] or "Chưa ghi nhận"
+            prompt = (
+                "Viết 1 đoạn nhận xét thẳng thắn, ngắn gọn (tối đa 3 câu) bằng tiếng Việt về ngày hôm nay:\n"
+                "- Câu 1: Điểm làm tốt thực tế.\n"
+                "- Câu 2: Điểm bị lệch kế hoạch hoặc chưa xong.\n"
+                "- Câu 3: Gợi ý cụ thể cho ngày mai.\n"
+                "Không mở bài xã giao, đi thẳng vào số liệu.\n"
+                f"Số liệu: Xong {len(completed_tasks)} việc ({total_completed_minutes} phút, hiệu suất {eff}% chuẩn 8h, ngủ {sleep_h}h). "
+                f"Đã xong: {done_titles}. Chưa xong: {pend_titles}. Kiến thức: {kr_txt}."
+            )
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.25, "maxOutputTokens": 240},
+            }
+            try:
+                resp_json, _m = post_generate_content_with_fallback(store, body, transport=transport, timeout_seconds=15.0)
+                txt = (
+                    resp_json.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                ).strip()
+                if len(txt) >= 15:
+                    return re.sub(r"\s+", " ", txt)[:450]
+            except Exception:
+                pass
+
+        # Honest, data-grounded local commentary fallback
+        if completed_tasks:
+            good = f"Điểm tốt: Đã hoàn thành {len(completed_tasks)} việc ({total_completed_minutes} phút, đạt {eff}% mốc 8h)"
+            if knowledge_review.get("core_points"):
+                good += " và đã cô đặc được kiến thức cốt lõi trong ngày."
+            else:
+                good += "."
+        else:
+            good = f"Hôm nay chưa ghi nhận đầu việc hoàn thành (hiệu suất {eff}%)."
+
+        if pending_tasks:
+            top_p = sorted(pending_tasks, key=lambda x: -int(x.get("priority", 3)))[0]
+            drift = f"Lệch kế hoạch: Còn {len(pending_tasks)} việc dang dở, đáng chú ý nhất là '{top_p['title']}'."
+            tip = f"Gợi ý ngày mai: Đặt '{top_p['title']}' vào khung giờ trống đầu buổi sáng và hạn chế nhận thêm việc chen ngang."
+        elif eff < 50:
+            drift = f"Nhịp làm việc hôm nay mới đạt {eff}% mục tiêu 8h."
+            tip = "Gợi ý ngày mai: Chốt 1–2 việc trọng tâm có khung giờ cố định trên Lịch trình ngay từ đầu ngày."
+        else:
+            drift = "Kế hoạch bám sát mục tiêu, không bị trễ hạn tồn đọng."
+            tip = "Gợi ý ngày mai: Giữ nguyên nhịp độ hiện tại và dành 10 phút tối để Review 5W1H."
+        return f"{good} {drift} {tip}"
 
     def get_progress_table(self, limit: int = 30, target_date: str | None = None) -> dict[str, Any]:
         """Return day-by-day saved summary metrics plus week & month progress rollups."""
@@ -675,8 +769,12 @@ class JournalService:
             "month_summary": {"completed_tasks": month_done, "total_minutes": month_mins},
         }
 
-    def generate_daily_summary(self, target_date: str | None = None) -> dict[str, Any]:
-        """Aggregate completed tasks, pending tasks, duration, core knowledge, notes, Q&As, and logs for a date."""
+    def generate_daily_summary(
+        self,
+        target_date: str | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate completed tasks, pending tasks, duration, core knowledge, AI commentary, and logs."""
         resolved_date = target_date or date.today().isoformat()
 
         with self.ctx.db.session() as conn:
@@ -785,6 +883,17 @@ class JournalService:
             for pt in knowledge_review["core_points"]:
                 lines.append(f"  • {pt}")
 
+        ai_commentary = self._generate_daily_ai_commentary(
+            resolved_date=resolved_date,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            total_completed_minutes=total_completed_minutes,
+            analytics=analytics,
+            knowledge_review=knowledge_review,
+            transport=transport,
+        )
+        lines.append(f"\nNhận xét cuối ngày:\n  {ai_commentary}")
+
         if not completed_tasks and not pending_tasks and not qa_rows and not notes_rows and not knowledge_review.get("core_points"):
             lines.append("\nChưa có đầu việc, câu hỏi hay ghi chú nào được ghi nhận trong ngày này.")
 
@@ -814,6 +923,7 @@ class JournalService:
             "notes": notes_rows,
             "qa_items": qa_rows,
             "knowledge_review": knowledge_review,
+            "ai_commentary": ai_commentary,
             "captures_count": len(capture_rows),
             "activity_count": len(activity_rows),
             "total_completed_minutes": total_completed_minutes,

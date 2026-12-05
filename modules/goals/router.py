@@ -16,12 +16,14 @@ class GoalPayload(BaseModel):
     priority: int = Field(default=3, ge=1, le=5)
     keywords: str = ""
     scope: str = Field(default="day", pattern=r"^(day|week|month|year)$")
+    est_minutes: int = Field(default=60, ge=5, le=1440)
 
 
 class GoalUpdatePayload(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     priority: int | None = Field(default=None, ge=1, le=5)
     scope: str | None = Field(default=None, pattern=r"^(day|week|month|year)$")
+    est_minutes: int | None = Field(default=None, ge=5, le=1440)
 
 
 class RoutinePayload(BaseModel):
@@ -88,6 +90,7 @@ def create_goals_router(service: GoalsService) -> APIRouter:
             priority=payload.priority,
             keywords=payload.keywords,
             scope=payload.scope,
+            est_minutes=payload.est_minutes,
         )
 
     @router.patch("/items/{goal_id}")

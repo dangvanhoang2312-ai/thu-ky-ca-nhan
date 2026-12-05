@@ -405,6 +405,10 @@ class VoicePlannerService:
             for b in base_timeline["timeline"]
             if b["item_type"] != "free_optimized" and b.get("status") != "done"
         ]
+        # Also protect sleep/fixed intervals even when not expanded as timeline items
+        for ps, pe, ptitle in scheduler_svc._protected_intervals_for_date(resolved_date):
+            if (ps, pe, ptitle) not in existing_busy:
+                existing_busy.append((ps, pe, ptitle))
 
         # Starting cursor if planning for today: don't schedule flexible tasks in the past
         min_cursor = 420  # 07:00
@@ -605,24 +609,42 @@ class VoicePlannerService:
         return None
 
     def apply_plan(self, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Persist approved voice plan items into SQLite via SchedulerService."""
+        """Persist approved voice plan items into SQLite, blocking fixed/sleep overlaps with suggestions."""
+        from modules.scheduler.engine import FixedConflictError
+
         scheduler_svc = self.ctx.get_service("scheduler")
         saved: list[dict[str, Any]] = []
+        blocked_conflicts: list[dict[str, Any]] = []
         skipped = 0
         for item in items:
-            res = scheduler_svc.add_item(
-                title=item["title"],
-                target_date=item["target_date"],
-                start_time=item.get("start_time"),
-                end_time=item.get("end_time"),
-                duration_minutes=int(item.get("duration_minutes", 60)),
-                item_type=item.get("item_type", "voice_plan"),
-                priority=int(item.get("priority", 3)),
-                source="voice",
-                goal_id=item.get("goal_id"),
-                notes=item.get("notes", ""),
-                skip_if_duplicate=True,
-            )
+            try:
+                res = scheduler_svc.add_item(
+                    title=item["title"],
+                    target_date=item["target_date"],
+                    start_time=item.get("start_time"),
+                    end_time=item.get("end_time"),
+                    duration_minutes=int(item.get("duration_minutes", 60)),
+                    item_type=item.get("item_type", "voice_plan"),
+                    priority=int(item.get("priority", 3)),
+                    source="voice",
+                    goal_id=item.get("goal_id"),
+                    notes=item.get("notes", ""),
+                    skip_if_duplicate=True,
+                    enforce_fixed_conflict=True,
+                )
+            except FixedConflictError as exc:
+                blocked_conflicts.append(
+                    {
+                        "title": item["title"],
+                        "target_date": item["target_date"],
+                        "duration_minutes": int(item.get("duration_minutes", 60)),
+                        "item_type": item.get("item_type", "voice_plan"),
+                        "priority": int(item.get("priority", 3)),
+                        "message": str(exc),
+                        "suggested_slot": exc.suggested_slot,
+                    }
+                )
+                continue
             if res.get("duplicate_skipped"):
                 skipped += 1
             else:
@@ -637,4 +659,9 @@ class VoicePlannerService:
                     "log_date": saved[0]["target_date"],
                 },
             )
-        return {"saved_count": len(saved), "skipped_duplicates": skipped, "saved_items": saved}
+        return {
+            "saved_count": len(saved),
+            "skipped_duplicates": skipped,
+            "saved_items": saved,
+            "blocked_conflicts": blocked_conflicts,
+        }

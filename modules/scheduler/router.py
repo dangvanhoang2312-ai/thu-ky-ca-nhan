@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from modules.scheduler.engine import SchedulerService
+from modules.scheduler.engine import FixedConflictError, SchedulerService
 
 
 class ScheduleCreatePayload(BaseModel):
@@ -58,11 +58,23 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
 
     @router.post("/items")
     def create_item(payload: ScheduleCreatePayload) -> dict[str, Any]:
-        return service.add_item(**payload.model_dump(), skip_if_duplicate=False)
+        try:
+            return service.add_item(**payload.model_dump(), skip_if_duplicate=False)
+        except FixedConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot},
+            ) from exc
 
     @router.patch("/items/{item_id}")
     def update_item(item_id: int, payload: ScheduleUpdatePayload) -> dict[str, Any]:
-        updated = service.update_item(item_id, payload.model_dump(exclude_none=True))
+        try:
+            updated = service.update_item(item_id, payload.model_dump(exclude_none=True))
+        except FixedConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot},
+            ) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Không tìm thấy mục lịch trình.")
         return updated
