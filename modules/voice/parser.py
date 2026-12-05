@@ -375,31 +375,9 @@ class VoicePlannerService:
         return today.isoformat()
 
     def _split_clauses(self, transcript: str) -> list[str]:
-        parts = re.split(r"[,;\n]+|\b(?:rồi|sau đó|tiếp theo)\b", transcript, flags=re.IGNORECASE)
-        raw_clauses: list[str] = []
-        for p in parts:
-            # Also split "và" if both sides look like separate tasks with verbs/times
-            subparts = re.split(r"\bvà\b", p, flags=re.IGNORECASE)
-            if len(subparts) > 1 and all(len(s.strip().split()) >= 2 for s in subparts):
-                raw_clauses.extend(s.strip() for s in subparts if s.strip())
-            elif p.strip():
-                raw_clauses.append(p.strip())
-
-        # Merge dangling time/hesitation-only fragments onto the next clause so pauses don't break intent
-        merged: list[str] = []
-        pending_prefix = ""
-        for chunk in raw_clauses:
-            candidate = f"{pending_prefix} {chunk}".strip() if pending_prefix else chunk
-            info = _extract_time_constraints(candidate)
-            cleaned_title = _clean_task_title(info["cleaned_title"])
-            if not cleaned_title:
-                pending_prefix = candidate
-                continue
-            merged.append(candidate)
-            pending_prefix = ""
-        if pending_prefix and merged:
-            merged[-1] = f"{merged[-1]} {pending_prefix}".strip()
-        return [c for c in merged if len(c) >= 2]
+        """One spoken/typed utterance maps strictly to ONE single task (no multi-task splitting)."""
+        cleaned = transcript.strip()
+        return [cleaned] if len(cleaned) >= 2 else []
 
     def plan_from_transcript(
         self,

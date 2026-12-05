@@ -147,6 +147,29 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS daily_morning_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    log_date TEXT NOT NULL UNIQUE,
+    sleep_time TEXT NOT NULL,
+    wake_time TEXT NOT NULL,
+    morning_summary TEXT NOT NULL DEFAULT '',
+    sleep_minutes INTEGER NOT NULL DEFAULT 420,
+    hygiene_minutes INTEGER NOT NULL DEFAULT 45,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS time_checkins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    log_date TEXT NOT NULL,
+    checkin_time TEXT NOT NULL,
+    category TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL DEFAULT 30,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_time_checkins_date ON time_checkins(log_date, id DESC);
 """
 
 

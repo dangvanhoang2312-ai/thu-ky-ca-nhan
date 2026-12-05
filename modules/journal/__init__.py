@@ -7,21 +7,297 @@ from datetime import date, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext, BaseModule
+from modules.scheduler.engine import routine_applies_to_date, time_to_minutes
 
 
 class GenerateSummaryPayload(BaseModel):
     target_date: str | None = None
 
 
+class MorningLogPayload(BaseModel):
+    sleep_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    wake_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    morning_summary: str = Field(default="", max_length=500)
+    hygiene_minutes: int = Field(default=45, ge=5, le=180)
+    target_date: str | None = None
+
+
+class TimeCheckinPayload(BaseModel):
+    status: str = Field(..., pattern=r"^(work|free|busy)$")
+    duration_minutes: int = Field(default=30, ge=5, le=240)
+    note: str = Field(default="", max_length=200)
+    target_date: str | None = None
+
+
 class JournalService:
-    """Automatically records daily progress events and builds end-of-day summaries."""
+    """Automatically records daily progress events, 24h time analytics, check-ins, and summaries."""
 
     def __init__(self, ctx: AppContext) -> None:
         self.ctx = ctx
+        self._busy_deferred_boot_nonce: str | None = None
+
+    def _current_boot_nonce(self) -> str:
+        sec = getattr(self.ctx, "security", None) or self.ctx.get_service("security")
+        return getattr(sec, "boot_nonce", "default-boot") if sec else "default-boot"
+
+    def get_morning_log(self, target_date: str | None = None) -> dict[str, Any]:
+        resolved_date = target_date or date.today().isoformat()
+        with self.ctx.db.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_morning_logs WHERE log_date = ?",
+                (resolved_date,),
+            ).fetchone()
+        return {"asked_today": row is not None, "date": resolved_date, "record": dict(row) if row else None}
+
+    def save_morning_log(
+        self,
+        sleep_time: str,
+        wake_time: str,
+        morning_summary: str = "",
+        hygiene_minutes: int = 45,
+        target_date: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_date = target_date or date.today().isoformat()
+        s_min = time_to_minutes(sleep_time)
+        w_min = time_to_minutes(wake_time)
+        sleep_mins = (1440 - s_min + w_min) if s_min > w_min else max(15, w_min - s_min)
+        now = utc_now_iso()
+        summary_clean = " ".join((morning_summary or "").split()).strip()[:200]
+
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_morning_logs(
+                    log_date, sleep_time, wake_time, morning_summary, sleep_minutes, hygiene_minutes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(log_date) DO UPDATE SET
+                    sleep_time = excluded.sleep_time,
+                    wake_time = excluded.wake_time,
+                    morning_summary = excluded.morning_summary,
+                    sleep_minutes = excluded.sleep_minutes,
+                    hygiene_minutes = excluded.hygiene_minutes
+                """,
+                (resolved_date, sleep_time, wake_time, summary_clean, sleep_mins, hygiene_minutes, now),
+            )
+            row = conn.execute("SELECT * FROM daily_morning_logs WHERE log_date = ?", (resolved_date,)).fetchone()
+
+        if summary_clean:
+            self.record_event("morning_checkin", f"Dậy lúc {wake_time}", f"Ngủ {sleep_time}–{wake_time} • {summary_clean}", resolved_date)
+        return {
+            "ok": True,
+            "record": dict(row),
+            "analytics": self.compute_daily_time_analytics(resolved_date),
+        }
+
+    def get_checkin_status(self, target_date: str | None = None, now_dt: datetime | None = None) -> dict[str, Any]:
+        resolved_date = target_date or (now_dt.strftime("%Y-%m-%d") if now_dt else date.today().isoformat())
+        deferred = self._busy_deferred_boot_nonce == self._current_boot_nonce()
+        with self.ctx.db.session() as conn:
+            last_row = conn.execute(
+                "SELECT * FROM time_checkins WHERE log_date = ? ORDER BY id DESC LIMIT 1",
+                (resolved_date,),
+            ).fetchone()
+        return {
+            "date": resolved_date,
+            "busy_deferred": deferred,
+            "last_checkin": dict(last_row) if last_row else None,
+            "analytics": self.compute_daily_time_analytics(resolved_date, now_dt=now_dt),
+        }
+
+    def record_time_checkin(
+        self,
+        status: str,
+        duration_minutes: int = 30,
+        note: str = "",
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_obj = now_dt or datetime.now()
+        resolved_date = target_date or now_obj.strftime("%Y-%m-%d")
+        hhmm = now_obj.strftime("%H:%M")
+
+        if status == "busy":
+            self._busy_deferred_boot_nonce = self._current_boot_nonce()
+            return {
+                "ok": True,
+                "status": "busy",
+                "busy_deferred": True,
+                "analytics": self.compute_daily_time_analytics(resolved_date, now_dt=now_obj),
+            }
+
+        self._busy_deferred_boot_nonce = None
+        now_iso = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO time_checkins(log_date, checkin_time, category, duration_minutes, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (resolved_date, hhmm, status, duration_minutes, note.strip()[:180], now_iso),
+            )
+            row = conn.execute("SELECT * FROM time_checkins WHERE id = ?", (cur.lastrowid,)).fetchone()
+        label = "Đang học / làm việc" if status == "work" else "Đang rảnh / giải trí"
+        self.record_event("time_checkin", f"Check-in {hhmm}: {label}", note.strip(), resolved_date)
+        return {
+            "ok": True,
+            "status": status,
+            "busy_deferred": False,
+            "checkin": dict(row),
+            "analytics": self.compute_daily_time_analytics(resolved_date, now_dt=now_obj),
+        }
+
+    def compute_daily_time_analytics(
+        self,
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Compute 24h (1440m) breakdown across 4 groups + 60/40 unknown gap allocation."""
+        now_obj = now_dt or datetime.now()
+        today_str = now_obj.strftime("%Y-%m-%d")
+        resolved_date = target_date or today_str
+        target_d = date.fromisoformat(resolved_date)
+
+        slots: list[str | None] = [None] * 1440
+
+        with self.ctx.db.session() as conn:
+            routines = self.ctx.db.rows_to_dicts(
+                conn.execute("SELECT * FROM fixed_routines WHERE is_active = 1").fetchall()
+            )
+            morning = conn.execute(
+                "SELECT * FROM daily_morning_logs WHERE log_date = ?",
+                (resolved_date,),
+            ).fetchone()
+            schedule_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM schedule_items WHERE target_date = ? AND status != 'cancelled'",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            checkin_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM time_checkins WHERE log_date = ? ORDER BY id ASC",
+                    (resolved_date,),
+                ).fetchall()
+            )
+
+        def _fill_range(s_m: int, e_m: int, cat: str) -> None:
+            for m in range(max(0, s_m), min(1440, e_m)):
+                slots[m] = cat
+
+        # 1. Fixed hygiene / daily routines
+        for r in routines:
+            if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
+                continue
+            s_m = time_to_minutes(r["start_time"])
+            e_m = time_to_minutes(r["end_time"])
+            if e_m > s_m:
+                _fill_range(s_m, e_m, "hygiene")
+            elif e_m < s_m:
+                _fill_range(0, e_m, "hygiene")
+                _fill_range(s_m, 1440, "hygiene")
+
+        # 2. Morning sleep & personal hygiene check-in
+        if morning:
+            ms = time_to_minutes(morning["sleep_time"])
+            mw = time_to_minutes(morning["wake_time"])
+            hygiene_m = int(morning["hygiene_minutes"] or 45)
+            if ms > mw:
+                _fill_range(0, mw, "hygiene")
+                _fill_range(ms, 1440, "hygiene")
+            else:
+                _fill_range(ms, mw, "hygiene")
+            _fill_range(mw, min(1440, mw + hygiene_m), "hygiene")
+
+        # 3. Scheduled items
+        for it in schedule_rows:
+            if not it.get("start_time"):
+                continue
+            s_m = time_to_minutes(it["start_time"])
+            e_m = (
+                time_to_minutes(it["end_time"])
+                if it.get("end_time")
+                else min(1440, s_m + int(it.get("duration_minutes") or 60))
+            )
+            cat = "free" if it.get("source") == "free_optimized" else "work"
+            _fill_range(s_m, e_m, cat)
+
+        # 4. Corner time check-ins
+        for ck in checkin_rows:
+            if ck["category"] not in ("work", "free"):
+                continue
+            c_m = time_to_minutes(ck["checkin_time"])
+            dur = int(ck.get("duration_minutes") or 30)
+            half = dur // 2
+            _fill_range(c_m - half, c_m + (dur - half), ck["category"])
+
+        if resolved_date == today_str:
+            cutoff_min = now_obj.hour * 60 + now_obj.minute
+        elif resolved_date < today_str:
+            cutoff_min = 1440
+        else:
+            cutoff_min = 0
+
+        explicit_work = sum(1 for s in slots if s == "work")
+        explicit_hygiene = sum(1 for s in slots if s == "hygiene")
+        explicit_free = sum(1 for s in slots if s == "free")
+
+        unknown_elapsed = sum(1 for m in range(cutoff_min) if slots[m] is None)
+        inferred_work = round(unknown_elapsed * 0.60)
+        inferred_free = unknown_elapsed - inferred_work
+
+        work_minutes = explicit_work + inferred_work
+        hygiene_minutes = explicit_hygiene
+        free_minutes = explicit_free + inferred_free
+        unused_minutes = sum(1 for m in range(cutoff_min, 1440) if slots[m] is None)
+
+        pct_work = round(work_minutes * 100.0 / 1440.0, 1)
+        pct_hygiene = round(hygiene_minutes * 100.0 / 1440.0, 1)
+        pct_free = round(free_minutes * 100.0 / 1440.0, 1)
+        pct_unused = round(max(0.0, 100.0 - pct_work - pct_hygiene - pct_free), 1)
+
+        active_total = work_minutes + free_minutes
+        useful_ratio_pct = round(work_minutes * 100.0 / active_total, 1) if active_total > 0 else 60.0
+        leisure_ratio_pct = round(100.0 - useful_ratio_pct, 1)
+
+        # Build compact ruler segments for the 00:00-24:00 bar
+        ruler_segments: list[dict[str, Any]] = []
+        cur_cat: str | None = None
+        seg_start = 0
+        for m in range(1440):
+            if slots[m] != cur_cat:
+                if cur_cat is not None:
+                    ruler_segments.append({"start_min": seg_start, "end_min": m, "category": cur_cat})
+                cur_cat = slots[m]
+                seg_start = m
+        if cur_cat is not None:
+            ruler_segments.append({"start_min": seg_start, "end_min": 1440, "category": cur_cat})
+
+        return {
+            "date": resolved_date,
+            "now_hhmm": now_obj.strftime("%H:%M"),
+            "now_min": cutoff_min,
+            "unknown_elapsed_minutes": unknown_elapsed,
+            "inferred_work_minutes": inferred_work,
+            "inferred_free_minutes": inferred_free,
+            "work_minutes": work_minutes,
+            "hygiene_minutes": hygiene_minutes,
+            "free_minutes": free_minutes,
+            "unused_minutes": unused_minutes,
+            "percentages": {
+                "work": pct_work,
+                "hygiene": pct_hygiene,
+                "free": pct_free,
+                "unused": pct_unused,
+                "useful_tasks": useful_ratio_pct,
+                "leisure_tasks": leisure_ratio_pct,
+            },
+            "ruler_segments": ruler_segments,
+        }
 
     def record_event(
         self,
@@ -102,11 +378,37 @@ class JournalService:
         completed_tasks = [t for t in schedule_rows if t["status"] == "done"]
         pending_tasks = [t for t in schedule_rows if t["status"] != "done"]
         total_completed_minutes = sum(int(t.get("duration_minutes") or 0) for t in completed_tasks)
+        analytics = self.compute_daily_time_analytics(resolved_date)
+        pcts = analytics["percentages"]
+
+        # Task-type share breakdown (%)
+        type_labels = {
+            "task": "Công việc",
+            "voice_plan": "Kế hoạch nói/nhập",
+            "deadline": "Deadline",
+            "exam": "Kiểm tra / Thi",
+            "fixed_class": "Lịch học cố định",
+        }
+        type_mins: dict[str, int] = {}
+        for t in schedule_rows:
+            k = type_labels.get(t.get("item_type", "task"), "Công việc")
+            type_mins[k] = type_mins.get(k, 0) + max(15, int(t.get("duration_minutes") or 60))
+        total_type_m = sum(type_mins.values()) or 1
+        type_percentages = {k: round(v * 100.0 / total_type_m, 1) for k, v in type_mins.items()}
 
         lines: list[str] = [f"Tổng kết ngày {resolved_date}"]
         lines.append(
             f"• Hoàn thành: {len(completed_tasks)} việc (~{total_completed_minutes} phút) | Còn dang dở: {len(pending_tasks)} việc"
         )
+        lines.append(
+            f"• Phân bổ 24h: Học/Làm việc {pcts['work']}% | Vệ sinh & Sinh hoạt {pcts['hygiene']}% | Giải trí/Rảnh {pcts['free']}% | Chưa dùng {pcts['unused']}%"
+        )
+        lines.append(
+            f"• Tỷ lệ hiệu suất: Việc có ích (Học/Làm việc) {pcts['useful_tasks']}% — Việc không có ích / Giải trí {pcts['leisure_tasks']}%"
+        )
+        if type_percentages:
+            type_str = " | ".join(f"{k}: {v}%" for k, v in type_percentages.items())
+            lines.append(f"• Theo loại việc: {type_str}")
 
         if completed_tasks:
             lines.append("\nViệc đã hoàn thành:")
@@ -161,6 +463,8 @@ class JournalService:
             "captures_count": len(capture_rows),
             "activity_count": len(activity_rows),
             "total_completed_minutes": total_completed_minutes,
+            "time_analytics": analytics,
+            "type_percentages": type_percentages,
         }
 
         now = utc_now_iso()
@@ -244,6 +548,26 @@ def create_journal_router(service: JournalService) -> APIRouter:
         if not res:
             raise HTTPException(status_code=404, detail="Chưa có bản tổng kết cho ngày này.")
         return res
+
+    @router.get("/time-analytics")
+    def get_time_analytics(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+        return service.compute_daily_time_analytics(target_date=target_date)
+
+    @router.get("/morning")
+    def get_morning_status(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+        return service.get_morning_log(target_date=target_date)
+
+    @router.post("/morning")
+    def save_morning(payload: MorningLogPayload) -> dict[str, Any]:
+        return service.save_morning_log(**payload.model_dump())
+
+    @router.get("/checkin-status")
+    def checkin_status(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+        return service.get_checkin_status(target_date=target_date)
+
+    @router.post("/checkin")
+    def post_checkin(payload: TimeCheckinPayload) -> dict[str, Any]:
+        return service.record_time_checkin(**payload.model_dump())
 
     return router
 

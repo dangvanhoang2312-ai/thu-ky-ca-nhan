@@ -301,6 +301,8 @@ function parseSpokenRoutine(text) {
 /* ==================== MODALS & RIGHT PANE ==================== */
 function openGoalsModal() { document.getElementById("goals-modal").classList.remove("hidden"); }
 function closeGoalsModal() { document.getElementById("goals-modal").classList.add("hidden"); }
+function openMorningModal() { document.getElementById("morning-modal")?.classList.remove("hidden"); }
+function closeMorningModal() { document.getElementById("morning-modal")?.classList.add("hidden"); }
 function openSettingsModal() {
   document.getElementById("current-pin-group").classList.toggle("hidden", !state.pinEnabled);
   document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
@@ -338,6 +340,30 @@ async function checkAuthAndBoot() {
 function setupModalsAndAuth() {
   document.getElementById("btn-open-goals").addEventListener("click", openGoalsModal);
   document.getElementById("close-goals-modal").addEventListener("click", closeGoalsModal);
+  const closeMorningBtn = document.getElementById("close-morning-modal");
+  if (closeMorningBtn) closeMorningBtn.addEventListener("click", closeMorningModal);
+  const morningForm = document.getElementById("morning-checkin-form");
+  if (morningForm) {
+    morningForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/journal/morning", {
+          method: "POST",
+          body: JSON.stringify({
+            sleep_time: document.getElementById("morning-sleep-time").value,
+            wake_time: document.getElementById("morning-wake-time").value,
+            morning_summary: document.getElementById("morning-activity-summary").value,
+            target_date: getLocalDateStr(),
+          }),
+        });
+        closeMorningModal();
+        if (res.analytics) renderTimeAnalytics(res.analytics);
+        showBanner("Đã cập nhật giờ ngủ/sinh hoạt vào biểu đồ!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+  }
   document.getElementById("btn-open-settings").addEventListener("click", openSettingsModal);
   document.getElementById("close-settings-modal").addEventListener("click", closeSettingsModal);
   document.getElementById("close-summary-modal").addEventListener("click", closeSummaryModal);
@@ -871,7 +897,131 @@ function setupGoalsHandlers() {
   });
 }
 
-/* ==================== LEFT COLUMN: NEXT ACTION & TIMELINE ==================== */
+/* ==================== LEFT ANALYTICS COLUMN (DONUT + 24H RULER + CHECK-IN) ==================== */
+async function loadTimeAnalytics() {
+  try {
+    const data = await api(`/api/journal/time-analytics?target_date=${state.selectedDate}`);
+    renderTimeAnalytics(data);
+  } catch (_) {}
+}
+
+function renderTimeAnalytics(data) {
+  if (!data) return;
+  const pcts = data.percentages || {};
+  const badge = document.getElementById("analytics-now-badge");
+  const liveClock = document.getElementById("ruler-live-clock");
+  const usefulCenter = document.getElementById("donut-useful-pct");
+  if (badge) badge.textContent = data.now_hhmm || "--:--";
+  if (liveClock) liveClock.textContent = data.now_hhmm || "--:--";
+  if (usefulCenter) usefulCenter.textContent = `${pcts.useful_tasks ?? 60}%`;
+
+  const groups = [
+    { key: "work", label: "Làm việc / Học", mins: data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
+    { key: "hygiene", label: "Vệ sinh & Sinh hoạt", mins: data.hygiene_minutes || 0, pct: pcts.hygiene || 0, color: "#a78bfa" },
+    { key: "free", label: "Rảnh / Giải trí", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
+    { key: "unused", label: "Chưa sử dụng", mins: data.unused_minutes || 0, pct: pcts.unused || 0, color: "#334155" },
+  ];
+
+  // SVG Donut (r=44, circumference = 2*pi*44 ≈ 276.46)
+  const svg = document.getElementById("time-donut-svg");
+  if (svg) {
+    const C = 2 * Math.PI * 44;
+    let offset = 0;
+    const circles = groups
+      .map((g) => {
+        const dash = (Math.max(0, g.pct) / 100) * C;
+        const el = `<circle cx="60" cy="60" r="44" fill="transparent" stroke="${g.color}" stroke-width="15" stroke-dasharray="${dash.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+        offset += dash;
+        return el;
+      })
+      .join("");
+    svg.innerHTML = circles;
+  }
+
+  const legendEl = document.getElementById("time-donut-legend");
+  if (legendEl) {
+    legendEl.innerHTML = groups
+      .map(
+        (g) => `
+        <div class="legend-row">
+          <span class="legend-lbl"><i class="legend-dot" style="background:${g.color};"></i>${esc(g.label)}</span>
+          <span class="muted-xs">${g.pct}% (${Math.round(g.mins / 6) / 10}h)</span>
+        </div>`
+      )
+      .join("");
+  }
+
+  // 24h ruler (00:00 - 24:00) with 30-min ticks + live minute callout
+  const ruler = document.getElementById("day-ruler-track");
+  if (ruler) {
+    const segsHtml = (data.ruler_segments || [])
+      .map((seg) => {
+        const topPct = (seg.start_min / 1440) * 100;
+        const hPct = Math.max(0.6, ((seg.end_min - seg.start_min) / 1440) * 100);
+        return `<div class="ruler-seg cat-${esc(seg.category)}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;"></div>`;
+      })
+      .join("");
+
+    let ticksHtml = "";
+    for (let m = 0; m <= 1440; m += 30) {
+      const topPct = (m / 1440) * 100;
+      const isMajor = m % 180 === 0;
+      const hh = String(Math.floor(m / 60)).padStart(2, "0");
+      const mm = String(m % 60).padStart(2, "0");
+      ticksHtml += `<div class="ruler-tick ${isMajor ? "major" : ""}" style="top:${topPct.toFixed(2)}%;">${isMajor && m < 1440 ? `<span class="ruler-tick-lbl">${hh}:${mm}</span>` : ""}</div>`;
+    }
+
+    const nowMin = Math.max(0, Math.min(1440, Number(data.now_min || 0)));
+    const nowTopPct = (nowMin / 1440) * 100;
+    const nowBoxHtml = `
+      <div class="ruler-now-line" style="top:${nowTopPct.toFixed(2)}%;">
+        <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
+      </div>
+    `;
+    ruler.innerHTML = segsHtml + ticksHtml + nowBoxHtml;
+  }
+}
+
+async function checkMorningAndCornerPrompts() {
+  try {
+    const today = getLocalDateStr();
+    const [morning, checkin] = await Promise.all([
+      api(`/api/journal/morning?target_date=${today}`),
+      api(`/api/journal/checkin-status?target_date=${today}`),
+    ]);
+    if (checkin.analytics) renderTimeAnalytics(checkin.analytics);
+
+    const card = document.getElementById("corner-checkin-card");
+    if (card) card.classList.toggle("hidden", Boolean(checkin.busy_deferred));
+
+    // Show Morning Greeting on first launch of the day (if onboarding modal isn't open)
+    const goalsModalOpen = !document.getElementById("goals-modal")?.classList.contains("hidden");
+    if (!morning.asked_today && !goalsModalOpen) {
+      openMorningModal();
+    }
+  } catch (_) {}
+}
+
+window.submitTimeCheckin = async (status) => {
+  try {
+    const res = await api("/api/journal/checkin", {
+      method: "POST",
+      body: JSON.stringify({ status, duration_minutes: 30, target_date: getLocalDateStr() }),
+    });
+    if (res.analytics) renderTimeAnalytics(res.analytics);
+    const card = document.getElementById("corner-checkin-card");
+    if (status === "busy") {
+      if (card) card.classList.add("hidden");
+      showBanner("Đã ẩn khung hỏi — sẽ hỏi lại ở lần mở ứng dụng tiếp theo.");
+      return;
+    }
+    showBanner(status === "work" ? "Đã ghi nhận: Đang học / làm việc!" : "Đã ghi nhận: Đang rảnh / giải trí!");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+/* ==================== MIDDLE COLUMN: NEXT ACTION & TIMELINE ==================== */
 async function loadTimeline() {
   const data = await api(`/api/scheduler/timeline?target_date=${state.selectedDate}`);
   state.scheduleById = {};
@@ -894,6 +1044,7 @@ async function loadTimeline() {
   const s = data.stats;
   document.getElementById("mini-stats").textContent =
     `${s.done_tasks}/${s.total_tasks} xong • ${s.free_minutes}p rảnh${s.conflict_count ? ` • ${s.conflict_count} trùng` : ""}`;
+  loadTimeAnalytics();
 }
 
 function renderNextAction(na) {
@@ -935,9 +1086,8 @@ function renderTimeline(blocks) {
     .map((b) => {
       const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
-      const durMin = Math.max(5, Number(b.duration_minutes || (b.end_min - b.start_min) || 30));
       const subParts = [
-        `<span class="tl-est-time">${svgIcon("clock", true)} Dự kiến: ${esc(b.start_time)}–${esc(b.end_time)} (${durMin} phút)</span>`,
+        `<span class="tl-est-time">${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
       ];
       if (b.goal_title) subParts.push(`<span class="icon-heading">${svgIcon("target", true)} ${esc(b.goal_title)}</span>`);
       if (b.location) subParts.push(`<span class="icon-heading">${svgIcon("pin", true)} ${esc(b.location)}</span>`);
@@ -987,7 +1137,7 @@ function renderUntimed(items) {
       <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
         <div class="tl-body">
           <div><strong>[${esc(priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
-          <div class="tl-sub"><span class="tl-est-time">${svgIcon("clock", true)} Dự kiến: ${i.duration_minutes || 60} phút (chưa gán giờ bắt đầu)</span></div>
+          <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
         </div>
         <div class="tl-actions">
           <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
@@ -1111,6 +1261,8 @@ async function generateAndShowDailySummary() {
 function renderSummaryDetail(s) {
   document.getElementById("summary-modal-subtitle").textContent = `Cập nhật lúc ${s.updated_at}`;
   const d = s.details || {};
+  const pcts = d.time_analytics?.percentages || {};
+  const typePcts = d.type_percentages || {};
   const completedList = (d.completed_tasks || [])
     .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)}</span></div>`)
     .join("");
@@ -1118,11 +1270,22 @@ function renderSummaryDetail(s) {
     .map((t) => `<div class="editor-row"><span>[${esc(priorityLabel(t.priority))}] ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || "Linh hoạt")}</span></div>`)
     .join("");
 
+  const typeChips = Object.entries(typePcts)
+    .map(([k, v]) => `<div class="pct-chip"><span>${esc(k)}</span><strong>${v}%</strong></div>`)
+    .join("");
+
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
       <div class="kpi-box"><div class="kpi-val">${s.completed_count}</div><div class="kpi-lbl">Đã hoàn thành</div></div>
-      <div class="kpi-box"><div class="kpi-val">${s.pending_count}</div><div class="kpi-lbl">Còn dang dở</div></div>
-      <div class="kpi-box"><div class="kpi-val">${s.total_completed_minutes}p</div><div class="kpi-lbl">Tổng thời lượng</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.useful_tasks ?? 60}%</div><div class="kpi-lbl">Việc có ích (Học/Làm)</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.leisure_tasks ?? 40}%</div><div class="kpi-lbl">Giải trí / Rảnh</div></div>
+    </div>
+    <div class="pct-summary-grid">
+      <div class="pct-chip"><span>Làm việc / Học</span><strong>${pcts.work ?? 0}%</strong></div>
+      <div class="pct-chip"><span>Vệ sinh &amp; Sinh hoạt</span><strong>${pcts.hygiene ?? 0}%</strong></div>
+      <div class="pct-chip"><span>Rảnh / Giải trí</span><strong>${pcts.free ?? 0}%</strong></div>
+      <div class="pct-chip"><span>Chưa sử dụng</span><strong>${pcts.unused ?? 0}%</strong></div>
+      ${typeChips}
     </div>
     <div class="summary-text-pre">${esc(s.summary_text)}</div>
     ${completedList ? `<div><strong>Chi tiết đã xong</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
@@ -2019,6 +2182,7 @@ async function loadAllInitialData() {
   syncDateIfMidnightPassed();
   await loadGoalsContext();
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadQACategories(), loadNotes(), loadGeminiConfig()]);
+  await checkMorningAndCornerPrompts();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -2076,5 +2240,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   setInterval(() => {
     syncDateIfMidnightPassed();
-  }, 6000);
+    loadTimeAnalytics();
+  }, 30000);
 });

@@ -124,30 +124,42 @@ def test_voice_to_plan_conflict_and_goal_matching(client_and_ctx):
         },
     )
 
-    # Voice input matching user example + explicit overlapping task
-    voice_res = client.post(
+    # Single utterance = strictly ONE task, with conflict detection & goal matching
+    voice_res1 = client.post(
         "/api/voice/plan",
         json={
-            "transcript": "Hôm nay tôi cần làm báo cáo đồ án Python, xong đề cương Giải tích trước 5 giờ, lúc 14h30 họp nhóm",
+            "transcript": "Hôm nay lúc 14h30 họp nhóm đồ án Python",
             "target_date": today_str,
         },
     )
-    assert voice_res.status_code == 200
-    data = voice_res.json()
-    assert len(data["proposed_items"]) == 3
+    assert voice_res1.status_code == 200
+    data = voice_res1.json()
+    assert len(data["proposed_items"]) == 1
 
     # Conflict detected for 14:30 meeting overlapping 14:00-15:30 class
     assert len(data["conflicts"]) >= 1
     assert any("14:30" in c["message"] or "họp nhóm" in c["message"].lower() for c in data["conflicts"])
 
-    # Goal matching worked for Giải tích / Python
-    titles_and_goals = [(it["title"], it.get("goal_title")) for it in data["proposed_items"]]
-    assert any(g and ("Giải tích" in g or "Python" in g) for _, g in titles_and_goals)
+    # Goal matching worked for Python / Giải tích
+    assert data["proposed_items"][0].get("goal_title") and "Python" in data["proposed_items"][0]["goal_title"]
+
+    # Second single utterance with Giải tích before deadline -> 1 task aligned with Giải tích goal
+    voice_res2 = client.post(
+        "/api/voice/plan",
+        json={
+            "transcript": "Xong đề cương Giải tích trước 5 giờ chiều",
+            "target_date": today_str,
+        },
+    )
+    assert voice_res2.status_code == 200
+    data2 = voice_res2.json()
+    assert len(data2["proposed_items"]) == 1
+    assert data2["proposed_items"][0].get("goal_title") and "Giải tích" in data2["proposed_items"][0]["goal_title"]
 
     # Apply proposed items
-    apply_res = client.post("/api/voice/apply", json={"items": data["proposed_items"]})
+    apply_res = client.post("/api/voice/apply", json={"items": data["proposed_items"] + data2["proposed_items"]})
     assert apply_res.status_code == 200
-    assert apply_res.json()["saved_count"] == 3
+    assert apply_res.json()["saved_count"] == 2
 
 
 def test_portal_html_drop_and_duplicate_guard(client_and_ctx):
@@ -907,7 +919,7 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     assert "requestConfirmDelete" in app_js
     assert "undoLastDeletion" in app_js
     assert "stitchSpokenTranscript" in app_js
-    assert "Dự kiến:" in app_js
+    assert "b.start_time" in app_js and "b.end_time" in app_js
 
     # 4. Q&A snapshot restore endpoint works for Ctrl+Z undo
     snapshot = {
@@ -1001,3 +1013,89 @@ def test_intent_classification_and_simplified_goals_modal(client_and_ctx):
     assert "Tìm kiếm trên mạng" in app_js
     assert "Lưu vào lịch trình" in app_js
     assert "resolveUncertainIntent" in app_js
+
+
+def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    voice_svc = ctx.get_service("voice")
+    journal_svc = ctx.get_service("journal")
+
+    # 1. One utterance = strictly 1 task (exact user example -> 21:00 - 22:30)
+    ex = voice_svc.plan_from_transcript(
+        "Tối nay làm bài kiểm tra khai thác đội tàu từ 9h đến 10h30 tối",
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 15, 0),
+    )
+    assert len(ex["proposed_items"]) == 1
+    assert ex["proposed_items"][0]["start_time"] == "21:00"
+    assert ex["proposed_items"][0]["end_time"] == "22:30"
+
+    # Multi-clause spoken sentence MUST NOT be split into multiple tasks
+    no_split = voice_svc.plan_from_transcript(
+        "Chiều nay làm báo cáo rồi đọc tài liệu và kiểm tra mail lúc 16h đến 17h",
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 14, 0),
+    )
+    assert len(no_split["proposed_items"]) == 1
+
+    # 2. Condensed notes filter out filler/newlines
+    note_res = client.post(
+        "/api/capture/notes",
+        json={"title": "Ý chính", "content": "  \n  Dòng 1: API local \n  Dòng 1: API local \n  - Dòng 2: SQLite nhanh  \n"},
+    ).json()
+    assert note_res["summary"] == "Dòng 1: API local | Dòng 2: SQLite nhanh"
+
+    # 3. Morning check-in first open of day -> updates hygiene/sleep analytics
+    m0 = client.get("/api/journal/morning?target_date=2026-12-05").json()
+    assert m0["asked_today"] is False
+    m_save = client.post(
+        "/api/journal/morning",
+        json={"sleep_time": "23:30", "wake_time": "07:00", "morning_summary": "Vệ sinh cá nhân, ăn sáng", "target_date": "2026-12-05"},
+    )
+    assert m_save.status_code == 200
+    assert client.get("/api/journal/morning?target_date=2026-12-05").json()["asked_today"] is True
+
+    # 4. 60/40 unknown gap rule & 1440-minute invariant
+    # Between 07:45 and 12:45 (5h = 300m untracked) on 2026-12-05 at 12:45 -> 60% = 180m work, 40% = 120m free
+    analytics = journal_svc.compute_daily_time_analytics(
+        target_date="2026-12-05",
+        now_dt=datetime(2026, 12, 5, 12, 45),
+    )
+    assert analytics["unknown_elapsed_minutes"] == 300
+    assert analytics["inferred_work_minutes"] == 180
+    assert analytics["inferred_free_minutes"] == 120
+    assert (
+        analytics["work_minutes"]
+        + analytics["hygiene_minutes"]
+        + analytics["free_minutes"]
+        + analytics["unused_minutes"]
+    ) == 1440
+
+    # 5. Corner check-in: work/free updates analytics; busy hides within current launch & reappears on next launch
+    ck_work = client.post("/api/journal/checkin", json={"status": "work", "target_date": "2026-12-05"}).json()
+    assert ck_work["ok"] is True and ck_work["busy_deferred"] is False
+    ck_busy = client.post("/api/journal/checkin", json={"status": "busy", "target_date": "2026-12-05"}).json()
+    assert ck_busy["busy_deferred"] is True
+    assert client.get("/api/journal/checkin-status?target_date=2026-12-05").json()["busy_deferred"] is True
+    # Simulate restart (new boot_nonce on SecurityManager) -> busy prompt asks again
+    ctx.security.boot_nonce = "next-launch-nonce"
+    assert client.get("/api/journal/checkin-status?target_date=2026-12-05").json()["busy_deferred"] is False
+
+    # 6. End-of-day percentage summary
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Học môn Khai thác đội tàu", "target_date": "2026-12-05", "start_time": "14:00", "end_time": "16:00", "item_type": "task", "priority": 4},
+    )
+    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    assert "Việc có ích" in summary["summary_text"]
+    assert "type_percentages" in summary["details"]
+    assert "time_analytics" in summary["details"]
+
+    # 7. Verify 3-column HTML/CSS layout, donut chart, 24h ruler, morning modal, corner check-in
+    html = client.get("/").text
+    assert 'id="analytics-col"' in html
+    assert 'id="time-donut-svg"' in html
+    assert 'id="day-ruler-track"' in html
+    assert 'id="ruler-live-clock"' in html
+    assert 'id="morning-modal"' in html
+    assert 'id="corner-checkin-card"' in html

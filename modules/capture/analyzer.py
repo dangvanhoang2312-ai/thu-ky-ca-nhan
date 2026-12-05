@@ -22,6 +22,27 @@ from modules.scheduler.engine import make_fingerprint
 logger = logging.getLogger(__name__)
 
 
+def condense_note_text(raw_text: str, max_chars: int = 220) -> str:
+    """Condense raw capture/voice text into concise key points and discard filler/noise."""
+    if not raw_text:
+        return ""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for ln in re.split(r"[\r\n]+", raw_text):
+        cleaned = re.sub(r"\s+", " ", ln).strip(" -•*\t")
+        if len(cleaned) < 2:
+            continue
+        low = cleaned.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        lines.append(cleaned)
+    joined = " | ".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max_chars - 1].rstrip(" ,;|") + "…"
+
+
 class BaseCaptureAnalyzer(ABC):
     """Extensible strategy interface so local heuristics or Gemini/Antigravity can power inference."""
 
@@ -522,8 +543,8 @@ class CaptureService:
             return {"ok": True, "action": "save_schedule", "saved_count": len(saved), "skipped_duplicates": skipped}
 
         if action == "save_note":
-            title = (custom_title or analysis.get("suggested_title") or "Ghi chú mới").strip()
-            summary = analysis.get("summary") or row["raw_text"][:400]
+            title = (custom_title or analysis.get("suggested_title") or "Ghi chú mới").strip()[:100]
+            condensed = condense_note_text(analysis.get("summary") or row["raw_text"], max_chars=240)
             now = utc_now_iso()
             with self.ctx.db.session() as conn:
                 cur = conn.execute(
@@ -531,16 +552,17 @@ class CaptureService:
                     INSERT INTO notes(title, content, summary, tags, source_type, capture_id, created_at)
                     VALUES (?, ?, ?, ?, 'capture', ?, ?)
                     """,
-                    (title, row["raw_text"], summary, "auto-summary", capture_id, now),
+                    (title, condensed, condensed, "cot-loi", capture_id, now),
                 )
                 note_id = int(cur.lastrowid)
-                conn.execute("UPDATE captures SET status = 'confirmed' WHERE id = ?", (capture_id,))
+                # Drop verbose raw draft after distilling core note to save space
+                conn.execute("UPDATE captures SET status = 'confirmed', raw_text = '' WHERE id = ?", (capture_id,))
             self.ctx.emit_event(
                 "activity_recorded",
                 {
                     "event_type": "note_created",
                     "title": title,
-                    "details": summary[:120],
+                    "details": condensed[:120],
                 },
             )
             return {"ok": True, "action": "save_note", "note_id": note_id}
@@ -567,13 +589,15 @@ class CaptureService:
 
     def create_note(self, title: str, content: str, summary: str = "", tags: str = "") -> dict[str, Any]:
         now = utc_now_iso()
+        distilled = condense_note_text(summary or content, max_chars=240)
+        compact_content = condense_note_text(content, max_chars=360)
         with self.ctx.db.session() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO notes(title, content, summary, tags, source_type, capture_id, created_at)
                 VALUES (?, ?, ?, ?, 'manual', NULL, ?)
                 """,
-                (title.strip(), content.strip(), summary.strip() or content.strip()[:250], tags.strip(), now),
+                (title.strip()[:120], compact_content, distilled, tags.strip(), now),
             )
             row = conn.execute("SELECT * FROM notes WHERE id = ?", (cur.lastrowid,)).fetchone()
         res = dict(row)

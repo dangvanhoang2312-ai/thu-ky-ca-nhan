@@ -191,6 +191,36 @@
     </div>
   </div>
 
+  <!-- Morning Greeting Modal (First Open of Day) -->
+  <div id="morning-modal" class="overlay hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h3 class="icon-heading">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <span>Chào buổi sáng!</span>
+          </h3>
+          <p class="muted">Tối qua bạn ngủ lúc mấy giờ, sáng dậy mấy giờ và đã làm gì?</p>
+        </div>
+        <button type="button" class="btn-icon" id="close-morning-modal" aria-label="Đóng">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <form id="morning-checkin-form" class="stack-form">
+        <div class="settings-row">
+          <label class="muted-xs" for="morning-sleep-time">Tối qua ngủ lúc:</label>
+          <input type="time" id="morning-sleep-time" value="23:30" required />
+        </div>
+        <div class="settings-row">
+          <label class="muted-xs" for="morning-wake-time">Sáng nay dậy lúc:</label>
+          <input type="time" id="morning-wake-time" value="07:00" required />
+        </div>
+        <input type="text" id="morning-activity-summary" placeholder="VD: Vệ sinh cá nhân, ăn sáng, đọc tin..." />
+        <button type="submit" class="btn btn-primary btn-block">Cập nhật biểu đồ</button>
+      </form>
+    </div>
+  </div>
+
   <!-- MAIN SINGLE-SCREEN WORKSPACE (hidden until PIN check passes) -->
   <div id="app-shell" class="app-shell hidden">
     <!-- 1. Compact Header -->
@@ -252,9 +282,39 @@
       </div>
     </section>
 
-    <!-- 3. Two-Column Workspace (60% / 40%) -->
+    <!-- 3. Three-Column Workspace (Analytics Left + Schedule Middle + Feed Right) -->
     <main class="workspace">
-      <!-- LEFT COLUMN (60%): Next Action + Daily Timeline -->
+      <!-- OUTERMOST LEFT COLUMN: Real-Time 24h Pie Chart & 30-Min Time Ruler -->
+      <aside class="col-analytics" id="analytics-col">
+        <div class="panel analytics-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h3>Phân bổ 24h</h3>
+              <span class="mini-stats" id="analytics-now-badge">00:00</span>
+            </div>
+          </div>
+
+          <div class="donut-wrap">
+            <svg id="time-donut-svg" viewBox="0 0 120 120" class="time-donut-svg"></svg>
+            <div class="donut-center">
+              <strong id="donut-useful-pct">60%</strong>
+              <span>Có ích</span>
+            </div>
+          </div>
+
+          <div id="time-donut-legend" class="donut-legend"></div>
+
+          <div class="ruler-section">
+            <div class="ruler-header">
+              <span class="muted-xs">Trục 00:00 – 24:00 (30p)</span>
+              <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
+            </div>
+            <div id="day-ruler-track" class="day-ruler-track"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- MIDDLE COLUMN: Next Action + Compact Daily Timeline -->
       <section class="col-left">
         <!-- Next Action Hero Card -->
         <div class="next-action-card" id="next-action-card">
@@ -376,6 +436,16 @@
         </div>
       </aside>
     </main>
+
+    <!-- Corner Status Check-in Card -->
+    <div id="corner-checkin-card" class="corner-checkin hidden">
+      <div class="corner-checkin-q">Bạn đang làm gì với thời gian hiện tại?</div>
+      <div class="corner-checkin-btns">
+        <button type="button" class="btn btn-primary btn-sm" onclick="submitTimeCheckin('work')">Tôi đang học / làm việc</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="submitTimeCheckin('free')">Tôi đang rảnh / giải trí</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="submitTimeCheckin('busy')">Tôi đang bận (Hỏi lại sau)</button>
+      </div>
+    </div>
   </div>
 
   <div id="delete-confirm-popover" class="delete-popover hidden" role="dialog" aria-live="polite">
