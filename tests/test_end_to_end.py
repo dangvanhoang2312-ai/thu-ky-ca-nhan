@@ -788,11 +788,12 @@ def test_pin_boot_nonce_restart_and_token_header_enforcement(tmp_path: Path):
         assert c2.get("/api/goals/context").status_code == 401
         assert c2.get("/api/goals/context", headers={"X-Session-Token": old_token}).status_code == 401
 
-        # UI shell starts hidden until PIN unlock and exposes header Lock button
+        # UI shell starts hidden until PIN unlock (Lock action stays inside Settings modal cleanly)
         html_res = c2.get("/")
         assert html_res.status_code == 200
         assert 'id="app-shell" class="app-shell hidden"' in html_res.text
-        assert 'id="btn-header-lock"' in html_res.text
+        assert 'id="btn-header-lock"' not in html_res.text
+        assert 'id="btn-lock-now"' in html_res.text
 
         # Valid PIN unlocks and returns fresh session token
         login_res = c2.post("/api/auth/login", json={"pin": "2580"})
@@ -896,7 +897,7 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     assert plan_exact["needs_clarification"] is False
     assert plan_exact["clarification_questions"] == []
 
-    # 3. Priority levels standardized to "Ưu tiên mức 1..4" (no P1..P5 labels in UI/summary)
+    # 3. Auto-classified urgency labels (4 time tiers + Hàng ngày/Deadline; zero P1..P5 or Ưu tiên mức)
     client.post(
         "/api/scheduler/items",
         json={
@@ -908,13 +909,13 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
         },
     )
     summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
-    assert "Ưu tiên mức 4" in summary["summary_text"]
+    assert "Em nhắc anh" in summary["summary_text"] or "Cứ từ từ" in summary["summary_text"]
     assert "[P" not in summary["summary_text"]
 
     root_dir = Path(__file__).resolve().parent.parent
     index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
     app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
-    for lvl in ("Ưu tiên mức 1", "Ưu tiên mức 2", "Ưu tiên mức 3", "Ưu tiên mức 4"):
+    for lvl in ("Cứ từ từ", "Chuẩn bị dần đi", "Sắp tới rồi, sắp tới rồi", "Em nhắc anh", "Hàng ngày", "Deadline"):
         assert lvl in index_html
     assert ">P5<" not in index_html and ">P4<" not in index_html and ">P1<" not in index_html
     assert "Bạn có thực sự muốn hủy cái này không?" in index_html
@@ -1494,11 +1495,48 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
 
     assert 'class="schedule-top-split"' in index_html
     assert 'id="weekly-goals-card"' in index_html
-    assert 'id="wg-minutes"' in index_html
+    assert 'id="weekly-goal-form"' not in index_html
     assert 'id="btn-kr-mic"' in index_html
-    assert "width: 88px;\n  height: 88px;" in styles_css
-    assert ".purple-mark-btn" in styles_css
+    assert "width: 68px;\n  height: 68px;" in styles_css
+    assert ".purple-mark-btn" not in index_html
     assert "onZigzagDrop" in app_js
-    assert "toggleFixedPurple" in app_js
     assert "MỤC TIÊU TRONG TUẦN" in index_html
     assert "Nhận xét cuối ngày" in app_js
+
+
+def test_clean_topbar_hero_weekly_goals_auto_urgency_tiers_and_compact_zigzag(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    from datetime import date as _date, timedelta as _td
+    from modules.scheduler.engine import classify_task_urgency
+
+    # 1. Auto-urgency rules by days remaining + fixed/deadline isolation
+    ref = _date(2026, 12, 5)
+    assert classify_task_urgency((ref + _td(days=20)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Cứ từ từ"
+    assert classify_task_urgency((ref + _td(days=15)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Chuẩn bị dần đi"
+    assert classify_task_urgency((ref + _td(days=8)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Chuẩn bị dần đi"
+    assert classify_task_urgency((ref + _td(days=7)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Sắp tới rồi, sắp tới rồi"
+    assert classify_task_urgency((ref + _td(days=4)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Sắp tới rồi, sắp tới rồi"
+    assert classify_task_urgency((ref + _td(days=3)).isoformat(), "task", reference_date=ref)["urgency_label"] == "Em nhắc anh"
+    assert classify_task_urgency(ref.isoformat(), "task", reference_date=ref)["urgency_label"] == "Em nhắc anh"
+
+    # Dedicated Deadline & Hàng ngày never overridden by days remaining
+    assert classify_task_urgency((ref + _td(days=25)).isoformat(), "deadline", reference_date=ref)["urgency_label"] == "Deadline"
+    assert classify_task_urgency((ref + _td(days=25)).isoformat(), "fixed_class", reference_date=ref)["urgency_label"] == "Hàng ngày"
+    assert classify_task_urgency((ref + _td(days=25)).isoformat(), "fixed_routine", reference_date=ref)["urgency_label"] == "Hàng ngày"
+
+    # 2. Clean HTML/CSS/JS assertions (no header lock btn, no card pin btn, no bracket color labels, synced hero weekly goals, intact 24h ruler actions)
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="btn-header-lock"' not in index_html
+    assert "Cố định (Tím)" not in index_html
+    assert "Deadline (Đỏ)" not in index_html
+    assert "• Màu tím" not in app_js
+    assert "Cố định • Tím" not in app_js
+    assert "btn-ruler-save-work" in index_html
+    assert "btn-ruler-save-plan" in index_html
+    assert "btn-ruler-save-sleep" in index_html
+    assert "rgba(14, 165, 233, 0.14)" in styles_css
+    assert "classifyUrgency" in app_js

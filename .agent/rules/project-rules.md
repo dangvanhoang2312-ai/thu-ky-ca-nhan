@@ -20,7 +20,7 @@
   3. `Phản hồi AI`
 - **Thanh cuộn & Không gian thoáng:** Ẩn toàn bộ thanh cuộn màu trắng thô (`scrollbar-width: none` / `::-webkit-scrollbar` 0px) trên mọi cột và danh sách, vẫn giữ khả năng cuộn bằng con lăn chuột. Không nhồi nhét widget phụ vào khoảng trống tự nhiên.
 - **Định dạng ngày giờ & Năm:** Ẩn số năm thừa trên giao diện ngày/tuần/tháng và cột `Phản hồi AI` (`DD/MM • HH:MM`); chỉ hiển thị thông tin năm gọn gàng trong bộ chọn `Hôm nay / Tuần này / Tháng này / Năm này`.
-- **4 mức ưu tiên dạng chữ:** Luôn dùng `Ưu tiên mức 1` đến `Ưu tiên mức 4` (tuyệt đối không dùng nhãn `P1..P5`).
+- **Tự động phân loại 4 mức gấp theo ngày còn lại & 2 nhóm riêng:** Dùng tự động 4 mức (`Cứ từ từ` > 15 ngày, `Chuẩn bị dần đi` 8–15 ngày, `Sắp tới rồi, sắp tới rồi` 4–7 ngày, `Em nhắc anh` ≤ 3 ngày) và 2 nhóm tự chọn (`Deadline`, `Hàng ngày`); không dùng `P1..P5`, không chèn chữ giải thích màu trong ngoặc (`(Tím)`, `(Đỏ)`).
 - **Hoàn tác toàn diện (`Ctrl + Z`):** Mọi thao tác người dùng (`+30p`, `+60p`, `+90p`, lưu giờ ngủ, tick hoàn thành, chỉnh trên trục `00:00 – 24:00`, thêm/sửa/dời/xóa việc, mục tiêu) phải đẩy vào Undo stack để nhấn `Ctrl + Z` là khôi phục ngay.
 
 ## 4. Quy trình Kỹ thuật Bắt buộc

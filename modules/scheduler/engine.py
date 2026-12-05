@@ -55,6 +55,40 @@ def routine_applies_to_date(days_of_week: str, target_d: date) -> bool:
     return bool(tokens & DAY_ALIASES[wd])
 
 
+def classify_task_urgency(
+    target_date_str: str,
+    item_type: str = "task",
+    reference_date: date | None = None,
+) -> dict[str, Any]:
+    """Auto-classify regular tasks by days remaining; keep Deadline & Hàng ngày dedicated."""
+    if item_type in ("fixed_routine", "fixed_class"):
+        return {
+            "urgency_code": "daily_fixed",
+            "urgency_label": "Hàng ngày",
+            "color_group": "fixed",
+            "urgency_level": 0,
+        }
+    if item_type in ("deadline", "exam"):
+        return {
+            "urgency_code": "deadline",
+            "urgency_label": "Deadline",
+            "color_group": "deadline",
+            "urgency_level": 5,
+        }
+    ref = reference_date or date.today()
+    try:
+        days_left = (date.fromisoformat(target_date_str) - ref).days
+    except Exception:
+        days_left = 0
+    if days_left > 15:
+        return {"urgency_code": "tier_1", "urgency_label": "Cứ từ từ", "color_group": "tier_1", "urgency_level": 1}
+    if days_left >= 8:
+        return {"urgency_code": "tier_2", "urgency_label": "Chuẩn bị dần đi", "color_group": "tier_2", "urgency_level": 2}
+    if days_left >= 4:
+        return {"urgency_code": "tier_3", "urgency_label": "Sắp tới rồi, sắp tới rồi", "color_group": "tier_3", "urgency_level": 3}
+    return {"urgency_code": "tier_4", "urgency_label": "Em nhắc anh", "color_group": "tier_4", "urgency_level": 4}
+
+
 class FixedConflictError(ValueError):
     """Raised when a schedule item overlaps a protected fixed routine or sleep window."""
 
@@ -254,12 +288,13 @@ class SchedulerService:
         result = dict(row)
         result["duplicate_skipped"] = False
         if self.ctx:
+            urg = classify_task_urgency(result["target_date"], result.get("item_type", "task"))
             self.ctx.emit_event(
                 "activity_recorded",
                 {
                     "event_type": "task_added",
                     "title": result["title"],
-                    "details": f"{result.get('start_time') or 'Linh hoạt'} • P{result['priority']}",
+                    "details": f"{result.get('start_time') or 'Linh hoạt'} • {urg['urgency_label']}",
                     "log_date": result["target_date"],
                 },
             )
@@ -299,6 +334,10 @@ class SchedulerService:
                     (start_s, end_s),
                 ).fetchall()
             )
+        ref_d = date.today()
+        for it in items:
+            urg = classify_task_urgency(it["target_date"], it.get("item_type", "task"), reference_date=ref_d)
+            it.update(urg)
         goals_svc = self.ctx.get_service("goals") if self.ctx else None
         goals_ctx = goals_svc.get_current_context(scope=scope) if goals_svc else {"goals": [], "fixed_routines": []}
         goals = goals_ctx.get("goals", [])
@@ -334,7 +373,11 @@ class SchedulerService:
 
         with self.db.session() as conn:
             rows = conn.execute(query, params).fetchall()
-        return self.db.rows_to_dicts(rows)
+        out = self.db.rows_to_dicts(rows)
+        ref_d = date.today()
+        for it in out:
+            it.update(classify_task_urgency(it["target_date"], it.get("item_type", "task"), reference_date=ref_d))
+        return out
 
     def update_item(self, item_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id"}
@@ -382,12 +425,13 @@ class SchedulerService:
         res = dict(row)
         if self.ctx:
             ev_type = "task_completed" if fields.get("status") == "done" else "task_updated"
+            urg = classify_task_urgency(res["target_date"], res.get("item_type", "task"))
             self.ctx.emit_event(
                 "activity_recorded",
                 {
                     "event_type": ev_type,
                     "title": res["title"],
-                    "details": f"Trạng thái: {res['status']} • Ưu tiên mức {min(4, max(1, int(res['priority'])))}",
+                    "details": f"Trạng thái: {res['status']} • {urg['urgency_label']}",
                     "log_date": res["target_date"],
                 },
             )
@@ -419,6 +463,8 @@ class SchedulerService:
                         "end_min": e_min,
                         "item_type": "fixed_routine",
                         "color_group": "fixed",
+                        "urgency_label": "Hàng ngày",
+                        "urgency_level": 0,
                         "priority": 5,
                         "status": "fixed",
                         "category": r.get("category", "routine"),
@@ -437,6 +483,8 @@ class SchedulerService:
                         "end_min": e_min,
                         "item_type": "fixed_routine",
                         "color_group": "fixed",
+                        "urgency_label": "Hàng ngày",
+                        "urgency_level": 0,
                         "priority": 5,
                         "status": "fixed",
                         "category": r.get("category", "routine"),
@@ -453,6 +501,8 @@ class SchedulerService:
                         "end_min": 1440,
                         "item_type": "fixed_routine",
                         "color_group": "fixed",
+                        "urgency_label": "Hàng ngày",
+                        "urgency_level": 0,
                         "priority": 5,
                         "status": "fixed",
                         "category": r.get("category", "routine"),
@@ -573,7 +623,9 @@ class SchedulerService:
         timed_blocks: list[dict[str, Any]] = list(routines_blocks)
         untimed_tasks: list[dict[str, Any]] = []
 
+        ref_d = now.date()
         for item in db_items:
+            urg = classify_task_urgency(item["target_date"], item.get("item_type", "task"), reference_date=ref_d)
             if item.get("start_time"):
                 s_min = time_to_minutes(item["start_time"])
                 e_min = (
@@ -591,7 +643,9 @@ class SchedulerService:
                         "start_min": s_min,
                         "end_min": e_min,
                         "item_type": item["item_type"],
-                        "color_group": self._color_group_for_item(item["item_type"]),
+                        "color_group": urg["color_group"],
+                        "urgency_label": urg["urgency_label"],
+                        "urgency_level": urg["urgency_level"],
                         "priority": item["priority"],
                         "status": item["status"],
                         "source": item["source"],
@@ -602,6 +656,7 @@ class SchedulerService:
                     }
                 )
             else:
+                item.update(urg)
                 untimed_tasks.append(item)
 
         conflicts = self.find_conflicts(timed_blocks)

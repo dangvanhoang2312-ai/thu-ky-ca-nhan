@@ -65,9 +65,30 @@ const state = {
   pendingConflictRetry: null,
 };
 
+function classifyUrgency(targetDateStr, itemType = "task") {
+  if (itemType === "fixed_routine" || itemType === "fixed_class") {
+    return { code: "daily_fixed", label: "Hàng ngày", cls: "cg-fixed" };
+  }
+  if (itemType === "deadline" || itemType === "exam") {
+    return { code: "deadline", label: "Deadline", cls: "cg-deadline" };
+  }
+  const todayStr = getLocalDateStr();
+  let daysLeft = 0;
+  if (targetDateStr && /^\d{4}-\d{2}-\d{2}/.test(targetDateStr)) {
+    const [ty, tm, td] = todayStr.split("-").map(Number);
+    const [y, m, d] = targetDateStr.slice(0, 10).split("-").map(Number);
+    daysLeft = Math.round((new Date(y, m - 1, d) - new Date(ty, tm - 1, td)) / 86400000);
+  }
+  if (daysLeft > 15) return { code: "tier_1", label: "Cứ từ từ", cls: "tier-1" };
+  if (daysLeft >= 8) return { code: "tier_2", label: "Chuẩn bị dần đi", cls: "tier-2" };
+  if (daysLeft >= 4) return { code: "tier_3", label: "Sắp tới rồi, sắp tới rồi", cls: "tier-3" };
+  return { code: "tier_4", label: "Em nhắc anh", cls: "tier-4" };
+}
+
 function priorityLabel(p) {
   const n = Math.max(1, Math.min(4, Number(p) || 3));
-  return `Ưu tiên mức ${n}`;
+  const map = { 1: "Cứ từ từ", 2: "Chuẩn bị dần đi", 3: "Sắp tới rồi, sắp tới rồi", 4: "Em nhắc anh" };
+  return map[n];
 }
 
 function formatDayMonth(val) {
@@ -473,9 +494,7 @@ async function checkAuthAndBoot() {
   const auth = await api("/api/auth/status");
   state.pinEnabled = auth.pin_enabled;
   const btnLockSettings = document.getElementById("btn-lock-now");
-  const btnLockHeader = document.getElementById("btn-header-lock");
   if (btnLockSettings) btnLockSettings.classList.toggle("hidden", !auth.pin_enabled);
-  if (btnLockHeader) btnLockHeader.classList.toggle("hidden", !auth.pin_enabled);
 
   if (auth.locked) {
     enforceLockScreen();
@@ -572,8 +591,6 @@ function setupModalsAndAuth() {
       if (res.token) state.sessionToken = res.token;
       state.pinEnabled = true;
       document.getElementById("btn-lock-now").classList.remove("hidden");
-      const btnHeaderLock = document.getElementById("btn-header-lock");
-      if (btnHeaderLock) btnHeaderLock.classList.remove("hidden");
       document.getElementById("current-pin-group").classList.remove("hidden");
       document.getElementById("btn-disable-pin").classList.remove("hidden");
       document.getElementById("pin-new-input").value = "";
@@ -596,8 +613,6 @@ function setupModalsAndAuth() {
       state.pinEnabled = false;
       state.sessionToken = null;
       document.getElementById("btn-lock-now").classList.add("hidden");
-      const btnHeaderLock = document.getElementById("btn-header-lock");
-      if (btnHeaderLock) btnHeaderLock.classList.add("hidden");
       document.getElementById("current-pin-group").classList.add("hidden");
       document.getElementById("btn-disable-pin").classList.add("hidden");
       document.getElementById("pin-current-input").value = "";
@@ -611,13 +626,6 @@ function setupModalsAndAuth() {
   document.getElementById("btn-lock-now").addEventListener("click", async () => {
     await lockAppNow();
   });
-
-  const btnHeaderLock = document.getElementById("btn-header-lock");
-  if (btnHeaderLock) {
-    btnHeaderLock.addEventListener("click", async () => {
-      await lockAppNow();
-    });
-  }
 
   document.getElementById("btn-test-toast").addEventListener("click", async () => {
     const res = await api("/api/notifier/test-toast", { method: "POST" });
@@ -649,18 +657,16 @@ function renderWeeklyGoalsCard() {
   const weekGoals = state.goalsByScope?.week || [];
   if (countEl) countEl.textContent = `${weekGoals.length} mục tiêu`;
   if (!weekGoals.length) {
-    listEl.innerHTML = `<div class="muted-xs">Chưa có mục tiêu tuần. Nhập ở trên kèm số phút dự kiến.</div>`;
+    listEl.innerHTML = `<div class="muted">Chưa có mục tiêu tuần hiện tại.</div>`;
     return;
   }
   listEl.innerHTML = weekGoals
     .map((g) => {
       const est = Number(g.est_minutes || 60);
       return `
-        <div class="wg-row" data-ctx-type="goal" data-ctx-id="${g.id}">
-          <span class="wg-row-title" title="${esc(g.title)}">${esc(g.title)}</span>
-          <input type="number" class="wg-est-select" min="5" max="1440" step="5" value="${est}" style="width:52px;" title="Số phút dự kiến" onchange="updateWeeklyGoalMinutes(${g.id}, this.value)" />
-          <span class="muted-xs">p</span>
-          <button type="button" class="btn-icon" onclick="deleteGoalItem(${g.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
+        <div class="wg-row" data-ctx-type="goal" data-ctx-id="${g.id}" title="${esc(g.title)}">
+          <span class="wg-row-title">${esc(g.title)}</span>
+          <span class="badge badge-info">${est}p</span>
         </div>`;
     })
     .join("");
@@ -1438,7 +1444,7 @@ function renderDayGoalsStrip() {
   strip.classList.remove("hidden");
   strip.innerHTML = dayGoals
     .map(
-      (g) => `<span class="period-goal-chip" data-ctx-type="goal" data-ctx-id="${g.id}" title="Chuột phải để sửa nhanh">${svgIcon("target", true)} <strong>[${esc(priorityLabel(g.priority))}]</strong> ${esc(g.title)}</span>`
+      (g) => `<span class="period-goal-chip" data-ctx-type="goal" data-ctx-id="${g.id}" title="Chuột phải để sửa nhanh">${svgIcon("target", true)} ${esc(g.title)}</span>`
     )
     .join("");
 }
@@ -1497,7 +1503,7 @@ async function loadPeriodView(scope) {
         .map(
           (g) => `
           <div class="editor-row" data-ctx-type="goal" data-ctx-id="${g.id}">
-            <span><span class="prio-pill prio-${Math.max(1, Math.min(4, Number(g.priority) || 3))}">${esc(priorityLabel(g.priority))}</span> ${esc(g.title)}</span>
+            <span>${esc(g.title)}</span>
             <button class="btn-icon" onclick="deleteGoalItem(${g.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
           </div>`
         )
@@ -1520,17 +1526,17 @@ async function loadPeriodView(scope) {
     const itemsHtml = dayItems
       .map((it) => {
         const isDone = it.status === "done";
-        const prio = Math.max(1, Math.min(4, Number(it.priority) || 3));
-        const cls = it.item_type === "deadline" || it.item_type === "exam" ? "cg-deadline" : `prio-${prio}`;
+        const urg = classifyUrgency(it.target_date || isoStr, it.item_type);
+        const cls = urg.cls.replace("tier-", "prio-");
         const tLabel = it.start_time ? `${it.start_time}` : "";
         return `
-          <div class="cal-mini-task ${cls} ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}" title="${esc(it.title)} (${formatDayMonth(isoStr)}${tLabel ? ` • ${tLabel}` : ""})">
+          <div class="cal-mini-task ${cls} ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}" title="${esc(it.title)} • ${esc(urg.label)}">
             <span class="cal-mini-title">${tLabel ? `<b>${esc(tLabel)}</b> ` : ""}${esc(it.title)}</span>
             <button class="check-btn ${isDone ? "checked" : ""}" style="width:16px;height:16px;border-radius:4px;" onclick="markItemDone(${it.id}, '${isDone ? "pending" : "done"}')">${svgIcon("check", true)}</button>
           </div>`;
       })
       .join("");
-    const fixedBadge = fixedCount ? `<div class="cal-mini-task cg-fixed"><span class="cal-mini-title">${fixedCount} cố định</span></div>` : "";
+    const fixedBadge = fixedCount ? `<div class="cal-mini-task cg-fixed"><span class="cal-mini-title">${fixedCount} hàng ngày</span></div>` : "";
     return `
       <div class="cal-cell ${isoStr === todayIso ? "is-today" : ""}" onclick="if(!event.target.closest('button')) jumpToDay('${isoStr}')" title="Click để mở chi tiết ngày ${dayNumLabel}">
         <div class="cal-cell-date">${dayNumLabel}</div>
@@ -1550,8 +1556,8 @@ async function loadPeriodView(scope) {
       const mDone = mItems.filter((it) => it.status === "done").length;
       const rowsHtml = mItems.slice(0, 4).map((it) => {
         const isDone = it.status === "done";
-        const prio = Math.max(1, Math.min(4, Number(it.priority) || 3));
-        const cls = it.item_type === "deadline" || it.item_type === "exam" ? "cg-deadline" : `prio-${prio}`;
+        const urg = classifyUrgency(it.target_date || mStr, it.item_type);
+        const cls = urg.cls.replace("tier-", "prio-");
         return `
           <div class="cal-mini-task ${cls} ${isDone ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${it.id}">
             <span class="cal-mini-title"><b>${formatDayMonth(it.target_date)}</b> ${esc(it.title)}</span>
@@ -1642,7 +1648,8 @@ function renderNextAction(na) {
   document.getElementById("na-reason").textContent = na.reason || "";
   const tags = [];
   if (na.time_window) tags.push(`<span class="badge badge-info">${svgIcon("clock", true)} ${esc(na.time_window)}</span>`);
-  if (na.priority) tags.push(`<span class="badge">${esc(priorityLabel(na.priority))}</span>`);
+  if (na.urgency_label) tags.push(`<span class="badge">${esc(na.urgency_label)}</span>`);
+  else if (na.priority) tags.push(`<span class="badge">${esc(priorityLabel(na.priority))}</span>`);
   document.getElementById("na-meta").innerHTML = tags.join("");
 
   const actions = document.getElementById("na-actions");
@@ -1719,7 +1726,7 @@ function renderZigzagRoadmap(blocks) {
     return;
   }
 
-  const COLS = 3;
+  const COLS = 4;
   const rows = [];
   for (let i = 0; i < nodes.length; i += COLS) {
     rows.push(nodes.slice(i, i + COLS).map((node, localIdx) => ({ node, flatIdx: i + localIdx })));
@@ -1732,12 +1739,9 @@ function renderZigzagRoadmap(blocks) {
       const cardsHtml = rowItems
         .map(({ node: b, flatIdx }, cIdx) => {
           const isDone = b.status === "done";
-          const isPurple = b.color_group === "fixed" || b.item_type === "fixed_routine" || b.item_type === "fixed_class";
           const isItem = Boolean(b.item_id);
-          const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
-          const colorCls = isPurple
-            ? "cg-fixed"
-            : (b.color_group === "deadline" ? "cg-deadline" : `prio-${normPrio}`);
+          const urg = classifyUrgency(state.selectedDate, b.item_type);
+          const colorCls = urg.cls;
           const checkCtrl = isItem
             ? `<button type="button" class="check-btn zigzag-node-check ${isDone ? "checked" : ""}" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
             : "";
@@ -1854,35 +1858,25 @@ function renderTimeline(blocks) {
   el.innerHTML = sortedBlocks
     .map((b) => {
       const isDone = b.status === "done";
-      const isFixedRoutine = b.item_type === "fixed_routine";
-      const isPurple = b.color_group === "fixed" || isFixedRoutine || b.item_type === "fixed_class";
       const isItem = Boolean(b.item_id);
-      const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
-      const colorCls = isPurple
-        ? "cg-fixed"
-        : (b.color_group === "deadline" ? "cg-deadline" : `prio-${normPrio}`);
+      const urg = classifyUrgency(state.selectedDate, b.item_type);
 
       const subParts = [
         `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
+        `<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span>`,
       ];
-      if (isPurple) {
-        subParts.push(`<span class="badge">Cố định • Màu tím</span>`);
-      } else if (isItem) {
-        subParts.push(`<span class="prio-pill prio-${normPrio}">Mức ${normPrio}</span>`);
-      }
 
       let rightControls = "";
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
         rightControls = `
-          <button type="button" class="purple-mark-btn ${isPurple ? "active" : ""}" onclick="toggleFixedPurple(${b.item_id})" title="Đánh dấu Cố định / Quan trọng (Màu tím)">${svgIcon("pin", true)}</button>
           <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         `;
       }
 
       return `
-        <div class="tl-item ${colorCls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
+        <div class="tl-item ${urg.cls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
             <div class="tl-sub">${subParts.join("")}</div>
@@ -1904,15 +1898,14 @@ function renderUntimed(items) {
   sec.classList.remove("hidden");
   el.innerHTML = items
     .map((i) => {
-      const isPurple = i.item_type === "fixed_class";
+      const urg = classifyUrgency(i.target_date || state.selectedDate, i.item_type);
       return `
-      <div class="editor-row ${isPurple ? "cg-fixed" : ""} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
+      <div class="editor-row ${urg.cls} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
-          <div><strong>[${esc(isPurple ? "Cố định • Tím" : priorityLabel(i.priority))}]</strong> ${esc(i.title)}</div>
+          <div><span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>
           <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
         </div>
         <div class="tl-actions">
-          <button type="button" class="purple-mark-btn ${isPurple ? "active" : ""}" onclick="toggleFixedPurple(${i.id})" title="Đánh dấu Cố định / Quan trọng (Màu tím)">${svgIcon("pin", true)}</button>
           <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${i.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         </div>
@@ -1920,16 +1913,6 @@ function renderUntimed(items) {
     })
     .join("");
 }
-
-window.toggleFixedPurple = async (id) => {
-  const existing = state.scheduleById[id] || state.periodItemsById[id];
-  const prevType = existing?.item_type || "task";
-  const nextType = prevType === "fixed_class" ? "task" : "fixed_class";
-  await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ item_type: nextType }) });
-  pushUndoRecord({ kind: "schedule_patch", id, patch: { item_type: prevType }, label: `Màu tím "${existing?.title || ""}"` });
-  await reloadCurrentScheduleScope();
-  showBanner(nextType === "fixed_class" ? "Đã đánh dấu Cố định / Quan trọng (Màu tím)!" : "Đã bỏ đánh dấu Màu tím.");
-};
 
 window.openGoalsModal = openGoalsModal;
 window.markItemDone = async (id, status) => {
@@ -2003,7 +1986,7 @@ function setupTimelineHandlers() {
       method: "POST",
       body: JSON.stringify({
         title,
-        priority: Number(document.getElementById("pg-prio").value || 3),
+        priority: Number(document.getElementById("pg-prio")?.value || 3),
         scope: state.scheduleScope === "year" ? "year" : state.scheduleScope === "month" ? "month" : "week",
       }),
     });
@@ -2033,21 +2016,6 @@ function setupTimelineHandlers() {
     document.getElementById("pt-title").value = "";
     await loadPeriodView(state.scheduleScope);
     showBanner("Đã thêm công việc! (Ctrl+Z để hoàn tác)");
-  });
-
-  document.getElementById("weekly-goal-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const title = document.getElementById("wg-title").value.trim();
-    const mins = Math.max(5, Math.min(1440, Number(document.getElementById("wg-minutes")?.value || 60)));
-    if (!title) return;
-    await api("/api/goals/items", {
-      method: "POST",
-      body: JSON.stringify({ title, priority: 3, scope: "week", est_minutes: mins }),
-    });
-    document.getElementById("wg-title").value = "";
-    await loadGoalsContext();
-    if (state.scheduleScope === "week") await loadPeriodView("week");
-    showBanner(`Đã thêm mục tiêu tuần (${mins}p)!`);
   });
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
@@ -3279,23 +3247,12 @@ function setupRightClickContextMenu() {
     const parts = [];
 
     if (type === "schedule") {
-      const isPurple = item.item_type === "fixed_class" || item.color_group === "fixed";
       parts.push(
         `<button type="button" class="ctx-menu-item" onclick="handleCtxAction('toggle_done')">${isDone ? "Đánh dấu chưa xong" : "Đánh dấu hoàn thành"}</button>`
-      );
-      parts.push(
-        `<button type="button" class="ctx-menu-item" onclick="handleCtxAction('toggle_purple')">${isPurple ? "Bỏ đánh dấu Màu tím" : "Đánh dấu Cố định / Quan trọng (Màu tím)"}</button>`
       );
     }
     if (type === "schedule" || type === "goal" || type === "note") {
       parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('edit')">Sửa nhanh</button>`);
-    }
-    if (type === "schedule" || type === "goal") {
-      parts.push(
-        `<div class="ctx-prio-row">${[1, 2, 3, 4]
-          .map((p) => `<button type="button" class="ctx-prio-btn ${curPrio === p ? "active" : ""}" onclick="handleCtxAction('prio', ${p})">Mức ${p}</button>`)
-          .join("")}</div>`
-      );
     }
     if (type === "schedule") {
       parts.push(`<button type="button" class="ctx-menu-item" onclick="handleCtxAction('move_tomorrow')">Chuyển sang ngày mai</button>`);
@@ -3328,8 +3285,6 @@ function setupRightClickContextMenu() {
     try {
       if (action === "toggle_done" && type === "schedule") {
         await window.markItemDone(id, item.status === "done" ? "pending" : "done");
-      } else if (action === "toggle_purple" && type === "schedule") {
-        await window.toggleFixedPurple(id);
       } else if (action === "edit") {
         openQuickEditModal({ type, id, title: item.title, content: item.content, summary: item.summary });
       } else if (action === "prio") {

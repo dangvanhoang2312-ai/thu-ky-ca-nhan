@@ -18,7 +18,7 @@ from modules.capture.gemini_client import (
     _extract_json_block,
     post_generate_content_with_fallback,
 )
-from modules.scheduler.engine import routine_applies_to_date, time_to_minutes
+from modules.scheduler.engine import classify_task_urgency, routine_applies_to_date, time_to_minutes
 
 
 class GenerateSummaryPayload(BaseModel):
@@ -866,7 +866,8 @@ class JournalService:
             lines.append("\nViệc còn dang dở / cần tiếp tục:")
             for t in pending_tasks:
                 win = f"{t['start_time']}–{t['end_time']}" if t.get("start_time") else "Linh hoạt"
-                lines.append(f"  • [Ưu tiên mức {min(4, max(1, int(t['priority'])))}] {t['title']} ({win})")
+                urg = classify_task_urgency(t["target_date"], t.get("item_type", "task"))
+                lines.append(f"  • [{urg['urgency_label']}] {t['title']} ({win})")
 
         if qa_rows:
             lines.append(f"\nCâu hỏi đã giải đáp ({len(qa_rows)}):")

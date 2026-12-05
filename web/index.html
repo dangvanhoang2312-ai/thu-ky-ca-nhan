@@ -49,12 +49,6 @@
           <option value="week">Tuần này</option>
           <option value="month">Tháng này</option>
         </select>
-        <select id="new-goal-prio" title="Mức ưu tiên">
-          <option value="4">Ưu tiên mức 4</option>
-          <option value="3" selected>Ưu tiên mức 3</option>
-          <option value="2">Ưu tiên mức 2</option>
-          <option value="1">Ưu tiên mức 1</option>
-        </select>
         <button type="button" id="btn-goals-voice-all" class="btn btn-accent btn-sm btn-ico" title="Bấm nói / Bấm dừng">
           <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span>Nói</span>
@@ -231,10 +225,6 @@
           <span>Mục tiêu</span>
           <span id="onboarding-pill" class="pill-warn hidden">!</span>
         </button>
-        <button id="btn-header-lock" class="btn btn-ghost btn-ico hidden" title="Khóa ứng dụng bằng mã PIN">
-          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span>Khóa</span>
-        </button>
         <button id="btn-open-settings" class="btn btn-ghost btn-ico">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
           <span>Cài đặt</span>
@@ -382,7 +372,7 @@
             <div id="na-actions"></div>
           </div>
 
-          <!-- Weekly Goals Card with Manual Minutes Allocation (Right 50%) -->
+          <!-- Weekly Goals Hero Card (Right 50%, synchronized style with Next Action) -->
           <div class="weekly-goals-card" id="weekly-goals-card">
             <div class="section-row">
               <span class="na-eyebrow icon-heading">
@@ -391,14 +381,6 @@
               </span>
               <span id="wg-count" class="muted-xs">0 mục tiêu</span>
             </div>
-            <form id="weekly-goal-form" class="wg-form">
-              <input type="text" id="wg-title" placeholder="+ Mục tiêu tuần..." required />
-              <div class="wg-mins-wrap" title="Số phút dự kiến do bạn tự chọn">
-                <input type="number" id="wg-minutes" value="60" min="5" max="1440" step="5" />
-                <span class="muted-xs">p</span>
-              </div>
-              <button type="submit" class="btn btn-secondary btn-sm">+</button>
-            </form>
             <div id="weekly-goals-card-list" class="wg-list"></div>
           </div>
         </div>
@@ -430,12 +412,12 @@
             <div id="day-goals-strip" class="period-goals-strip hidden"></div>
 
             <div class="legend">
-              <span><i class="dot dot-fixed"></i>Cố định (Tím)</span>
-              <span><i class="dot dot-deadline"></i>Deadline (Đỏ)</span>
-              <span><i class="dot dot-prio1"></i>M1</span>
-              <span><i class="dot dot-prio2"></i>M2</span>
-              <span><i class="dot dot-prio3"></i>M3</span>
-              <span><i class="dot dot-prio4"></i>M4</span>
+              <span><i class="dot dot-fixed"></i>Hàng ngày</span>
+              <span><i class="dot dot-deadline"></i>Deadline</span>
+              <span><i class="dot dot-prio1"></i>Cứ từ từ</span>
+              <span><i class="dot dot-prio2"></i>Chuẩn bị dần đi</span>
+              <span><i class="dot dot-prio3"></i>Sắp tới rồi, sắp tới rồi</span>
+              <span><i class="dot dot-prio4"></i>Em nhắc anh</span>
             </div>
 
             <div id="timeline-list" class="timeline-grid"></div>
@@ -449,7 +431,7 @@
                 <option value="task">Việc</option>
                 <option value="deadline">Deadline</option>
                 <option value="exam">Thi</option>
-                <option value="fixed_class">Cố định</option>
+                <option value="fixed_class">Hàng ngày</option>
               </select>
               <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
             </form>
@@ -467,12 +449,6 @@
               </div>
               <form id="period-goal-form" class="inline-task-form" style="border-top:none;padding-top:0;">
                 <input type="text" id="pg-title" placeholder="+ Thêm mục tiêu cho giai đoạn này..." required />
-                <select id="pg-prio">
-                  <option value="4">Ưu tiên mức 4</option>
-                  <option value="3" selected>Ưu tiên mức 3</option>
-                  <option value="2">Ưu tiên mức 2</option>
-                  <option value="1">Ưu tiên mức 1</option>
-                </select>
                 <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
               </form>
               <div id="period-goals-list" class="period-list"></div>
