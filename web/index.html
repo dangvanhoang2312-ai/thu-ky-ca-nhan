@@ -231,8 +231,8 @@
     </div>
   </div>
 
-  <!-- MAIN SINGLE-SCREEN WORKSPACE -->
-  <div class="app-shell">
+  <!-- MAIN SINGLE-SCREEN WORKSPACE (hidden until PIN check passes) -->
+  <div id="app-shell" class="app-shell hidden">
     <!-- 1. Compact Header -->
     <header class="topbar">
       <div class="brand">
@@ -244,6 +244,10 @@
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
           <span>Mục tiêu</span>
           <span id="onboarding-pill" class="pill-warn hidden">!</span>
+        </button>
+        <button id="btn-header-lock" class="btn btn-ghost btn-ico hidden" title="Khóa ứng dụng bằng mã PIN">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Khóa</span>
         </button>
         <button id="btn-open-settings" class="btn btn-ghost btn-ico">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>

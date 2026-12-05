@@ -24,6 +24,8 @@ class SecurityManager:
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+        # Ephemeral per-process boot nonce: restarting the app invalidates prior sessions so PIN is always required
+        self.boot_nonce = secrets.token_hex(8)
         self._ensure_session_secret()
 
     def _ensure_session_secret(self) -> str:
@@ -79,22 +81,24 @@ class SecurityManager:
         return True
 
     def issue_session_token(self) -> str:
-        """Create a signed local session token."""
+        """Create a signed local session token bound to this process boot."""
         secret = self._ensure_session_secret().encode("utf-8")
         expires_at = str(int(time.time()) + SESSION_TTL_SECONDS)
         nonce = secrets.token_hex(12)
-        payload = f"{expires_at}.{nonce}"
+        payload = f"{expires_at}.{nonce}.{self.boot_nonce}"
         sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
     def verify_session_token(self, token: str | None) -> bool:
-        """Validate HMAC signature and expiration of a session token."""
+        """Validate HMAC signature, boot_nonce, and expiration of a session token."""
         if not token:
             return False
         parts = token.split(".")
-        if len(parts) != 3:
+        if len(parts) != 4:
             return False
-        expires_str, nonce, sig = parts
+        expires_str, nonce, token_boot, sig = parts
+        if not hmac.compare_digest(token_boot, self.boot_nonce):
+            return False
         try:
             expires_at = int(expires_str)
         except ValueError:
@@ -102,15 +106,15 @@ class SecurityManager:
         if time.time() > expires_at:
             return False
         secret = self._ensure_session_secret().encode("utf-8")
-        payload = f"{expires_str}.{nonce}"
+        payload = f"{expires_str}.{nonce}.{token_boot}"
         expected_sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig, expected_sig)
 
     def is_request_authenticated(self, request: Request) -> bool:
-        """Return True if PIN is disabled or the request carries a valid session cookie."""
+        """Return True if PIN is disabled or the request carries a valid session cookie/header."""
         if not self.is_pin_enabled():
             return True
-        token = request.cookies.get(SESSION_COOKIE_NAME)
+        token = request.cookies.get(SESSION_COOKIE_NAME) or request.headers.get("X-Session-Token")
         return self.verify_session_token(token)
 
 

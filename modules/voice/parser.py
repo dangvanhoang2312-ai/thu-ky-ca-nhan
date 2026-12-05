@@ -136,13 +136,15 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
             "cleaned_title": cleaned,
         }
 
-    # 5. Period hint only ("buổi sáng", "chiều nay", "tối nay")
+    # 5. Period hint ("sáng hôm nay", "chiều hôm nay", "tối hôm nay", "trưa nay", ...)
     period_window = None
-    if any(w in lower for w in ("buổi sáng", "sáng nay", "sáng mai")):
+    if re.search(r"\b(?:buổi\s+sáng|sáng\s+hôm\s+nay|sáng\s+nay|sáng\s+mai|sáng)\b", lower):
         period_window = (390, 720)
-    elif any(w in lower for w in ("buổi chiều", "chiều nay", "chiều mai")):
-        period_window = (780, 1080)
-    elif any(w in lower for w in ("buổi tối", "tối nay", "tối mai")):
+    elif re.search(r"\b(?:buổi\s+trưa|trưa\s+hôm\s+nay|trưa\s+nay|trưa\s+mai|trưa)\b", lower):
+        period_window = (720, 810)
+    elif re.search(r"\b(?:buổi\s+chiều|chiều\s+hôm\s+nay|chiều\s+nay|chiều\s+mai|chiều)\b", lower):
+        period_window = (810, 1080)
+    elif re.search(r"\b(?:buổi\s+tối|tối\s+hôm\s+nay|tối\s+nay|đêm\s+nay|tối\s+mai|tối)\b", lower):
         period_window = (1110, 1380)
 
     return {
@@ -158,7 +160,7 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
 
 def _clean_task_title(raw: str) -> str:
     text = re.sub(
-        r"^(?:hôm nay|ngày mai|ngày kia|sáng nay|chiều nay|tối nay|tôi|mình)\s+",
+        r"^(?:buổi\s+(?:sáng|trưa|chiều|tối)|(?:sáng|trưa|chiều|tối|đêm)\s+(?:hôm\s+nay|nay|mai)|hôm\s+nay|ngày\s+mai|ngày\s+kia|tôi|mình)\s+",
         "",
         raw.strip(),
         flags=re.IGNORECASE,
@@ -178,8 +180,62 @@ def _clean_task_title(raw: str) -> str:
 class VoicePlannerService:
     """Turns Vietnamese voice transcripts into conflict-checked, goal-aligned schedule proposals."""
 
-    def __init__(self, ctx: AppContext) -> None:
+    def __init__(self, ctx: AppContext, transport: Any = None) -> None:
         self.ctx = ctx
+        self.transport = transport
+
+    def transcribe_audio_in_ram(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
+        """Transcribe Vietnamese speech strictly in RAM without ever writing an audio file to disk."""
+        if not audio_bytes or len(audio_bytes) < 64:
+            raise ValueError("Dữ liệu âm thanh quá ngắn hoặc không có tiếng.")
+
+        gemini_store = self.ctx.get_service("gemini_store")
+        if gemini_store is None or not gemini_store.is_active():
+            raise RuntimeError(
+                "Trình nhận dạng giọng nói trực tiếp trên WebView2 chưa nhận được chữ và chưa bật Gemini API Key để giải mã âm thanh từ RAM."
+            )
+
+        import base64
+        from modules.capture.gemini_client import post_generate_content_with_fallback
+
+        b64_data = ""
+        try:
+            b64_data = base64.b64encode(audio_bytes).decode("ascii")
+            body = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": mime_type, "data": b64_data}},
+                            {
+                                "text": (
+                                    "Nghe chính xác đoạn ghi âm tiếng Việt này và chuyển thành văn bản tiếng Việt thuần túy. "
+                                    "Chỉ trả về đúng câu nói nguyên văn, không thêm bình luận hay dấu ngoặc kép."
+                                )
+                            },
+                        ],
+                    }
+                ],
+                "generationConfig": {"temperature": 0.1},
+            }
+            data, _used_model = post_generate_content_with_fallback(
+                gemini_store,
+                body=body,
+                transport=self.transport,
+                timeout_seconds=25.0,
+            )
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError("Không nhận dạng được nội dung giọng nói.")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            transcript = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
+            if not transcript:
+                raise RuntimeError("Không nghe rõ nội dung giọng nói.")
+            return transcript
+        finally:
+            # Wipe in-memory audio buffers immediately after transcription
+            b64_data = ""
+            del audio_bytes
 
     def _match_goal(self, text: str, goals: list[dict[str, Any]]) -> dict[str, Any] | None:
         norm_text = strip_accents(text.lower())

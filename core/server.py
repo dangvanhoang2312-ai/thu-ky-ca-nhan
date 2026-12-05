@@ -62,7 +62,7 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry) -> 
             httponly=True,
             samesite="strict",
         )
-        return {"ok": True, "pin_enabled": True, "authenticated": True}
+        return {"ok": True, "pin_enabled": True, "authenticated": True, "token": token}
 
     @router.post("/auth/login")
     def auth_login(payload: PinAuthPayload, response: Response) -> dict[str, Any]:
@@ -75,7 +75,7 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry) -> 
             httponly=True,
             samesite="strict",
         )
-        return {"ok": True, "authenticated": True}
+        return {"ok": True, "authenticated": True, "token": token}
 
     @router.post("/auth/disable")
     def auth_disable(payload: PinAuthPayload, response: Response) -> dict[str, Any]:

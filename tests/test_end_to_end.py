@@ -705,7 +705,8 @@ def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
     main_src = (root_dir / "main.py").read_text(encoding="utf-8")
     assert 'SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")' in main_src
     assert "enable_desktop_hotkey=False" in main_src
-    assert "webview.start(func=_apply_windows_icon, icon=icon_arg)" in main_src
+    assert "webview.start(func=_on_started, icon=icon_arg)" in main_src
+    assert "CoreWebView2PermissionKind.Microphone" in main_src
     assert (root_dir / "assets" / "icon.ico").exists()
     assert (root_dir / "TroLyLichTrinh.lnk").exists()
     assert (root_dir / "ThuKyCuaHoang.lnk").exists()
@@ -732,3 +733,103 @@ def test_voice_goals_update_endpoint(client_and_ctx):
     ctx_res = client.get("/api/goals/context").json()
     assert ctx_res["onboarding_completed"] is True
     assert any("Giải tích" in g["title"] for g in ctx_res["goals"])
+
+
+def test_pin_boot_nonce_restart_and_token_header_enforcement(tmp_path: Path):
+    db_path = tmp_path / "restart_pin.db"
+    cfg = AppConfig(
+        host="127.0.0.1",
+        port=8798,
+        db_path=db_path,
+        captures_dir=tmp_path / "captures",
+        gemini_secret_path=tmp_path / "gemini_secret.json",
+    )
+
+    # First launch: set PIN and obtain X-Session-Token
+    modules1 = build_default_modules(enable_desktop_hotkey=False, enable_tray=False, send_os_toast=False)
+    app1, _reg1, _ctx1 = create_app(cfg, modules1, start_backgrounds=False)
+    with TestClient(app1) as c1:
+        setup_res = c1.post("/api/auth/setup", json={"current_pin": "", "new_pin": "2580"})
+        assert setup_res.status_code == 200
+        old_token = setup_res.json().get("token")
+        assert old_token
+        # Header auth works without cookies
+        c1.cookies.clear()
+        assert c1.get("/api/goals/context", headers={"X-Session-Token": old_token}).status_code == 200
+
+    # Second launch (restart): new boot_nonce invalidates previous token and forces lock screen
+    modules2 = build_default_modules(enable_desktop_hotkey=False, enable_tray=False, send_os_toast=False)
+    app2, _reg2, _ctx2 = create_app(cfg, modules2, start_backgrounds=False)
+    with TestClient(app2) as c2:
+        status = c2.get("/api/auth/status").json()
+        assert status["pin_enabled"] is True
+        assert status["locked"] is True
+
+        # Both unauthenticated and stale-token calls are blocked with 401
+        assert c2.get("/api/goals/context").status_code == 401
+        assert c2.get("/api/goals/context", headers={"X-Session-Token": old_token}).status_code == 401
+
+        # UI shell starts hidden until PIN unlock and exposes header Lock button
+        html_res = c2.get("/")
+        assert html_res.status_code == 200
+        assert 'id="app-shell" class="app-shell hidden"' in html_res.text
+        assert 'id="btn-header-lock"' in html_res.text
+
+        # Valid PIN unlocks and returns fresh session token
+        login_res = c2.post("/api/auth/login", json={"pin": "2580"})
+        assert login_res.status_code == 200
+        new_token = login_res.json().get("token")
+        assert new_token and new_token != old_token
+        c2.cookies.clear()
+        assert c2.get("/api/goals/context", headers={"X-Session-Token": new_token}).status_code == 200
+
+
+def test_voice_evening_today_system_time_and_ram_only_audio(client_and_ctx):
+    client, ctx, tmp = client_and_ctx
+    gemini_store = ctx.get_service("gemini_store")
+    voice_service = ctx.get_service("voice")
+    gemini_store.save(api_key="AIzaSyVoiceRamTest", model="gemini-3.5-flash-lite", enabled=True)
+
+    # Mock Gemini audio transcription without touching disk
+    def _mock_transcribe(request: httpx.Request) -> httpx.Response:
+        if "generateContent" in str(request.url):
+            payload = json.loads(request.content.decode("utf-8"))
+            parts = payload["contents"][0]["parts"]
+            assert any("inlineData" in p and p["inlineData"]["mimeType"] == "audio/wav" for p in parts)
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "tối hôm nay đọc sách 45 phút"}]}}]},
+            )
+        return httpx.Response(404)
+
+    voice_service.transport = httpx.MockTransport(_mock_transcribe)
+
+    # 1. Verify Parser maps "tối hôm nay" to evening window on system date
+    now_afternoon = datetime(2026, 12, 5, 14, 10)
+    plan_res = voice_service.plan_from_transcript(
+        "tối hôm nay đọc sách 45 phút",
+        target_date="2026-12-05",
+        now_dt=now_afternoon,
+    )
+    assert len(plan_res["proposed_items"]) == 1
+    slot = plan_res["proposed_items"][0]
+    assert slot["target_date"] == "2026-12-05"
+    assert slot["start_time"] >= "18:30"
+    assert slot["end_time"] <= "23:00"
+
+    # 2. Verify /api/voice/transcribe-ram processes raw WAV bytes strictly in RAM, auto-schedules, and leaves ZERO audio files on disk
+    fake_wav = b"RIFF" + b"\x00" * 4 + b"WAVEfmt " + b"\x00" * 28 + b"data" + b"\x01\x02" * 512
+    ram_res = client.post(
+        f"/api/voice/transcribe-ram?mode=plan&target_date={date.today().isoformat()}",
+        content=fake_wav,
+        headers={"Content-Type": "audio/wav"},
+    )
+    assert ram_res.status_code == 200
+    body = ram_res.json()
+    assert body["transcript"] == "tối hôm nay đọc sách 45 phút"
+    assert body["applied"]["saved_count"] == 1
+
+    # Confirm ZERO audio files written anywhere in tmp workspace
+    audio_exts = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".aac"}
+    found_audio = [p for p in tmp.rglob("*") if p.is_file() and p.suffix.lower() in audio_exts]
+    assert found_audio == []

@@ -45,8 +45,10 @@ const state = {
   notes: [],
   qaCategories: [],
   recognition: null,
+  voiceSession: null,
   isRecording: false,
   activeGoalMicBtn: null,
+  sessionToken: null,
 };
 
 function esc(str) {
@@ -63,14 +65,67 @@ function showBanner(msg, isError = false) {
   setTimeout(() => el.classList.add("hidden"), 3400);
 }
 
+function enforceLockScreen() {
+  closeGoalsModal();
+  closeSettingsModal();
+  closeSummaryModal();
+  const shell = document.getElementById("app-shell");
+  if (shell) shell.classList.add("hidden");
+  ["timeline-list", "notes-list", "qa-categories-list"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  });
+  const naTitle = document.getElementById("na-title");
+  if (naTitle) naTitle.textContent = "Đã khóa";
+  const naReason = document.getElementById("na-reason");
+  if (naReason) naReason.textContent = "";
+  const liveBox = document.getElementById("active-assistant-card");
+  if (liveBox) {
+    liveBox.innerHTML = "";
+    liveBox.classList.add("hidden");
+  }
+  const lockScreen = document.getElementById("pin-lock-screen");
+  if (lockScreen) lockScreen.classList.remove("hidden");
+  const pinInput = document.getElementById("pin-login-input");
+  if (pinInput) {
+    pinInput.value = "";
+    setTimeout(() => pinInput.focus(), 40);
+  }
+}
+
+async function lockAppNow() {
+  try {
+    await fetch("/api/auth/lock", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: state.sessionToken ? { "X-Session-Token": state.sessionToken } : {},
+    });
+  } catch {
+    // ignore errors while locking
+  }
+  state.sessionToken = null;
+  enforceLockScreen();
+}
+
 async function api(path, options = {}) {
+  const isFormData = options.body instanceof FormData;
+  const isBinary = options.body instanceof ArrayBuffer || ArrayBuffer.isView(options.body);
+  const headers = { ...(options.headers || {}) };
+  if (!isFormData && !isBinary && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (state.sessionToken && !headers["X-Session-Token"]) {
+    headers["X-Session-Token"] = state.sessionToken;
+  }
+
   const res = await fetch(path, {
     credentials: "same-origin",
-    headers: options.body instanceof FormData ? {} : { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   if (res.status === 401) {
-    document.getElementById("pin-lock-screen").classList.remove("hidden");
+    state.sessionToken = null;
+    enforceLockScreen();
     throw new Error("Ứng dụng đang khóa PIN");
   }
   const data = await res.json().catch(() => ({}));
@@ -154,13 +209,18 @@ function switchRightPane(paneName) {
 async function checkAuthAndBoot() {
   const auth = await api("/api/auth/status");
   state.pinEnabled = auth.pin_enabled;
-  document.getElementById("btn-lock-now").classList.toggle("hidden", !auth.pin_enabled);
+  const btnLockSettings = document.getElementById("btn-lock-now");
+  const btnLockHeader = document.getElementById("btn-header-lock");
+  if (btnLockSettings) btnLockSettings.classList.toggle("hidden", !auth.pin_enabled);
+  if (btnLockHeader) btnLockHeader.classList.toggle("hidden", !auth.pin_enabled);
 
   if (auth.locked) {
-    document.getElementById("pin-lock-screen").classList.remove("hidden");
+    enforceLockScreen();
     return;
   }
   document.getElementById("pin-lock-screen").classList.add("hidden");
+  const shell = document.getElementById("app-shell");
+  if (shell) shell.classList.remove("hidden");
   await loadAllInitialData();
 }
 
@@ -180,7 +240,8 @@ function setupModalsAndAuth() {
     const pin = document.getElementById("pin-login-input").value;
     const errEl = document.getElementById("pin-login-error");
     try {
-      await api("/api/auth/login", { method: "POST", body: JSON.stringify({ pin }) });
+      const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ pin }) });
+      if (res.token) state.sessionToken = res.token;
       errEl.classList.add("hidden");
       document.getElementById("pin-login-input").value = "";
       await checkAuthAndBoot();
@@ -195,9 +256,14 @@ function setupModalsAndAuth() {
     const current_pin = document.getElementById("pin-current-input").value;
     const new_pin = document.getElementById("pin-new-input").value;
     try {
-      await api("/api/auth/setup", { method: "POST", body: JSON.stringify({ current_pin, new_pin }) });
+      const res = await api("/api/auth/setup", { method: "POST", body: JSON.stringify({ current_pin, new_pin }) });
+      if (res.token) state.sessionToken = res.token;
       state.pinEnabled = true;
       document.getElementById("btn-lock-now").classList.remove("hidden");
+      const btnHeaderLock = document.getElementById("btn-header-lock");
+      if (btnHeaderLock) btnHeaderLock.classList.remove("hidden");
+      document.getElementById("current-pin-group").classList.remove("hidden");
+      document.getElementById("btn-disable-pin").classList.remove("hidden");
       document.getElementById("pin-new-input").value = "";
       document.getElementById("pin-current-input").value = "";
       document.getElementById("pin-setup-msg").textContent = "Đã lưu mã PIN!";
@@ -216,7 +282,13 @@ function setupModalsAndAuth() {
     try {
       await api("/api/auth/disable", { method: "POST", body: JSON.stringify({ pin }) });
       state.pinEnabled = false;
+      state.sessionToken = null;
       document.getElementById("btn-lock-now").classList.add("hidden");
+      const btnHeaderLock = document.getElementById("btn-header-lock");
+      if (btnHeaderLock) btnHeaderLock.classList.add("hidden");
+      document.getElementById("current-pin-group").classList.add("hidden");
+      document.getElementById("btn-disable-pin").classList.add("hidden");
+      document.getElementById("pin-current-input").value = "";
       document.getElementById("pin-setup-msg").textContent = "Đã tắt khóa PIN.";
       showBanner("Đã tắt khóa PIN.");
     } catch (err) {
@@ -225,10 +297,15 @@ function setupModalsAndAuth() {
   });
 
   document.getElementById("btn-lock-now").addEventListener("click", async () => {
-    closeSettingsModal();
-    await api("/api/auth/lock", { method: "POST" });
-    await checkAuthAndBoot();
+    await lockAppNow();
   });
+
+  const btnHeaderLock = document.getElementById("btn-header-lock");
+  if (btnHeaderLock) {
+    btnHeaderLock.addEventListener("click", async () => {
+      await lockAppNow();
+    });
+  }
 
   document.getElementById("btn-test-toast").addEventListener("click", async () => {
     const res = await api("/api/notifier/test-toast", { method: "POST" });
@@ -282,46 +359,290 @@ window.removeDraftGoal = (idx) => { state.draftGoals.splice(idx, 1); renderGoals
 window.removeDraftRoutine = (idx) => { state.draftRoutines.splice(idx, 1); renderGoalsEditor(); };
 window.removeDraftFree = (idx) => { state.draftFree.splice(idx, 1); renderGoalsEditor(); };
 
-function startSingleFieldVoice(buttonEl, onFinalText) {
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const statusEl = document.getElementById("goals-mic-status");
-  if (!SpeechRec) {
-    showBanner("Trình duyệt/WebView chưa hỗ trợ nhận diện giọng nói; hãy nhập tay trực tiếp.", true);
-    return;
-  }
-  if (state.isRecording && state.recognition) {
-    state.recognition.stop();
-    return;
-  }
-  const rec = new SpeechRec();
-  rec.lang = "vi-VN";
-  rec.continuous = false;
-  rec.interimResults = true;
-  let transcript = "";
+function encodePCMChunksToWavBuffer(chunks, inputSampleRate) {
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.length;
+  if (!totalLen) return null;
 
-  rec.onstart = () => {
-    state.isRecording = true;
-    state.activeGoalMicBtn = buttonEl;
-    buttonEl.classList.add("recording-pulse");
-    if (statusEl) statusEl.textContent = "Đang nghe tiếng Việt...";
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+
+  const targetRate = 16000;
+  let samples = merged;
+  if (inputSampleRate && inputSampleRate > targetRate) {
+    const ratio = inputSampleRate / targetRate;
+    const newLen = Math.max(1, Math.floor(merged.length / ratio));
+    samples = new Float32Array(newLen);
+    for (let i = 0; i < newLen; i++) {
+      samples[i] = merged[Math.floor(i * ratio)];
+    }
+  }
+
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
   };
-  rec.onresult = (ev) => {
-    let txt = "";
-    for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + " ";
-    transcript = txt.trim();
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+
+  let idx = 44;
+  for (let i = 0; i < samples.length; i++, idx += 2) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(idx, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  merged.fill(0);
+  if (samples !== merged) samples.fill(0);
+  return buffer;
+}
+
+async function toggleClickVoiceCapture({
+  buttonEl,
+  statusEl,
+  inputEl,
+  idleLabel = null,
+  activeLabel = "Dừng",
+  mode = "text",
+  getTargetDate = null,
+  onTranscript = null,
+  onServerResult = null,
+}) {
+  if (state.voiceSession) {
+    await state.voiceSession.stop();
+    return;
+  }
+
+  const labelSpan = buttonEl ? buttonEl.querySelector("span") : null;
+  const originalLabel = idleLabel ?? (labelSpan ? labelSpan.textContent : null);
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  const session = {
+    stopped: false,
+    committedText: "",
+    interimText: "",
+    speechRec: null,
+    stream: null,
+    audioCtx: null,
+    processor: null,
+    gain: null,
+    pcmChunks: [],
+    inputSampleRate: 16000,
+    maxSamples: 16000 * 120,
+    totalSamples: 0,
+    stop: async () => {},
   };
-  rec.onerror = (ev) => {
-    if (statusEl) statusEl.textContent = `Lỗi Mic: ${ev.error}`;
-  };
-  rec.onend = () => {
+
+  // Start continuous in-RAM AudioContext capture (zero disk writes)
+  let hasMicStream = false;
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AudioCtx();
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      const gain = audioCtx.createGain();
+      gain.gain.value = 0;
+
+      session.stream = stream;
+      session.audioCtx = audioCtx;
+      session.processor = processor;
+      session.gain = gain;
+      session.inputSampleRate = audioCtx.sampleRate || 16000;
+      session.maxSamples = session.inputSampleRate * 120;
+
+      processor.onaudioprocess = (ev) => {
+        if (session.stopped || session.totalSamples >= session.maxSamples) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        session.pcmChunks.push(new Float32Array(ch));
+        session.totalSamples += ch.length;
+      };
+
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(audioCtx.destination);
+      hasMicStream = true;
+    } catch (micErr) {
+      if (!SpeechRec) {
+        showBanner(`Không thể bật Micro: ${micErr.message || "Chưa cấp quyền microphone"}`, true);
+        return;
+      }
+    }
+  } else if (!SpeechRec) {
+    showBanner("Thiết bị không hỗ trợ ghi âm hoặc nhận diện giọng nói.", true);
+    return;
+  }
+
+  // Run Web Speech API in continuous keepalive mode alongside RAM recorder
+  if (SpeechRec) {
+    const startSpeechRec = () => {
+      if (session.stopped) return;
+      const rec = new SpeechRec();
+      rec.lang = "vi-VN";
+      rec.continuous = true;
+      rec.interimResults = true;
+      let segmentFinal = "";
+
+      rec.onresult = (ev) => {
+        let segFinal = "";
+        let segInterim = "";
+        for (let i = 0; i < ev.results.length; i++) {
+          const piece = ev.results[i][0].transcript;
+          if (ev.results[i].isFinal) segFinal += piece + " ";
+          else segInterim += piece + " ";
+        }
+        segmentFinal = segFinal.trim();
+        session.interimText = segInterim.trim();
+        const combined = [session.committedText, segmentFinal, session.interimText].filter(Boolean).join(" ").trim();
+        if (inputEl && combined) inputEl.value = combined;
+      };
+
+      rec.onerror = () => {
+        // Keep RAM audio recording alive even if cloud SpeechRecognition errors
+      };
+
+      rec.onend = () => {
+        if (segmentFinal) {
+          session.committedText = [session.committedText, segmentFinal].filter(Boolean).join(" ").trim();
+          segmentFinal = "";
+        }
+        session.interimText = "";
+        if (!session.stopped) {
+          setTimeout(() => {
+            if (!session.stopped) {
+              try {
+                startSpeechRec();
+              } catch {
+                // ignore restart failures while RAM audio continues
+              }
+            }
+          }, 120);
+        }
+      };
+
+      session.speechRec = rec;
+      try {
+        rec.start();
+      } catch {
+        // ignore if hardware SpeechRecognition fails while RAM capture is active
+      }
+    };
+    startSpeechRec();
+  }
+
+  state.isRecording = true;
+  state.voiceSession = session;
+  state.activeGoalMicBtn = buttonEl || null;
+  if (buttonEl) buttonEl.classList.add("recording-pulse");
+  if (labelSpan && activeLabel) labelSpan.textContent = activeLabel;
+  if (statusEl) statusEl.textContent = hasMicStream ? "Đang thu âm (RAM)... Bấm lại để dừng." : "Đang nghe tiếng Việt... Bấm lại để dừng.";
+
+  session.stop = async () => {
+    if (session.stopped) return;
+    session.stopped = true;
     state.isRecording = false;
-    buttonEl.classList.remove("recording-pulse");
+    state.voiceSession = null;
     state.activeGoalMicBtn = null;
-    if (statusEl) statusEl.textContent = transcript ? `Đã nhận: "${transcript}"` : "";
-    if (transcript) onFinalText(transcript);
+
+    if (buttonEl) buttonEl.classList.remove("recording-pulse");
+    if (labelSpan && originalLabel !== null) labelSpan.textContent = originalLabel;
+
+    try {
+      session.speechRec?.stop();
+    } catch {
+      // ignore
+    }
+
+    let wavBuffer = encodePCMChunksToWavBuffer(session.pcmChunks, session.inputSampleRate);
+    for (const c of session.pcmChunks) c.fill(0);
+    session.pcmChunks.length = 0;
+
+    try {
+      session.processor?.disconnect();
+      session.gain?.disconnect();
+      session.stream?.getTracks().forEach((t) => t.stop());
+      await session.audioCtx?.close();
+    } catch {
+      // ignore cleanup errors
+    }
+
+    await new Promise((r) => setTimeout(r, 120));
+    const spokenText = [session.committedText, session.interimText].filter(Boolean).join(" ").trim() || (inputEl ? inputEl.value.trim() : "");
+
+    const clearWavRam = () => {
+      if (wavBuffer) {
+        new Uint8Array(wavBuffer).fill(0);
+        wavBuffer = null;
+      }
+    };
+
+    if (spokenText.length >= 2) {
+      clearWavRam();
+      if (statusEl) statusEl.textContent = `Đã nhận: "${spokenText}"`;
+      if (onTranscript) await onTranscript(spokenText);
+      return;
+    }
+
+    if (wavBuffer && wavBuffer.byteLength > 2000) {
+      if (statusEl) statusEl.textContent = "Đang xử lý giọng nói trên RAM...";
+      try {
+        const tDate = typeof getTargetDate === "function" ? getTargetDate() : getLocalDateStr();
+        const res = await api(
+          `/api/voice/transcribe-ram?mode=${encodeURIComponent(mode)}&target_date=${encodeURIComponent(tDate)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "audio/wav" },
+            body: wavBuffer,
+          }
+        );
+        if (inputEl && res.transcript) inputEl.value = res.transcript;
+        if (statusEl) statusEl.textContent = res.transcript ? `Đã nhận: "${res.transcript}"` : "";
+        if (onServerResult) await onServerResult(res);
+        else if (onTranscript && res.transcript) await onTranscript(res.transcript);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err.message;
+        showBanner(err.message, true);
+      } finally {
+        clearWavRam();
+      }
+      return;
+    }
+
+    clearWavRam();
+    if (statusEl) statusEl.textContent = "";
+    showBanner("Chưa thu được giọng nói. Hãy bấm Mic, nói rõ rồi bấm Dừng.", true);
   };
-  state.recognition = rec;
-  rec.start();
+}
+
+function startSingleFieldVoice(buttonEl, onFinalText) {
+  const statusEl = document.getElementById("goals-mic-status");
+  toggleClickVoiceCapture({
+    buttonEl,
+    statusEl,
+    idleLabel: buttonEl.querySelector("span") ? buttonEl.querySelector("span").textContent : null,
+    activeLabel: buttonEl.querySelector("span") ? "Dừng" : null,
+    mode: "text",
+    onTranscript: onFinalText,
+  });
 }
 
 function setupGoalsHandlers() {
@@ -939,47 +1260,31 @@ function setupQuickActionBar() {
     }
   });
 
-  // Web Speech API (vi-VN) for unified Mic button -> auto-analyze & auto-schedule today immediately
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  // Click-to-Start / Click-to-Stop in-RAM Mic capture -> auto-analyze local time & schedule today immediately
   micBtn.addEventListener("click", () => {
-    if (!SpeechRec) {
-      showBanner("Môi trường hiện tại chưa hỗ trợ SpeechRecognition; hãy nhập tay vào ô bên trái.", true);
-      input.focus();
-      return;
-    }
-    if (state.isRecording && state.recognition) {
-      state.recognition.stop();
-      return;
-    }
-    const rec = new SpeechRec();
-    rec.lang = "vi-VN";
-    rec.continuous = false;
-    rec.interimResults = true;
-
-    rec.onstart = () => {
-      state.isRecording = true;
-      micBtn.classList.add("recording-pulse");
-      micStatus.textContent = "Đang nghe tiếng Việt...";
-    };
-    rec.onresult = (event) => {
-      let txt = "";
-      for (let i = 0; i < event.results.length; i++) txt += event.results[i][0].transcript + " ";
-      input.value = txt.trim();
-    };
-    rec.onerror = (ev) => {
-      micStatus.textContent = `Mic: ${ev.error}`;
-    };
-    rec.onend = () => {
-      state.isRecording = false;
-      micBtn.classList.remove("recording-pulse");
-      micStatus.textContent = "";
-      const spoken = input.value.trim();
-      if (spoken) {
-        runVoicePlanAutoToday(spoken);
-      }
-    };
-    state.recognition = rec;
-    rec.start();
+    toggleClickVoiceCapture({
+      buttonEl: micBtn,
+      statusEl: micStatus,
+      inputEl: input,
+      idleLabel: "Mic",
+      activeLabel: "Dừng",
+      mode: "plan",
+      getTargetDate: () => getLocalDateStr(),
+      onTranscript: async (spoken) => {
+        await runVoicePlanAutoToday(spoken);
+      },
+      onServerResult: async (res) => {
+        setTimelineDateToToday(false);
+        switchRightPane("feed");
+        const appliedIds = (res.applied?.saved_items || []).map((x) => x.id);
+        if (appliedIds.length) {
+          await loadTimeline();
+          input.value = "";
+          showBanner(`Đã thu âm trên RAM & xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
+        }
+        if (res.plan) renderVoiceProposalInFeed(res.plan, appliedIds);
+      },
+    });
   });
 
   document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);

@@ -244,7 +244,9 @@ class BaseModule(ABC):
     def stop_background(self) -> None: ...
 ```
 
-### Luồng khởi động (`main.py`):
+- `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/lock`, `POST /api/auth/disable`: Bảo mật mã PIN cục bộ (`boot_nonce` xoay vòng mỗi lần khởi động app; cấp session qua `HttpOnly` cookie lẫn `X-Session-Token` RAM cho WebView2; ẩn `#app-shell` cho tới khi mở khóa).
+- `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** (`request.body()` -> xóa bộ nhớ ngay sau khi chuyển văn bản, tuyệt đối không lưu file audio xuống ổ cứng), đối chiếu ngày giờ hệ thống hiện tại (sáng/trưa/chiều/tối hôm nay) để tự động xếp lịch.
+- `GET/POST /api/capture/*`: Chụp vùng / đọc ảnh `Ctrl+V` trên bộ nhớ, lưu kho ghi chú.
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).

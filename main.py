@@ -166,26 +166,67 @@ def main() -> None:
     ico_path = config.assets_dir / "icon.ico"
     icon_arg = str(ico_path) if ico_path.exists() else None
 
-    def _apply_windows_icon() -> None:
-        if not icon_arg:
+    def _on_started() -> None:
+        native = getattr(window, "native", None)
+        if native is None:
             return
+
+        # 1. Apply Windows titlebar + taskbar icon cleanly on HWND
+        if icon_arg:
+            try:
+                hwnd = int(native.Handle.ToInt64())
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x00000010
+                WM_SETICON = 0x0080
+                ICON_SMALL = 0
+                ICON_BIG = 1
+                h_small = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+                h_big = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+                if h_small:
+                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+                if h_big:
+                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+            except Exception:
+                pass
+
+        # 2. Grant Microphone & ClipboardRead permissions for local 127.0.0.1 inside Edge WebView2
         try:
-            native = getattr(window, "native", None)
-            if native is None:
-                return
-            hwnd = int(native.Handle.ToInt64())
-            # Set Win32 HICON directly on HWND (safe across threads for taskbar + titlebar)
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x00000010
-            WM_SETICON = 0x0080
-            ICON_SMALL = 0
-            ICON_BIG = 1
-            h_small = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            h_big = ctypes.windll.user32.LoadImageW(None, icon_arg, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
-            if h_small:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
-            if h_big:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+            import System
+            import Microsoft.Web.WebView2.Core as WV2
+
+            allowed_origin = f"http://{ALLOWED_HOST}:{config.port}"
+
+            def _on_perm(_sender, perm_args) -> None:
+                try:
+                    uri = str(perm_args.Uri or "")
+                    if uri.startswith(allowed_origin) and perm_args.PermissionKind in (
+                        WV2.CoreWebView2PermissionKind.Microphone,
+                        WV2.CoreWebView2PermissionKind.ClipboardRead,
+                    ):
+                        perm_args.State = WV2.CoreWebView2PermissionState.Allow
+                        perm_args.Handled = True
+                except Exception:
+                    pass
+
+            def _attach_wv2_permissions() -> None:
+                try:
+                    wv = getattr(native, "webview", None)
+                    if wv is None:
+                        return
+                    if getattr(wv, "CoreWebView2", None) is not None:
+                        wv.CoreWebView2.PermissionRequested += _on_perm
+                    else:
+                        def _on_init(_s, init_args):
+                            if getattr(init_args, "IsSuccess", False) and getattr(wv, "CoreWebView2", None) is not None:
+                                wv.CoreWebView2.PermissionRequested += _on_perm
+                        wv.CoreWebView2InitializationCompleted += _on_init
+                except Exception:
+                    pass
+
+            if getattr(native, "InvokeRequired", False):
+                native.BeginInvoke(System.Action(_attach_wv2_permissions))
+            else:
+                _attach_wv2_permissions()
         except Exception:
             pass
 
@@ -202,7 +243,7 @@ def main() -> None:
     window.events.closing += _on_closing
 
     try:
-        webview.start(func=_apply_windows_icon, icon=icon_arg)
+        webview.start(func=_on_started, icon=icon_arg)
     finally:
         state["quitting"] = True
         server.should_exit = True
