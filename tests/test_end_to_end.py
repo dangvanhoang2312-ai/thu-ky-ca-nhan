@@ -1315,3 +1315,107 @@ def test_single_column_three_main_tabs_and_project_agent_rules_workflow(client_a
     assert rules_file.exists() and "127.0.0.1" in rules_file.read_text(encoding="utf-8")
     assert wf_file.exists() and "ARCHITECTURE.md" in wf_file.read_text(encoding="utf-8")
     assert "Phản hồi AI" in arch_file.read_text(encoding="utf-8")
+
+
+def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_review(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    journal_svc = ctx.get_service("journal")
+
+    # 1. Knowledge review endpoint: Gemini condenser (mocked HTTP) + SQLite persistence + local fallback
+    from modules.capture.gemini_client import GeminiConfigStore
+    store = GeminiConfigStore(ctx.config.gemini_secret_path)
+    store.save(api_key="AIzaDummyKey", model="gemini-3.5-flash-lite", enabled=True)
+
+    def _mock_kr(req: httpx.Request) -> httpx.Response:
+        if ":generateContent" in req.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "points": [
+                                                    "SQLite WAL giúp đọc/ghi đồng thời ổn định.",
+                                                    "FastAPI 127.0.0.1 bảo vệ dữ liệu cục bộ.",
+                                                ]
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    kr = journal_svc.generate_knowledge_review(
+        content="Hôm nay học về SQLite WAL và FastAPI chỉ bind loopback 127.0.0.1.",
+        target_date="2026-12-05",
+        use_gemini=True,
+        transport=httpx.MockTransport(_mock_kr),
+    )
+    assert kr["ok"] is True
+    assert kr["source_engine"].startswith("gemini:")
+    assert len(kr["core_points"]) == 2
+
+    fetched_kr = client.get("/api/journal/knowledge-review?target_date=2026-12-05").json()
+    assert fetched_kr["core_points"] == kr["core_points"]
+
+    # Local fallback test via API with Gemini disabled
+    client.post("/api/capture/gemini-config", json={"enabled": False})
+    kr_local = client.post(
+        "/api/journal/knowledge-review",
+        json={"content": "Học quy trình CI/CD; Ôn cấu trúc dữ liệu hàng đợi.", "target_date": "2026-12-04", "use_gemini": False},
+    )
+    assert kr_local.status_code == 200
+    assert kr_local.json()["source_engine"] == "local-condensed"
+
+    # 2. Upgraded summary includes knowledge_review & /api/journal/progress returns progress table
+    t_res = client.post(
+        "/api/scheduler/items",
+        json={"title": "Hoàn thiện module Knowledge", "target_date": "2026-12-05", "start_time": "14:00", "end_time": "15:30", "priority": 3},
+    ).json()
+    client.patch(f"/api/scheduler/items/{t_res['id']}", json={"status": "done"})
+    client.post("/api/journal/summary", json={"target_date": "2026-12-05"})
+    summary = client.get("/api/journal/summaries/2026-12-05").json()
+    assert len(summary["details"]["knowledge_review"]["core_points"]) == 2
+    assert "Kiến thức cốt lõi" in summary["summary_text"]
+    assert summary["total_completed_minutes"] == 90
+
+    prog = client.get("/api/journal/progress?target_date=2026-12-05").json()
+    assert len(prog["rows"]) >= 1
+    assert prog["rows"][0]["knowledge_count"] == 2
+    assert prog["week_summary"]["total_minutes"] >= 90
+
+    # 3. Verify silent shortcuts script + VBS launcher + UI updates
+    root_dir = Path(__file__).resolve().parent.parent
+    assert (root_dir / "launch_silent.vbs").exists()
+    assert (root_dir / "create_shortcuts.py").exists()
+    assert (root_dir / "ThuKyCuaHoang.lnk").exists()
+    assert (root_dir / "Thư ký của Hoàng.lnk").exists()
+
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert ">Hiệu suất</button>" in index_html
+    assert "Hiệu suất &amp; Thời gian" not in index_html
+    assert "Sinh nhật: 05/12" not in index_html
+    assert 'id="zigzag-roadmap-container"' in index_html
+    assert 'id="knowledge-review-panel"' in index_html
+    assert "Review kiến thức trong ngày" in index_html
+
+    assert ".zigzag-row.reverse" in styles_css
+    assert ".ai-split-grid" in styles_css
+    assert ".progress-table" in styles_css
+
+    assert "renderZigzagRoadmap" in app_js
+    assert "jumpToMonth" in app_js
+    assert "jumpToDay" in app_js
+    assert "progressTableHtml" in app_js

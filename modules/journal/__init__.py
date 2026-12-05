@@ -3,19 +3,32 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext, BaseModule
+from modules.capture.gemini_client import (
+    GeminiConfigStore,
+    _extract_json_block,
+    post_generate_content_with_fallback,
+)
 from modules.scheduler.engine import routine_applies_to_date, time_to_minutes
 
 
 class GenerateSummaryPayload(BaseModel):
     target_date: str | None = None
+
+
+class KnowledgeReviewPayload(BaseModel):
+    content: str = Field(default="", max_length=6000)
+    target_date: str | None = None
+    use_gemini: bool = True
 
 
 class SleepHoursPayload(BaseModel):
@@ -465,8 +478,205 @@ class JournalService:
             "top_recurring": top_recurring,
         }
 
+    def _local_condense_knowledge(self, raw_text: str) -> list[str]:
+        """Distill raw study text into at most 5 concise, storage-minimal core bullet points."""
+        cleaned = re.sub(r"^(?:xin chào|chào bạn|hôm nay|tóm lại|nói chung)[\s,:-]*", "", raw_text or "", flags=re.IGNORECASE)
+        chunks = [c.strip(" -•*\t\r\n") for c in re.split(r"[\r\n;]+|(?<=[.!?])\s+", cleaned) if c.strip(" -•*\t\r\n")]
+        seen: set[str] = set()
+        points: list[str] = []
+        for ch in chunks:
+            short = re.sub(r"\s+", " ", ch).strip()
+            if len(short) < 6:
+                continue
+            if len(short) > 130:
+                short = short[:127].rstrip() + "..."
+            key = short.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            points.append(short)
+            if len(points) >= 5:
+                break
+        return points
+
+    def get_knowledge_review(self, target_date: str | None = None) -> dict[str, Any]:
+        resolved_date = target_date or date.today().isoformat()
+        with self.ctx.db.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_knowledge_reviews WHERE review_date = ?",
+                (resolved_date,),
+            ).fetchone()
+        if not row:
+            return {
+                "review_date": resolved_date,
+                "core_points": [],
+                "condensed_text": "",
+                "source_engine": "none",
+                "updated_at": "",
+            }
+        d = dict(row)
+        d["core_points"] = json.loads(d.pop("core_points_json", "[]") or "[]")
+        return d
+
+    def generate_knowledge_review(
+        self,
+        content: str = "",
+        target_date: str | None = None,
+        use_gemini: bool = True,
+        transport: httpx.BaseTransport | None = None,
+    ) -> dict[str, Any]:
+        """Condense today's learned knowledge using Gemini (or compact local fallback) and persist in SQLite."""
+        resolved_date = target_date or date.today().isoformat()
+        raw_parts: list[str] = []
+        if (content or "").strip():
+            raw_parts.append(content.strip())
+
+        # Supplement with today's notes & Q&A topics if input is empty or brief
+        with self.ctx.db.session() as conn:
+            notes_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT title, summary FROM notes WHERE substr(created_at, 1, 10) = ? ORDER BY id DESC LIMIT 6",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            qa_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT question, answer FROM qa_items WHERE substr(created_at, 1, 10) = ? ORDER BY id DESC LIMIT 6",
+                    (resolved_date,),
+                ).fetchall()
+            )
+        if not raw_parts:
+            for n in notes_rows:
+                raw_parts.append(f"{n['title']}: {n.get('summary') or ''}")
+            for q in qa_rows:
+                raw_parts.append(f"{q['question']} -> {(q.get('answer') or '')[:140]}")
+
+        combined = "\n".join(p for p in raw_parts if p).strip()
+        if not combined:
+            raise ValueError("Hãy nhập hoặc dán nội dung kiến thức đã học hôm nay trước.")
+
+        points: list[str] = []
+        source_engine = "local-condensed"
+        store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
+        cfg = store.load()
+
+        if use_gemini and cfg.get("enabled") and cfg.get("api_key"):
+            prompt = (
+                "Bạn là trợ lý học tập tối giản. Hãy chắt lọc và cô đặc kiến thức dưới đây thành "
+                "tối đa 5 ý cốt lõi nhất, mỗi ý thật súc tích (dưới 18 từ), bỏ hết lời thừa để tốn ít dung lượng lưu trữ.\n"
+                'Trả về JSON duy nhất: {"points": ["Ý 1", "Ý 2"]}\n\n'
+                f"NỘI DUNG:\n{combined[:3500]}"
+            )
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.15, "maxOutputTokens": 450},
+            }
+            try:
+                resp_json, used_model = post_generate_content_with_fallback(
+                    store, body, transport=transport, timeout_seconds=20.0
+                )
+                cand_text = (
+                    resp_json.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                parsed = _extract_json_block(cand_text)
+                raw_pts = parsed.get("points") if isinstance(parsed, dict) else []
+                if isinstance(raw_pts, list):
+                    points = [re.sub(r"\s+", " ", str(p)).strip()[:140] for p in raw_pts if str(p).strip()][:5]
+                    if points:
+                        source_engine = f"gemini:{used_model}"
+            except Exception:
+                points = []
+
+        if not points:
+            points = self._local_condense_knowledge(combined)
+            source_engine = "local-condensed"
+
+        condensed_text = "\n".join(f"• {p}" for p in points)
+        now = utc_now_iso()
+        # Store compact trimmed raw_input <= 600 chars to keep DB lightweight
+        compact_raw = re.sub(r"\s+", " ", combined)[:600]
+
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_knowledge_reviews(
+                    review_date, raw_input, core_points_json, condensed_text, source_engine, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(review_date) DO UPDATE SET
+                    raw_input = excluded.raw_input,
+                    core_points_json = excluded.core_points_json,
+                    condensed_text = excluded.condensed_text,
+                    source_engine = excluded.source_engine,
+                    updated_at = excluded.updated_at
+                """,
+                (resolved_date, compact_raw, json.dumps(points, ensure_ascii=False), condensed_text, source_engine, now),
+            )
+        self.record_event("knowledge_reviewed", "Cô đặc kiến thức ngày", f"{len(points)} ý cốt lõi ({source_engine})", resolved_date)
+        return {
+            "ok": True,
+            "review_date": resolved_date,
+            "core_points": points,
+            "condensed_text": condensed_text,
+            "source_engine": source_engine,
+            "updated_at": now,
+        }
+
+    def get_progress_table(self, limit: int = 30, target_date: str | None = None) -> dict[str, Any]:
+        """Return day-by-day saved summary metrics plus week & month progress rollups."""
+        resolved_date = target_date or date.today().isoformat()
+        anchor = date.fromisoformat(resolved_date)
+        week_start = (anchor - timedelta(days=anchor.weekday())).isoformat()
+        month_prefix = resolved_date[:7]
+
+        summaries = self.list_summaries(limit=limit)
+        with self.ctx.db.session() as conn:
+            kr_rows = self.ctx.db.rows_to_dicts(
+                conn.execute("SELECT review_date, core_points_json FROM daily_knowledge_reviews").fetchall()
+            )
+        kr_map = {r["review_date"]: len(json.loads(r.get("core_points_json") or "[]")) for r in kr_rows}
+
+        rows: list[dict[str, Any]] = []
+        week_mins = 0
+        week_done = 0
+        month_mins = 0
+        month_done = 0
+        for s in summaries:
+            d_str = s["summary_date"]
+            det = s.get("details") or {}
+            ta = det.get("time_analytics") or {}
+            eff_pct = float((ta.get("percentages") or {}).get("work_vs_8h") or 0.0)
+            actual_mins = int(ta.get("actual_work_minutes") or s.get("total_completed_minutes") or 0)
+            kr_pts = det.get("knowledge_review", {}).get("core_points") or []
+            k_count = len(kr_pts) if kr_pts else kr_map.get(d_str, 0)
+            rows.append(
+                {
+                    "summary_date": d_str,
+                    "completed_count": int(s.get("completed_count") or 0),
+                    "pending_count": int(s.get("pending_count") or 0),
+                    "total_completed_minutes": actual_mins,
+                    "work_vs_8h_pct": eff_pct,
+                    "knowledge_count": k_count,
+                }
+            )
+            if week_start <= d_str <= resolved_date:
+                week_mins += actual_mins
+                week_done += int(s.get("completed_count") or 0)
+            if d_str.startswith(month_prefix):
+                month_mins += actual_mins
+                month_done += int(s.get("completed_count") or 0)
+
+        return {
+            "rows": rows,
+            "week_summary": {"completed_tasks": week_done, "total_minutes": week_mins},
+            "month_summary": {"completed_tasks": month_done, "total_minutes": month_mins},
+        }
+
     def generate_daily_summary(self, target_date: str | None = None) -> dict[str, Any]:
-        """Aggregate completed tasks, pending tasks, duration, notes, captures, Q&As, and logs for a date."""
+        """Aggregate completed tasks, pending tasks, duration, core knowledge, notes, Q&As, and logs for a date."""
         resolved_date = target_date or date.today().isoformat()
 
         with self.ctx.db.session() as conn:
@@ -513,9 +723,10 @@ class JournalService:
 
         completed_tasks = [t for t in schedule_rows if t["status"] == "done"]
         pending_tasks = [t for t in schedule_rows if t["status"] != "done"]
-        total_completed_minutes = sum(int(t.get("duration_minutes") or 0) for t in completed_tasks)
         analytics = self.compute_daily_time_analytics(resolved_date)
+        total_completed_minutes = int(analytics.get("actual_work_minutes") or sum(int(t.get("duration_minutes") or 0) for t in completed_tasks))
         comparative = self.compute_comparative_stats(resolved_date)
+        knowledge_review = self.get_knowledge_review(resolved_date)
         pcts = analytics["percentages"]
 
         # Task-type share breakdown (%)
@@ -569,7 +780,12 @@ class JournalService:
             for n in notes_rows[:5]:
                 lines.append(f"  • {n['title']}: {(n.get('summary') or '')[:120]}")
 
-        if not completed_tasks and not pending_tasks and not qa_rows and not notes_rows:
+        if knowledge_review.get("core_points"):
+            lines.append(f"\nKiến thức cốt lõi đã học được ({len(knowledge_review['core_points'])}):")
+            for pt in knowledge_review["core_points"]:
+                lines.append(f"  • {pt}")
+
+        if not completed_tasks and not pending_tasks and not qa_rows and not notes_rows and not knowledge_review.get("core_points"):
             lines.append("\nChưa có đầu việc, câu hỏi hay ghi chú nào được ghi nhận trong ngày này.")
 
         summary_text = "\n".join(lines)
@@ -597,6 +813,7 @@ class JournalService:
             ],
             "notes": notes_rows,
             "qa_items": qa_rows,
+            "knowledge_review": knowledge_review,
             "captures_count": len(capture_rows),
             "activity_count": len(activity_rows),
             "total_completed_minutes": total_completed_minutes,
@@ -719,6 +936,28 @@ def create_journal_router(service: JournalService) -> APIRouter:
             sleep_start=payload.sleep_start,
             sleep_end=payload.sleep_end,
         )
+
+    @router.get("/knowledge-review")
+    def get_knowledge_review(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+        return service.get_knowledge_review(target_date=target_date)
+
+    @router.post("/knowledge-review")
+    def post_knowledge_review(payload: KnowledgeReviewPayload) -> dict[str, Any]:
+        try:
+            return service.generate_knowledge_review(
+                content=payload.content,
+                target_date=payload.target_date,
+                use_gemini=payload.use_gemini,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/progress")
+    def get_progress_table(
+        limit: int = Query(default=30, ge=1, le=90),
+        target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    ) -> dict[str, Any]:
+        return service.get_progress_table(limit=limit, target_date=target_date)
 
     return router
 

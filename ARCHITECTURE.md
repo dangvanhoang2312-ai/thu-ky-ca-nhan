@@ -24,6 +24,8 @@ local-personal-assistant/
 │   ├── rules/project-rules.md  # Quy chuẩn bảo mật cục bộ, UI 1 cột 3 tab, ẩn scrollbar & Ctrl+Z
 │   └── workflows/update.md     # Workflow /update 4 bước (Commit trước -> Sửa -> Kiểm thử -> Cập nhật ARCHITECTURE & Commit)
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
+├── launch_silent.vbs           # Script chạy ngầm pythonw.exe (0 cửa sổ CMD)
+├── create_shortcuts.py         # Script tự tạo shortcut "Thư ký của Hoàng" ngoài Desktop & Start Menu gắn assets/icon.ico
 ├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
 ├── ThuKyCuaHoang.lnk           # Shortcut Windows "Thư ký của Hoàng" gắn icon assets/icon.ico
 ├── requirements.txt            # Danh sách thư viện Python
@@ -210,6 +212,15 @@ erDiagram
         TEXT created_at
         TEXT updated_at
     }
+    daily_knowledge_reviews {
+        INTEGER id PK
+        TEXT review_date UK
+        TEXT raw_input
+        TEXT core_points_json
+        TEXT condensed_text
+        TEXT source_engine
+        TEXT updated_at
+    }
 
     goals ||--o{ free_time_activities : "links"
     goals ||--o{ schedule_items : "aligns_with"
@@ -249,8 +260,12 @@ class BaseModule(ABC):
 - `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** (`request.body()` -> xóa bộ nhớ ngay sau khi chuyển văn bản, tuyệt đối không lưu file audio xuống ổ cứng), đối chiếu ngày giờ hệ thống hiện tại (sáng/trưa/chiều/tối hôm nay) để tự động xếp đúng 1 đầu việc duy nhất mỗi lượt nói.
 - `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`: Trả lịch trình sắp xếp tăng dần liên tục từ `00:00`, hỗ trợ xem Theo ngày / Tuần / Tháng / Năm.
 - `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`: Cập nhật phân bổ 8-8-8, chỉnh trực tiếp khung ngủ/học trên `Trục 00:00 – 24:00`, hỗ trợ `Ctrl + Z` hoàn tác toàn diện.
+- `GET/POST /api/journal/knowledge-review`, `GET /api/journal/progress`, `POST /api/journal/summary`: Chắt lọc kiến thức học được trong ngày qua Gemini (cô đặc tối đa 5 ý cốt lõi lưu SQLite `daily_knowledge_reviews`), kết hợp `Tổng kết ngày` hiển thị việc đã làm, tổng phút thực hiện, kiến thức cốt lõi, hiệu suất và bảng thống kê tiến độ ngày/tuần/tháng.
 - `GET/POST /api/capture/*`: Đọc ảnh `Ctrl+V` trên bộ nhớ, lưu kho ghi chú cô đặc & xóa ảnh tạm ngay lập tức.
-- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`):** Tab `Lịch trình` (mặc định), Tab `Hiệu suất & Thời gian` (biểu đồ tròn 24h theo chiều kim đồng hồ từ 12h + trục `00:00 – 24:00` tương tác trực tiếp), Tab `Phản hồi AI` (ẩn số năm thừa, ẩn thanh cuộn trắng thô). Sinh nhật Thư ký cố định tại `core.config.app_birthday` (`05/12/2026`).
+- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`):**
+  1. `Lịch trình` (mặc định): Xem Ngày / Tuần / Tháng / Năm (click ô tháng ở `Năm này` nhảy vào tháng đó; click ô ngày ở `Tháng này` mở chi tiết ngày đó).
+  2. `Hiệu suất`: Biểu đồ tròn 24h theo chiều kim đồng hồ từ 12h + `Trục 00:00 – 24:00` thu gọn bên trái + **Sơ đồ lộ trình Ziczac** (chỉ hiện tên việc, luồng Trái→Phải / Phải→Trái).
+  3. `Phản hồi AI`: Chia đôi 50/50 giữa khung **Phản hồi AI** (trái) và **Review kiến thức trong ngày** (phải). Sinh nhật Thư ký chỉ lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).

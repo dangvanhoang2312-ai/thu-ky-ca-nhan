@@ -403,7 +403,12 @@ function closeSummaryModal() { document.getElementById("summary-modal").classLis
 function switchMainTab(tabName) {
   document.querySelectorAll("[data-main-tab]").forEach((b) => b.classList.toggle("active", b.dataset.mainTab === tabName));
   document.querySelectorAll("[data-tab-panel]").forEach((p) => p.classList.toggle("active", p.dataset.tabPanel === tabName));
-  if (tabName === "analytics") loadTimeAnalytics();
+  if (tabName === "analytics") {
+    loadTimeAnalytics();
+    renderZigzagRoadmap(state.lastTimelineBlocks || []);
+  } else if (tabName === "ai") {
+    loadKnowledgeReview();
+  }
 }
 
 function switchRightPane(_paneName) {
@@ -1437,7 +1442,7 @@ async function loadPeriodView(scope) {
       .join("");
     const fixedBadge = fixedCount ? `<div class="cal-mini-task cg-fixed"><span class="cal-mini-title">${fixedCount} cố định</span></div>` : "";
     return `
-      <div class="cal-cell ${isoStr === todayIso ? "is-today" : ""}">
+      <div class="cal-cell ${isoStr === todayIso ? "is-today" : ""}" onclick="if(!event.target.closest('button')) jumpToDay('${isoStr}')" title="Click để mở chi tiết ngày ${dayNumLabel}">
         <div class="cal-cell-date">${dayNumLabel}</div>
         ${fixedBadge}
         ${itemsHtml}
@@ -1464,7 +1469,7 @@ async function loadPeriodView(scope) {
           </div>`;
       }).join("");
       monthCards += `
-        <div class="cal-year-card ${mStr === curMonthPrefix ? "is-current-month" : ""}">
+        <div class="cal-year-card ${mStr === curMonthPrefix ? "is-current-month" : ""}" onclick="if(!event.target.closest('button')) jumpToMonth('${mStr}-01')" title="Click để xem chi tiết Tháng ${String(m).padStart(2, "0")}/${yr}">
           <div class="section-row">
             <span class="cal-cell-date">Tháng ${String(m).padStart(2, "0")}/${yr}</span>
             <span class="muted-xs">${mDone}/${mItems.length}</span>
@@ -1571,6 +1576,94 @@ function renderConflicts(conflicts) {
     conflicts.map((c) => esc(c.message)).join(" • ");
 }
 
+window.jumpToMonth = async (isoDate) => {
+  state.selectedDate = isoDate;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = isoDate;
+  updateTodayButtonVisibility();
+  await switchScheduleScope("month");
+};
+
+window.jumpToDay = async (isoDate) => {
+  state.selectedDate = isoDate;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = isoDate;
+  updateTodayButtonVisibility();
+  await switchScheduleScope("day");
+};
+
+window.jumpToTimelineItem = async (itemId) => {
+  switchMainTab("schedule");
+  await switchScheduleScope("day");
+  setTimeout(() => {
+    const targetEl = document.querySelector(`[data-ctx-type="schedule"][data-ctx-id="${itemId}"]`);
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      targetEl.classList.add("tl-jump-highlight");
+      setTimeout(() => targetEl.classList.remove("tl-jump-highlight"), 1400);
+    }
+  }, 60);
+};
+
+function renderZigzagRoadmap(blocks) {
+  const box = document.getElementById("zigzag-roadmap-container");
+  const cnt = document.getElementById("zigzag-count");
+  if (!box) return;
+
+  const nodes = (blocks || []).filter((b) => b.item_type !== "free_optimized");
+  if (cnt) cnt.textContent = `${nodes.length} chặng`;
+
+  if (!nodes.length) {
+    box.innerHTML = `<div class="empty-state">Chưa có công việc trong ngày để vẽ sơ đồ lộ trình.</div>`;
+    return;
+  }
+
+  const COLS = 3;
+  const rows = [];
+  for (let i = 0; i < nodes.length; i += COLS) {
+    rows.push(nodes.slice(i, i + COLS));
+  }
+
+  box.innerHTML = rows
+    .map((rowItems, rIdx) => {
+      const isRev = rIdx % 2 === 1;
+      const hArrow = isRev ? "←" : "→";
+      const cardsHtml = rowItems
+        .map((b, cIdx) => {
+          const isDone = b.status === "done";
+          const isFixed = b.item_type === "fixed_routine";
+          const isItem = Boolean(b.item_id);
+          const normPrio = Math.max(1, Math.min(4, Number(b.priority) || 3));
+          const colorCls = isFixed
+            ? "cg-fixed"
+            : (b.color_group === "deadline" ? "cg-deadline" : `prio-${normPrio}`);
+          const checkCtrl = isItem
+            ? `<button type="button" class="check-btn ${isDone ? "checked" : ""}" style="width:18px;height:18px;border-radius:5px;" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
+            : "";
+          const clickAttr = isItem
+            ? `onclick="jumpToTimelineItem(${b.item_id})"`
+            : `onclick="switchMainTab('schedule')"`;
+          const arrowEl = cIdx < rowItems.length - 1 ? `<span class="zigzag-arrow">${hArrow}</span>` : "";
+          // Keep node clean: ONLY show task title (no hour strings)
+          return `
+            <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""}" ${clickAttr} title="${esc(b.title)}">
+              <span class="zigzag-node-title">${esc(b.title)}</span>
+              ${checkCtrl}
+            </div>
+            ${arrowEl}
+          `;
+        })
+        .join("");
+
+      const turnHtml =
+        rIdx < rows.length - 1
+          ? `<div class="zigzag-turn ${isRev ? "left" : "right"}">↓</div>`
+          : "";
+      return `<div class="zigzag-row ${isRev ? "reverse" : ""}">${cardsHtml}</div>${turnHtml}`;
+    })
+    .join("");
+}
+
 function renderTimeline(blocks) {
   const el = document.getElementById("timeline-list");
   const leftFixedSummary = document.getElementById("left-fixed-summary");
@@ -1578,6 +1671,9 @@ function renderTimeline(blocks) {
   const sortedBlocks = [...(blocks || [])].sort(
     (a, b) => (Number(a.start_min) || 0) - (Number(b.start_min) || 0) || (Number(a.end_min) || 0) - (Number(b.end_min) || 0)
   );
+  state.lastTimelineBlocks = sortedBlocks;
+  renderZigzagRoadmap(sortedBlocks);
+
   const fixedCount = sortedBlocks.filter((b) => b.item_type === "fixed_routine").length;
   const shortDate = formatDayMonth(state.selectedDate);
 
@@ -1810,26 +1906,82 @@ function setupTimelineHandlers() {
   document.getElementById("btn-daily-summary").addEventListener("click", generateAndShowDailySummary);
 }
 
-/* ==================== DAILY PROGRESS & END-OF-DAY SUMMARY ==================== */
+/* ==================== DAILY KNOWLEDGE REVIEW (GEMINI) & UPGRADED SUMMARY ==================== */
+async function loadKnowledgeReview() {
+  const box = document.getElementById("knowledge-review-output");
+  if (!box) return;
+  try {
+    const res = await api(`/api/journal/knowledge-review?target_date=${state.selectedDate}`);
+    renderKnowledgeReview(res);
+  } catch (_) {}
+}
+
+function renderKnowledgeReview(res) {
+  const box = document.getElementById("knowledge-review-output");
+  const badge = document.getElementById("kr-engine-badge");
+  if (!box) return;
+
+  const engine = res?.source_engine || "none";
+  if (badge) {
+    badge.textContent = engine.startsWith("gemini:") ? engine.replace("gemini:", "") : engine === "local-condensed" ? "Cô đặc cục bộ" : "Gemini";
+  }
+
+  const pts = res?.core_points || [];
+  if (!pts.length) {
+    box.innerHTML = `<div class="empty-state">Chưa có bản review kiến thức ngày ${esc(formatDayMonth(state.selectedDate))}. Nhập nội dung vừa học ở trên để cô đặc.</div>`;
+    return;
+  }
+
+  box.innerHTML =
+    pts.map((p) => `<div class="kr-point-card">• ${esc(stripYearInFeedback(p))}</div>`).join("") +
+    (res.updated_at ? `<div class="muted-xs">Lưu lúc ${esc(formatDayMonth(res.updated_at))}</div>` : "");
+}
+
+function setupKnowledgeReviewHandlers() {
+  const btn = document.getElementById("btn-generate-knowledge");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const inp = document.getElementById("knowledge-review-input");
+    const content = (inp?.value || "").trim();
+    btn.disabled = true;
+    try {
+      const res = await api("/api/journal/knowledge-review", {
+        method: "POST",
+        body: JSON.stringify({ content, target_date: state.selectedDate, use_gemini: true }),
+      });
+      renderKnowledgeReview(res);
+      if (inp) inp.value = "";
+      showBanner("Đã chắt lọc kiến thức cốt lõi & lưu SQLite!");
+    } catch (err) {
+      showBanner(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 async function generateAndShowDailySummary() {
   openSummaryModal();
   const box = document.getElementById("summary-detail-box");
-  box.innerHTML = `<div class="muted">Đang tổng hợp tiến trình ngày ${esc(state.selectedDate)}...</div>`;
+  box.innerHTML = `<div class="muted">Đang tổng hợp tiến trình ngày ${esc(formatDayMonth(state.selectedDate))}...</div>`;
   try {
     const summary = await api("/api/journal/summary", {
       method: "POST",
       body: JSON.stringify({ target_date: state.selectedDate }),
     });
-    const history = await api("/api/journal/summaries");
-    renderSummaryDetail(summary);
+    const [history, progressData] = await Promise.all([
+      api("/api/journal/summaries"),
+      api(`/api/journal/progress?target_date=${state.selectedDate}`),
+    ]);
+    renderSummaryDetail(summary, progressData);
     renderSummaryHistory(history, summary.summary_date);
-    showBanner(`Đã lưu bản tổng kết ngày ${summary.summary_date}!`);
+    showBanner(`Đã lưu bản tổng kết ngày ${formatDayMonth(summary.summary_date)}!`);
   } catch (err) {
     box.innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
   }
 }
 
-function renderSummaryDetail(s) {
+function renderSummaryDetail(s, progressData = null) {
   document.getElementById("summary-modal-subtitle").textContent = `Tổng kết ${formatDayMonth(s.summary_date)} • Cập nhật ${formatDayMonth(s.updated_at)}`;
   const d = s.details || {};
   const pcts = d.time_analytics?.percentages || {};
@@ -1838,6 +1990,7 @@ function renderSummaryDetail(s) {
   const lweek = cmp.last_week_avg || {};
   const mon = cmp.month_progress || {};
   const recurring = cmp.top_recurring || [];
+  const krPts = d.knowledge_review?.core_points || [];
 
   const todayPct = Math.min(100, Number(pcts.work_vs_8h || 0));
   const ydayPct = Math.min(100, Number(yday.work_vs_8h || 0));
@@ -1857,15 +2010,48 @@ function renderSummaryDetail(s) {
     : `<div class="muted-xs">Chưa có dữ liệu lặp lại.</div>`;
 
   const completedList = (d.completed_tasks || [])
-    .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)}</span></div>`)
+    .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)} (${t.duration_minutes || 60}p)</span></div>`)
     .join("");
+
+  const knowledgeHtml = krPts.length
+    ? `<div class="summary-chart-card"><strong>Kiến thức cốt lõi đã học được (${krPts.length} ý)</strong>${krPts
+        .map((p) => `<div class="kr-point-card">• ${esc(stripYearInFeedback(p))}</div>`)
+        .join("")}</div>`
+    : "";
+
+  const progRows = progressData?.rows || [];
+  const wkRoll = progressData?.week_summary || {};
+  const moRoll = progressData?.month_summary || {};
+  const progressTableHtml = progRows.length
+    ? `
+      <div class="summary-chart-card">
+        <div class="section-row">
+          <strong>Bảng thống kê tiến độ</strong>
+          <span class="muted-xs">Tuần: ${wkRoll.completed_tasks || 0} việc (${wkRoll.total_minutes || 0}p) • Tháng: ${moRoll.completed_tasks || 0} việc (${moRoll.total_minutes || 0}p)</span>
+        </div>
+        <table class="progress-table">
+          <thead><tr><th>Ngày</th><th>Việc xong</th><th>Thời lượng</th><th>Hiệu suất</th><th>Kiến thức</th></tr></thead>
+          <tbody>
+            ${progRows
+              .slice(0, 10)
+              .map(
+                (r) => `<tr><td>${esc(formatDayMonth(r.summary_date))}</td><td>${r.completed_count}/${r.completed_count + r.pending_count}</td><td>${r.total_completed_minutes}p</td><td>${r.work_vs_8h_pct}%</td><td>${r.knowledge_count} ý</td></tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>`
+    : "";
 
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
-      <div class="kpi-box"><div class="kpi-val">${s.completed_count}/${s.completed_count + s.pending_count}</div><div class="kpi-lbl">Việc xong hôm nay</div></div>
-      <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Hiệu suất chuẩn 8h</div></div>
-      <div class="kpi-box"><div class="kpi-val">${mon.total_work_hours ?? 0}h</div><div class="kpi-lbl">Tổng tháng (${mon.completion_rate_pct ?? 0}%)</div></div>
+      <div class="kpi-box"><div class="kpi-val">${s.completed_count}/${s.completed_count + s.pending_count}</div><div class="kpi-lbl">Việc đã làm</div></div>
+      <div class="kpi-box"><div class="kpi-val">${s.total_completed_minutes || 0}p</div><div class="kpi-lbl">Tổng phút thực hiện</div></div>
+      <div class="kpi-box"><div class="kpi-val">${pcts.work_vs_8h ?? 0}%</div><div class="kpi-lbl">Hiệu suất ngày (${mon.completion_rate_pct ?? 0}% tháng)</div></div>
     </div>
+
+    ${completedList ? `<div class="summary-chart-card"><strong>Các việc đã làm (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
+    ${knowledgeHtml}
 
     <div class="summary-chart-card">
       <strong>Biểu đồ so sánh hiệu suất Học/Làm (mục tiêu 8h)</strong>
@@ -1896,12 +2082,12 @@ function renderSummaryDetail(s) {
       </div>
     </div>
 
+    ${progressTableHtml}
+
     <div class="summary-chart-card">
       <strong>Tần suất lặp lại công việc</strong>
       ${recurHtml}
     </div>
-
-    ${completedList ? `<div><strong>Đã hoàn thành (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
   `;
 }
 
@@ -1916,16 +2102,19 @@ function renderSummaryHistory(list, activeDate) {
       (item) => `
       <button type="button" class="summary-hist-item ${item.summary_date === activeDate ? "active" : ""}" onclick="viewSavedSummary('${esc(item.summary_date)}')">
         <strong>${esc(formatDayMonth(item.summary_date))}</strong>
-        <div class="muted-xs">${item.completed_count} xong • ${item.pending_count} dở • ${item.total_completed_minutes}p</div>
+        <div class="muted-xs">${item.completed_count} xong • ${item.total_completed_minutes}p</div>
       </button>`
     )
     .join("");
 }
 
 window.viewSavedSummary = async (summaryDate) => {
-  const s = await api(`/api/journal/summaries/${summaryDate}`);
-  const history = await api("/api/journal/summaries");
-  renderSummaryDetail(s);
+  const [s, history, progressData] = await Promise.all([
+    api(`/api/journal/summaries/${summaryDate}`),
+    api("/api/journal/summaries"),
+    api(`/api/journal/progress?target_date=${summaryDate}`),
+  ]);
+  renderSummaryDetail(s, progressData);
   renderSummaryHistory(history, summaryDate);
 };
 
@@ -2932,7 +3121,7 @@ function setupRightClickContextMenu() {
 async function loadAllInitialData() {
   syncDateIfMidnightPassed();
   await loadGoalsContext();
-  await Promise.all([loadTimeline(), loadRecentCaptures(), loadQACategories(), loadNotes(), loadGeminiConfig()]);
+  await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadGeminiConfig()]);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -2941,6 +3130,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setup888AnalyticsHandlers();
   setupTimelineHandlers();
   setupQuickActionBar();
+  setupKnowledgeReviewHandlers();
   setupQAHandlers();
   setupGeminiHandlers();
   setupNotesHandlers();

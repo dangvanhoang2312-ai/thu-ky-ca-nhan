@@ -281,7 +281,7 @@
     <!-- 3. Single-Column 3-Tab Navigation -->
     <nav class="main-nav-tabs" id="main-view-tabs" aria-label="Điều hướng chính">
       <button type="button" class="main-nav-tab active" data-main-tab="schedule">Lịch trình</button>
-      <button type="button" class="main-nav-tab" data-main-tab="analytics">Hiệu suất &amp; Thời gian</button>
+      <button type="button" class="main-nav-tab" data-main-tab="analytics">Hiệu suất</button>
       <button type="button" class="main-nav-tab" data-main-tab="ai">Phản hồi AI</button>
       <span id="mic-status" class="muted-xs main-nav-status"></span>
     </nav>
@@ -327,11 +327,10 @@
 
               <div id="left-fixed-widget" class="left-widget-footer">
                 <span class="muted-xs" id="left-fixed-summary">0 việc cố định</span>
-                <span class="muted-xs" title="Sinh nhật Thư ký">Sinh nhật: 05/12</span>
               </div>
             </div>
 
-            <div class="ruler-section ruler-section-wide">
+            <div class="ruler-section ruler-section-narrow">
               <div class="ruler-header">
                 <span class="muted-xs">Trục 00:00 – 24:00</span>
                 <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
@@ -353,6 +352,14 @@
                   <button type="button" id="btn-ruler-save-sleep" class="btn btn-secondary btn-sm" title="Cập nhật khung giờ ngủ">Ngủ</button>
                 </div>
               </div>
+            </div>
+
+            <div class="zigzag-roadmap-panel" id="zigzag-roadmap-panel">
+              <div class="section-row">
+                <h3 style="margin:0;font-size:0.92rem;">Sơ đồ lộ trình trong ngày</h3>
+                <span id="zigzag-count" class="muted-xs">0 chặng</span>
+              </div>
+              <div id="zigzag-roadmap-container" class="zigzag-roadmap-container"></div>
             </div>
           </div>
         </div>
@@ -464,23 +471,42 @@
         </div>
       </section>
 
-      <!-- TAB 3: Clean AI Feedback Pane -->
+      <!-- TAB 3: 50/50 Split AI Feedback & Daily Knowledge Review -->
       <aside class="col-right main-tab-pane" data-tab-panel="ai">
-        <div class="panel assistant-panel">
-          <div class="panel-head">
-            <div class="panel-title-group">
-              <h3>Phản hồi AI</h3>
+        <div class="ai-split-grid">
+          <div class="panel assistant-panel ai-split-left">
+            <div class="panel-head">
+              <div class="panel-title-group">
+                <h3>Phản hồi AI</h3>
+              </div>
+            </div>
+
+            <!-- Assistant Feed (Voice Plan, Quick Q&A Google Grounding & Pasted Image Info) -->
+            <div id="pane-feed" class="right-pane active">
+              <div id="active-assistant-card" class="assistant-live-box hidden"></div>
+              <div class="feed-subhead">
+                <span>Phân tích gần đây</span>
+                <button id="btn-refresh-captures" class="btn-link">Làm mới</button>
+              </div>
+              <div id="capture-results-list" class="capture-results-list"></div>
             </div>
           </div>
 
-          <!-- Assistant Feed (Voice Plan, Quick Q&A Google Grounding & Pasted Image Info) -->
-          <div id="pane-feed" class="right-pane active">
-            <div id="active-assistant-card" class="assistant-live-box hidden"></div>
-            <div class="feed-subhead">
-              <span>Phân tích gần đây</span>
-              <button id="btn-refresh-captures" class="btn-link">Làm mới</button>
+          <div class="panel knowledge-review-panel ai-split-right" id="knowledge-review-panel">
+            <div class="panel-head">
+              <div class="panel-title-group">
+                <h3>Review kiến thức trong ngày</h3>
+              </div>
+              <span id="kr-engine-badge" class="badge badge-info">Gemini</span>
             </div>
-            <div id="capture-results-list" class="capture-results-list"></div>
+            <div class="kr-compose">
+              <textarea id="knowledge-review-input" rows="3" placeholder="Nhập hoặc dán nội dung vừa học hôm nay để Gemini chắt lọc thành ý cốt lõi gọn nhẹ..."></textarea>
+              <div class="row-actions" style="justify-content:space-between;margin-top:0;">
+                <span class="muted-xs">Tự động cô đặc &amp; lưu vào hồ sơ SQLite</span>
+                <button type="button" id="btn-generate-knowledge" class="btn btn-primary btn-sm">Chắt lọc &amp; Lưu</button>
+              </div>
+            </div>
+            <div id="knowledge-review-output" class="knowledge-review-output"></div>
           </div>
         </div>
       </aside>

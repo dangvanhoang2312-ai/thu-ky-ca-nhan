@@ -171,6 +171,16 @@ CREATE TABLE IF NOT EXISTS time_checkins (
 );
 
 CREATE INDEX IF NOT EXISTS idx_time_checkins_date ON time_checkins(log_date, id DESC);
+
+CREATE TABLE IF NOT EXISTS daily_knowledge_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_date TEXT NOT NULL UNIQUE,
+    raw_input TEXT NOT NULL DEFAULT '',
+    core_points_json TEXT NOT NULL DEFAULT '[]',
+    condensed_text TEXT NOT NULL DEFAULT '',
+    source_engine TEXT NOT NULL DEFAULT 'local',
+    updated_at TEXT NOT NULL
+);
 """
 
 
