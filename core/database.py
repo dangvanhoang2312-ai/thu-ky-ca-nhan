@@ -100,6 +100,29 @@ CREATE TABLE IF NOT EXISTS notification_log (
     title TEXT NOT NULL,
     sent_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS qa_categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    essence_summary TEXT NOT NULL DEFAULT '',
+    domain_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS qa_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id INTEGER NOT NULL REFERENCES qa_categories(id) ON DELETE CASCADE,
+    subtopic TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    classification_reason TEXT NOT NULL DEFAULT '',
+    search_engine TEXT NOT NULL DEFAULT 'web',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_qa_items_category ON qa_items(category_id, id DESC);
 """
 
 

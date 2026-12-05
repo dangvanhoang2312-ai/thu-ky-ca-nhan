@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ASSETS_DIR = BASE_DIR / "assets"
 DATA_DIR = BASE_DIR / "data"
 CAPTURES_DIR = DATA_DIR / "captures"
 WEB_DIR = BASE_DIR / "web"
@@ -28,6 +29,7 @@ class AppConfig:
     db_path: Path = DEFAULT_DB_PATH
     captures_dir: Path = CAPTURES_DIR
     web_dir: Path = WEB_DIR
+    assets_dir: Path = ASSETS_DIR
     gemini_secret_path: Path = DEFAULT_GEMINI_SECRET_PATH
     hotkey: str = "<ctrl>+<shift>+s"
     app_name: str = "Trợ Lý Lịch Trình Cục Bộ"

@@ -376,3 +376,88 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     # Static assets served locally
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
+    assert "btn-run-qa" in html
+    assert "qa-categories-list" in html
+    assert "/assets/icon.svg" in html
+
+    # Verify local date fix (no UTC toISOString().slice(0, 10) date bug)
+    app_js = client.get("/static/app.js").text
+    assert "getLocalDateStr" in app_js
+    assert "toISOString().slice(0, 10)" not in app_js
+
+    # Verify futuristic icon assets exist and are served
+    assert client.get("/assets/icon.svg").status_code == 200
+    assert client.get("/assets/icon.png").status_code == 200
+
+
+def test_quick_qa_web_search_and_semantic_domain_classification(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    qa_svc = ctx.get_service("qa")
+
+    # Mock online Google HTML search responses (offline deterministic test)
+    def _mock_web(request: httpx.Request) -> httpx.Response:
+        q = request.url.params.get("q", "")
+        if "MySQL" in q:
+            snippet = "B-Tree index trong MySQL giúp tăng tốc độ lọc WHERE và sắp xếp ORDER BY đáng kể."
+        elif "PostgreSQL" in q:
+            snippet = "Dùng EXPLAIN ANALYZE trong PostgreSQL để phát hiện Sequential Scan và tối ưu truy vấn."
+        else:
+            snippet = "Lãi suất kép tính theo công thức A = P * (1 + r/n)^(n*t) cho tiền gửi tích lũy."
+        html = f"""
+        <html><body>
+          <div class="g">
+            <a href="https://example.com/article"><h3>Kết quả Google: {q}</h3></a>
+            <div class="VwiC3b">{snippet}</div>
+          </div>
+        </body></html>
+        """
+        return httpx.Response(200, text=html)
+
+    qa_svc.search_client.transport = httpx.MockTransport(_mock_web)
+
+    # 1. First question (MySQL) -> creates new Database category
+    r1 = client.post("/api/qa/ask", json={"question": "Làm thế nào để tối ưu tốc độ truy vấn bằng index trong MySQL?"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["created_new_category"] is True
+    assert d1["search_engine"] == "google_search"
+    assert len(d1["sources"]) == 1
+    cat_db_id = d1["category"]["id"]
+
+    # 2. Second question (PostgreSQL, zero shared product keyword!) -> matches SAME Database category by essence
+    r2 = client.post("/api/qa/ask", json={"question": "Tại sao câu lệnh SELECT trên PostgreSQL bị chậm và cách dùng EXPLAIN?"})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["created_new_category"] is False
+    assert d2["category"]["id"] == cat_db_id
+
+    # 3. Third question (Compound interest - completely different essence) -> auto-creates NEW Finance category
+    r3 = client.post("/api/qa/ask", json={"question": "Lãi suất kép khi gửi tiết kiệm ngân hàng tính như thế nào?"})
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3["created_new_category"] is True
+    assert d3["category"]["id"] != cat_db_id
+
+    # Verify grouped categories endpoint
+    cats = client.get("/api/qa/categories").json()
+    assert len(cats) == 2
+    db_cat = next(c for c in cats if c["id"] == cat_db_id)
+    assert db_cat["item_count"] == 2
+
+    # Delete one item and verify remaining count updates cleanly
+    del_res = client.delete(f"/api/qa/items/{d1['id']}")
+    assert del_res.status_code == 200
+    cats_after = client.get("/api/qa/categories").json()
+    db_cat_after = next(c for c in cats_after if c["id"] == cat_db_id)
+    assert db_cat_after["item_count"] == 1
+
+
+def test_desktop_capture_non_blocking_controls(client_and_ctx):
+    _client, ctx, _tmp = client_and_ctx
+    desktop = ctx.get_service("desktop_capture")
+    assert desktop is not None
+    # Verify cancel_active_capture is safe when no overlay is open and trigger debounce works
+    assert desktop.cancel_active_capture() is False
+    desktop._cancel_active_overlay = lambda: None
+    assert desktop.cancel_active_capture() is True
+    desktop._cancel_active_overlay = None

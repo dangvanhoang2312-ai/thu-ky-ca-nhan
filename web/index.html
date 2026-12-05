@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Trợ Lý Lịch Trình Cá Nhân</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg" />
+  <link rel="alternate icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -102,7 +104,7 @@
       <!-- Gemini API Section -->
       <div class="settings-section">
         <div class="section-row">
-          <h4>✨ Gemini API (Đọc ảnh thông minh)</h4>
+          <h4>✨ Gemini API (Đọc ảnh & Tra cứu Google)</h4>
           <span id="gemini-status-pill" class="pill">OCR cục bộ</span>
         </div>
         <div class="gemini-key-wrap">
@@ -117,7 +119,7 @@
           </select>
           <label class="checkbox-inline">
             <input type="checkbox" id="gemini-enabled-toggle" checked />
-            <span>Bật đọc ảnh Gemini</span>
+            <span>Bật Gemini</span>
           </label>
         </div>
         <div class="settings-actions">
@@ -163,7 +165,7 @@
     <!-- 1. Compact Header -->
     <header class="topbar">
       <div class="brand">
-        <span class="brand-icon">⏱</span>
+        <img src="/assets/icon.png" class="brand-logo" alt="Logo" />
         <span class="brand-title">Trợ Lý Lịch Trình</span>
         <span class="local-chip">127.0.0.1</span>
       </div>
@@ -182,11 +184,13 @@
         type="text"
         id="quick-command-input"
         class="action-input"
-        placeholder="Nói hoặc nhập kế hoạch (VD: 'Làm báo cáo trước 5h chiều'), hoặc kéo-thả ảnh / HTML portal vào đây..."
+        placeholder="Nhập kế hoạch, câu hỏi tra cứu Google, hoặc kéo-thả ảnh / HTML portal..."
         autocomplete="off"
       />
       <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+      <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
       <button id="btn-run-quick-input" class="btn btn-primary">Lên lịch</button>
+      <button id="btn-run-qa" class="btn btn-accent" title="Tra Google/Web và tự phân loại theo bản chất">🔍 Hỏi nhanh</button>
       <button id="btn-upload-trigger" class="btn btn-secondary" title="Tải ảnh hoặc file HTML/Text từ Portal">📎 Ảnh / Portal</button>
     </section>
 
@@ -246,18 +250,19 @@
         </div>
       </section>
 
-      <!-- RIGHT COLUMN (40%): Assistant Feed & Quick Notes -->
+      <!-- RIGHT COLUMN (40%): Assistant Feed, Quick Q&A Taxonomy & Notes -->
       <aside class="col-right">
         <div class="panel assistant-panel">
           <div class="panel-head">
             <div class="seg-switch">
-              <button class="seg-btn active" data-pane="feed">✨ Trợ lý phản hồi</button>
+              <button class="seg-btn active" data-pane="feed">✨ Phản hồi</button>
+              <button class="seg-btn" data-pane="qa">🔍 Hỏi đáp (<span id="qa-count">0</span>)</button>
               <button class="seg-btn" data-pane="notes">📒 Ghi chú (<span id="notes-count">0</span>)</button>
             </div>
             <span id="mic-status" class="muted-xs"></span>
           </div>
 
-          <!-- Pane 1: Assistant Feed (Voice Plan & Smart Capture Auto-Results) -->
+          <!-- Pane 1: Assistant Feed (Voice Plan, Quick Q&A live answer & Smart Capture) -->
           <div id="pane-feed" class="right-pane active">
             <div id="active-assistant-card" class="assistant-live-box hidden"></div>
             <div class="feed-subhead">
@@ -267,7 +272,16 @@
             <div id="capture-results-list" class="capture-results-list"></div>
           </div>
 
-          <!-- Pane 2: Quick Notes -->
+          <!-- Pane 2: Quick Q&A Categories & Stored Answers -->
+          <div id="pane-qa" class="right-pane">
+            <div class="qa-quick-row">
+              <input type="search" id="qa-search" placeholder="Tìm trong kho hỏi đáp đã phân loại..." class="search-input" style="flex:1;" />
+              <button id="btn-refresh-qa" class="btn-link">Làm mới</button>
+            </div>
+            <div id="qa-categories-list" class="qa-categories-list"></div>
+          </div>
+
+          <!-- Pane 3: Quick Notes -->
           <div id="pane-notes" class="right-pane">
             <form id="manual-note-form" class="inline-note-form">
               <input type="text" id="note-title" placeholder="Tiêu đề ghi chú..." required />

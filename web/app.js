@@ -1,7 +1,15 @@
 /* Single-Screen Desktop Workspace Client (127.0.0.1 Local-Only) */
 
+function getLocalDateStr(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 const state = {
-  selectedDate: new Date().toISOString().slice(0, 10),
+  lastSystemDay: getLocalDateStr(),
+  selectedDate: getLocalDateStr(),
   goalsContext: { onboarding_completed: false, goals: [], fixed_routines: [], free_time_activities: [] },
   draftGoals: [],
   draftRoutines: [],
@@ -9,6 +17,7 @@ const state = {
   lastVoiceProposal: null,
   pinEnabled: false,
   notes: [],
+  qaCategories: [],
   recognition: null,
   isRecording: false,
 };
@@ -22,7 +31,7 @@ function esc(str) {
 function showBanner(msg, isError = false) {
   const el = document.getElementById("toast-banner");
   el.textContent = msg;
-  el.style.borderColor = isError ? "#ef4444" : "#5e6ad2";
+  el.style.borderColor = isError ? "rgba(248, 113, 113, 0.65)" : "rgba(56, 189, 248, 0.55)";
   el.classList.remove("hidden");
   setTimeout(() => el.classList.add("hidden"), 3400);
 }
@@ -40,6 +49,26 @@ async function api(path, options = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `Lỗi HTTP ${res.status}`);
   return data;
+}
+
+function syncDateIfMidnightPassed() {
+  const nowDay = getLocalDateStr();
+  if (nowDay !== state.lastSystemDay) {
+    const wasOnOldToday = state.selectedDate === state.lastSystemDay;
+    state.lastSystemDay = nowDay;
+    if (wasOnOldToday) {
+      state.selectedDate = nowDay;
+      const dateInput = document.getElementById("timeline-date");
+      if (dateInput) dateInput.value = nowDay;
+      updateTodayButtonVisibility();
+      loadTimeline().catch(() => {});
+    }
+  }
+}
+
+function updateTodayButtonVisibility() {
+  const btn = document.getElementById("btn-today-date");
+  if (btn) btn.classList.toggle("hidden", state.selectedDate === getLocalDateStr());
 }
 
 /* ==================== MODALS & RIGHT PANE ==================== */
@@ -391,8 +420,18 @@ window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
 function setupTimelineHandlers() {
   const dateInput = document.getElementById("timeline-date");
   dateInput.value = state.selectedDate;
+  updateTodayButtonVisibility();
+
   dateInput.addEventListener("change", () => {
-    state.selectedDate = dateInput.value;
+    state.selectedDate = dateInput.value || getLocalDateStr();
+    updateTodayButtonVisibility();
+    loadTimeline();
+  });
+
+  document.getElementById("btn-today-date").addEventListener("click", () => {
+    state.selectedDate = getLocalDateStr();
+    dateInput.value = state.selectedDate;
+    updateTodayButtonVisibility();
     loadTimeline();
   });
 
@@ -419,13 +458,13 @@ function setupTimelineHandlers() {
   });
 }
 
-/* ==================== UNIFIED QUICK ACTION BAR (VOICE + TEXT + UPLOAD) ==================== */
+/* ==================== UNIFIED QUICK ACTION BAR (VOICE + PLAN + GOOGLE Q&A + UPLOAD) ==================== */
 function setupQuickActionBar() {
   const input = document.getElementById("quick-command-input");
   const micBtn = document.getElementById("btn-mic-toggle");
   const micStatus = document.getElementById("mic-status");
 
-  const runQuickInput = async () => {
+  const runQuickPlan = async () => {
     const text = input.value.trim();
     if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
     switchRightPane("feed");
@@ -441,11 +480,38 @@ function setupQuickActionBar() {
     }
   };
 
-  document.getElementById("btn-run-quick-input").addEventListener("click", runQuickInput);
+  const runQuickQA = async () => {
+    const question = input.value.trim();
+    if (!question) return showBanner("Hãy nhập câu hỏi cần tra cứu.", true);
+    switchRightPane("feed");
+    const liveBox = document.getElementById("active-assistant-card");
+    liveBox.classList.remove("hidden");
+    liveBox.innerHTML = `<div class="muted">🔍 Đang tra cứu Google & phân tích bản chất lĩnh vực...</div>`;
+    try {
+      const qaRes = await api("/api/qa/ask", {
+        method: "POST",
+        body: JSON.stringify({ question }),
+      });
+      renderQAResultInFeed(qaRes);
+      await loadQACategories();
+      input.value = "";
+    } catch (err) {
+      liveBox.classList.add("hidden");
+      showBanner(err.message, true);
+    }
+  };
+
+  document.getElementById("btn-run-quick-input").addEventListener("click", runQuickPlan);
+  document.getElementById("btn-run-qa").addEventListener("click", runQuickQA);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      runQuickInput();
+      const val = input.value.trim();
+      if (val.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai |ở đâu|khi nào)/i.test(val)) {
+        runQuickQA();
+      } else {
+        runQuickPlan();
+      }
     }
   });
 
@@ -483,7 +549,11 @@ function setupQuickActionBar() {
       state.isRecording = false;
       micBtn.classList.remove("recording-pulse");
       micStatus.textContent = "";
-      if (input.value.trim()) runQuickInput();
+      const spoken = input.value.trim();
+      if (spoken) {
+        if (spoken.endsWith("?")) runQuickQA();
+        else runQuickPlan();
+      }
     };
     state.recognition = rec;
     rec.start();
@@ -493,7 +563,7 @@ function setupQuickActionBar() {
   document.getElementById("btn-quick-capture").addEventListener("click", async () => {
     try {
       await api("/api/capture/trigger-region", { method: "POST" });
-      showBanner("Kéo chuột chọn vùng màn hình (ESC để hủy).");
+      showBanner("Kéo chọn vùng màn hình (ESC / Chuột phải / Alt+Tab để thoát).");
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -543,6 +613,29 @@ function renderVoiceProposalInFeed(p) {
     html += `<button class="btn btn-success btn-sm btn-block" onclick="applyVoiceProposal()">✓ Áp dụng vào lịch trình</button>`;
   }
   liveBox.innerHTML = html;
+}
+
+function renderQAResultInFeed(res) {
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden");
+  const catAction = res.created_new_category ? "✨ Tạo mục mới" : "📂 Xếp vào mục có sẵn";
+  const sourcesHtml = (res.sources || [])
+    .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">🔗 ${esc(s.title)}</a>`)
+    .join("");
+
+  liveBox.innerHTML = `
+    <div class="section-row">
+      <div>
+        <span class="badge badge-note">${catAction}: ${esc(res.category.name)}</span>
+        ${res.subtopic ? `<span class="badge badge-info">${esc(res.subtopic)}</span>` : ""}
+      </div>
+      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">✕</button>
+    </div>
+    <strong>${esc(res.question)}</strong>
+    <div class="qa-answer-text">${esc(res.answer)}</div>
+    <div class="muted-xs">${esc(res.classification_reason)} • ${esc(res.search_engine)}</div>
+    ${sourcesHtml ? `<div class="qa-sources">${sourcesHtml}</div>` : ""}
+  `;
 }
 
 window.applyVoiceProposal = async () => {
@@ -641,6 +734,89 @@ window.confirmCaptureAction = async (captureId, action) => {
   document.getElementById("active-assistant-card").classList.add("hidden");
   await loadRecentCaptures();
 };
+
+/* ==================== QUICK Q&A CATEGORIES PANE ==================== */
+async function loadQACategories() {
+  state.qaCategories = await api("/api/qa/categories");
+  const totalItems = state.qaCategories.reduce((acc, c) => acc + (c.item_count || 0), 0);
+  document.getElementById("qa-count").textContent = totalItems;
+  renderQACategories();
+}
+
+function renderQACategories() {
+  const q = (document.getElementById("qa-search").value || "").toLowerCase();
+  const container = document.getElementById("qa-categories-list");
+  const filteredCats = state.qaCategories
+    .map((cat) => {
+      if (!q) return cat;
+      const catMatch = `${cat.name} ${cat.essence_summary}`.toLowerCase().includes(q);
+      const matchedItems = (cat.items || []).filter((it) =>
+        `${it.question} ${it.answer} ${it.subtopic}`.toLowerCase().includes(q)
+      );
+      if (catMatch) return cat;
+      if (matchedItems.length) return { ...cat, items: matchedItems };
+      return null;
+    })
+    .filter(Boolean);
+
+  if (!filteredCats.length) {
+    container.innerHTML = `<div class="empty-state">Chưa có câu hỏi nào. Nhập câu hỏi ở thanh trên và bấm <strong>🔍 Hỏi nhanh</strong>.</div>`;
+    return;
+  }
+
+  container.innerHTML = filteredCats
+    .map(
+      (cat, idx) => `
+      <details class="qa-cat-card" ${idx === 0 || q ? "open" : ""}>
+        <summary>
+          <span>📂 ${esc(cat.name)} <span class="badge badge-info">${cat.items.length}</span></span>
+          <button type="button" class="btn-icon" onclick="event.preventDefault(); deleteQACategory(${cat.id})" title="Xóa chủ đề">✕</button>
+        </summary>
+        ${cat.essence_summary ? `<div class="qa-cat-essence">${esc(cat.essence_summary)}</div>` : ""}
+        <div class="qa-items-stack">
+          ${cat.items
+            .map(
+              (it) => `
+              <div class="qa-item-box">
+                <div class="section-row">
+                  <div>
+                    ${it.subtopic ? `<span class="badge">${esc(it.subtopic)}</span>` : ""}
+                    <span class="muted-xs">${esc(it.created_at)}</span>
+                  </div>
+                  <button class="btn-icon" onclick="deleteQAItem(${it.id})" title="Xóa câu hỏi">✕</button>
+                </div>
+                <strong>${esc(it.question)}</strong>
+                <div class="qa-answer-text">${esc(it.answer)}</div>
+                ${
+                  it.sources?.length
+                    ? `<div class="qa-sources">${it.sources
+                        .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">🔗 ${esc(s.title)}</a>`)
+                        .join("")}</div>`
+                    : ""
+                }
+              </div>`
+            )
+            .join("")}
+        </div>
+      </details>
+    `
+    )
+    .join("");
+}
+
+window.deleteQAItem = async (id) => {
+  await api(`/api/qa/items/${id}`, { method: "DELETE" });
+  await loadQACategories();
+};
+window.deleteQACategory = async (id) => {
+  await api(`/api/qa/categories/${id}`, { method: "DELETE" });
+  await loadQACategories();
+};
+
+function setupQAHandlers() {
+  document.getElementById("qa-search").addEventListener("input", renderQACategories);
+  document.getElementById("btn-refresh-qa").addEventListener("click", loadQACategories);
+}
 
 /* ==================== GEMINI CONFIG ==================== */
 async function loadGeminiConfig() {
@@ -775,7 +951,7 @@ function setupNotesHandlers() {
 /* ==================== BOOTSTRAP ==================== */
 async function loadAllInitialData() {
   await loadGoalsContext();
-  await Promise.all([loadTimeline(), loadRecentCaptures(), loadNotes(), loadGeminiConfig()]);
+  await Promise.all([loadTimeline(), loadRecentCaptures(), loadQACategories(), loadNotes(), loadGeminiConfig()]);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -783,12 +959,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupGoalsHandlers();
   setupTimelineHandlers();
   setupQuickActionBar();
+  setupQAHandlers();
   setupGeminiHandlers();
   setupNotesHandlers();
   await checkAuthAndBoot();
 
-  // Sync desktop Ctrl+Shift+S captures automatically into Right Column
+  window.addEventListener("focus", syncDateIfMidnightPassed);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncDateIfMidnightPassed();
+  });
+
+  // Sync desktop Ctrl+Shift+S captures and local day rollover automatically
   setInterval(() => {
+    syncDateIfMidnightPassed();
     if (document.getElementById("pin-lock-screen").classList.contains("hidden")) {
       loadRecentCaptures().catch(() => {});
     }

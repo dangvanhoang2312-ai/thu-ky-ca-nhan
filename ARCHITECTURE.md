@@ -22,10 +22,16 @@
 local-personal-assistant/
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
 ├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
+├── TroLyLichTrinh.lnk          # Shortcut Windows gắn icon assets/icon.ico
 ├── requirements.txt            # Danh sách thư viện Python
 ├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
 ├── README.md                   # Hướng dẫn khởi động nhanh & tích hợp Gemini/Antigravity
 ├── .gitignore                  # Loại trừ venv, data/, __pycache__, logs
+├── assets/                     # Biểu tượng tương lai tối giản (SVG/PNG/ICO, không có hình người)
+│   ├── generate_icon.py
+│   ├── icon.svg
+│   ├── icon.png
+│   └── icon.ico
 ├── core/
 │   ├── __init__.py
 │   ├── config.py               # Cấu hình bảo mật 127.0.0.1, đường dẫn local, hằng số
@@ -52,9 +58,13 @@ local-personal-assistant/
 │   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách bảng HTML/Text
 │   │   ├── gemini_client.py    # Lưu API Key cục bộ (gitignored) & GeminiVisionAnalyzer đọc ảnh đa phương thức
 │   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + fallback an toàn về local OCR
-│   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Tkinter Snipping Overlay & Floating Popup
+│   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Overlay không khóa app & Floating Popup
 │   │   └── router.py           # API /api/capture/* & /api/capture/gemini-config
-│   └── notifier/               # Module 5: System Tray & Windows Toast Notification
+│   ├── qa/                     # Module 5: Hỏi nhanh tra Google/Web & Tự phân loại theo bản chất lĩnh vực
+│   │   ├── __init__.py         # QAService, /api/qa/* router & QAModule
+│   │   ├── search_client.py    # Google Search Grounding (Gemini) + Direct Web Search fallback
+│   │   └── classifier.py       # Phân tích bản chất lĩnh vực (Gemini Semantic + Local Domain Ontology)
+│   └── notifier/               # Module 6: System Tray & Windows Toast Notification
 │       ├── __init__.py
 │       ├── toast.py            # Gửi thông báo Windows Toast (winotify / PowerShell fallback)
 │       ├── tray.py             # Biểu tượng System Tray (pystray) với menu nhanh
@@ -156,10 +166,30 @@ erDiagram
         TEXT title
         TEXT sent_at
     }
+    qa_categories {
+        INTEGER id PK
+        TEXT name UK
+        TEXT essence_summary
+        TEXT domain_key
+        TEXT created_at
+        TEXT updated_at
+    }
+    qa_items {
+        INTEGER id PK
+        INTEGER category_id FK
+        TEXT subtopic
+        TEXT question
+        TEXT answer
+        TEXT sources_json
+        TEXT classification_reason
+        TEXT search_engine
+        TEXT created_at
+    }
 
     goals ||--o{ free_time_activities : "links"
     goals ||--o{ schedule_items : "aligns_with"
     captures ||--o{ notes : "generates"
+    qa_categories ||--o{ qa_items : "groups"
 ```
 
 ### Mô tả các bảng chính:

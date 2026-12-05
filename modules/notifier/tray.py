@@ -11,14 +11,20 @@ logger = logging.getLogger(__name__)
 
 
 def _create_tray_image():
+    from pathlib import Path
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
+    icon_png = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png"
+    if icon_png.exists():
+        try:
+            return Image.open(icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+        except Exception:
+            pass
+
+    img = Image.new("RGBA", (64, 64), (11, 17, 32, 255))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(14, 165, 233, 255))
-    # Minimal clock/check motif
-    draw.ellipse((14, 14, 50, 50), outline=(255, 255, 255, 255), width=4)
-    draw.line((32, 22, 32, 33, 41, 38), fill=(255, 255, 255, 255), width=4)
+    draw.polygon([(32, 14), (48, 23), (48, 41), (32, 50), (16, 41), (16, 23)], outline=(255, 255, 255, 255), width=3)
     return img
 
 

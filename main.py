@@ -156,9 +156,22 @@ def main() -> None:
         width=1050,
         height=700,
         min_size=(860, 560),
-        background_color="#0d1117",
+        background_color="#0b0f17",
     )
     state["window"] = window
+
+    def _apply_windows_icon() -> None:
+        ico_path = config.assets_dir / "icon.ico"
+        if not ico_path.exists():
+            return
+        try:
+            import System.Drawing
+
+            native = getattr(window, "native", None)
+            if native is not None:
+                native.Icon = System.Drawing.Icon(str(ico_path))
+        except Exception:
+            pass
 
     def _on_closing() -> bool:
         # Hide to System Tray when user closes the window unless explicitly quitting from Tray
@@ -173,7 +186,7 @@ def main() -> None:
     window.events.closing += _on_closing
 
     try:
-        webview.start()
+        webview.start(func=_apply_windows_icon)
     finally:
         state["quitting"] = True
         server.should_exit = True

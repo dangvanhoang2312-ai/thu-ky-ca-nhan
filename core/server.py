@@ -145,4 +145,7 @@ def create_app(
 
         app.mount("/static", StaticFiles(directory=str(config.web_dir)), name="static")
 
+    if config.assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(config.assets_dir)), name="assets")
+
     return app, registry, context
