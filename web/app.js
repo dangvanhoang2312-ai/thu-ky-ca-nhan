@@ -47,6 +47,9 @@ const state = {
   knowledgeReviews: [],
   editingKnowledgeId: null,
   calPopoverMonth: null,
+  sortDoneBottom: false,
+  focusTimer: { active: false, paused: false, itemId: null, title: "", totalSec: 1500, remainingSec: 1500, timerId: null },
+  cmdPaletteIndex: 0,
   pinEnabled: false,
   notes: [],
   qaCategories: [],
@@ -1798,7 +1801,13 @@ function renderNextAction(na) {
   if (na.kind === "onboarding_required") {
     actions.innerHTML = `<button class="btn btn-primary btn-sm" onclick="openGoalsModal()">Thiết lập</button>`;
   } else if (na.item_id) {
-    actions.innerHTML = `<button class="btn btn-success btn-sm btn-ico" onclick="markItemDone(${na.item_id}, 'done')">${svgIcon("check", true)} <span>Xong ngay</span></button>`;
+    const safeTitle = esc(na.title || "").replace(/'/g, "&#39;");
+    actions.innerHTML = `
+      <div class="row-actions" style="margin-top:0;">
+        <button class="btn btn-secondary btn-sm btn-ico" onclick="startFocusTimer(${na.item_id}, '${safeTitle}', 25)" title="Tập trung Pomodoro 25 phút">${svgIcon("clock", true)} <span>Tập trung 25p</span></button>
+        <button class="btn btn-success btn-sm btn-ico" onclick="markItemDone(${na.item_id}, 'done')">${svgIcon("check", true)} <span>Xong ngay</span></button>
+      </div>
+    `;
   } else {
     actions.innerHTML = "";
   }
@@ -1978,18 +1987,66 @@ window.onZigzagDrop = async (e, toIdx) => {
   showBanner(`Đã đổi vị trí "${a.title}" ⇄ "${b.title}" trên sơ đồ!`);
 };
 
+function renderStatusRingSvg(isDone, isNowActive) {
+  if (isDone) {
+    return `<span class="tl-status-ring" title="Đã hoàn thành" style="color:#34d399;"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="rgba(52,211,153,0.22)" stroke="#34d399" stroke-width="1.4"/><path d="M5 8.2l2 2 4-4" fill="none" stroke="#34d399" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+  }
+  if (isNowActive) {
+    return `<span class="tl-status-ring" title="Đang trong khung giờ" style="color:#38bdf8;"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="none" stroke="rgba(56,189,248,0.35)" stroke-width="1.4"/><path d="M8 1.5 A6.5 6.5 0 0 1 8 14.5 Z" fill="#38bdf8"/></svg></span>`;
+  }
+  return `<span class="tl-status-ring" title="Chờ thực hiện"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="rgba(148,163,184,0.45)" stroke-width="1.3"/></svg></span>`;
+}
+
+function renderSignalBarsSvg(urg) {
+  const code = urg?.code || "tier_3";
+  const level = code === "deadline" || code === "tier_4" ? 3 : code === "tier_3" || code === "daily_fixed" ? 2 : 1;
+  const color = code === "deadline" ? "#ef4444" : code === "daily_fixed" ? "#a78bfa" : code === "tier_4" ? "#f59e0b" : code === "tier_3" ? "#38bdf8" : "#2dd4bf";
+  return `<span class="tl-signal-bars" style="color:${color};" title="${esc(urg?.label || "")}">
+    <i style="height:4px;" class="${level >= 1 ? "on" : ""}"></i>
+    <i style="height:7px;" class="${level >= 2 ? "on" : ""}"></i>
+    <i style="height:10px;" class="${level >= 3 ? "on" : ""}"></i>
+  </span>`;
+}
+
 function renderTimeline(blocks) {
   const el = document.getElementById("timeline-list");
   const leftFixedSummary = document.getElementById("left-fixed-summary");
+  const finishEstEl = document.getElementById("timeline-finish-est");
 
-  const sortedBlocks = [...(blocks || [])].sort(
+  let sortedBlocks = [...(blocks || [])].sort(
     (a, b) => (Number(a.start_min) || 0) - (Number(b.start_min) || 0) || (Number(a.end_min) || 0) - (Number(b.end_min) || 0)
   );
   state.lastTimelineBlocks = sortedBlocks;
   renderZigzagRoadmap(sortedBlocks);
 
+  const pendingItems = sortedBlocks.filter((b) => b.item_id && b.status !== "done");
+  if (finishEstEl) {
+    if (pendingItems.length) {
+      const remMins = pendingItems.reduce((acc, b) => acc + Math.max(15, (Number(b.end_min) || 0) - (Number(b.start_min) || 0) || 60), 0);
+      const nowDt = new Date();
+      const nowMin = nowDt.getHours() * 60 + nowDt.getMinutes();
+      const projEnd = Math.min(1439, nowMin + remMins);
+      const hh = String(Math.floor(projEnd / 60)).padStart(2, "0");
+      const mm = String(projEnd % 60).padStart(2, "0");
+      finishEstEl.textContent = `Còn ${pendingItems.length} việc (~${remMins}p) • Xong ~${hh}:${mm}`;
+      finishEstEl.classList.remove("hidden");
+    } else {
+      finishEstEl.classList.add("hidden");
+    }
+  }
+
+  if (state.sortDoneBottom) {
+    sortedBlocks = [
+      ...sortedBlocks.filter((b) => b.status !== "done"),
+      ...sortedBlocks.filter((b) => b.status === "done"),
+    ];
+  }
+
   const fixedCount = sortedBlocks.filter((b) => b.item_type === "fixed_routine" || b.item_type === "fixed_class").length;
   const shortDate = formatDayMonth(state.selectedDate);
+  const nowDt = new Date();
+  const isToday = state.selectedDate === getLocalDateStr(nowDt);
+  const curWallMin = nowDt.getHours() * 60 + nowDt.getMinutes();
 
   if (leftFixedSummary) leftFixedSummary.textContent = `${fixedCount} việc cố định • ${shortDate}`;
 
@@ -2001,6 +2058,7 @@ function renderTimeline(blocks) {
     .map((b) => {
       const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
+      const isNowActive = isToday && !isDone && curWallMin >= (Number(b.start_min) || 0) && curWallMin < (Number(b.end_min) || 0);
       const urg = classifyUrgency(state.selectedDate, b.item_type);
 
       const subParts = [
@@ -2020,7 +2078,11 @@ function renderTimeline(blocks) {
       return `
         <div class="tl-item ${urg.cls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
-            <div class="tl-title">${esc(b.title)}</div>
+            <div class="tl-title-row">
+              ${renderStatusRingSvg(isDone, isNowActive)}
+              <div class="tl-title">${esc(b.title)}</div>
+              ${renderSignalBarsSvg(urg)}
+            </div>
             <div class="tl-sub">${subParts.join("")}</div>
           </div>
           <div class="tl-actions">${rightControls}</div>
@@ -2251,15 +2313,28 @@ function setupTimelineHandlers() {
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const title = document.getElementById("qt-title").value.trim();
+    let title = document.getElementById("qt-title").value.trim();
     if (!title) return;
     const qtStart = document.getElementById("qt-start").value || null;
-    const qtEnd = document.getElementById("qt-end").value || null;
+    let qtEnd = document.getElementById("qt-end").value || null;
+    let parsedDur = null;
+    const durMatch = title.match(/\s+(\d{1,3})\s*(?:p|phút|m|min)\s*$/i);
+    if (durMatch) {
+      parsedDur = Math.max(5, Math.min(480, Number(durMatch[1])));
+      if (!qtEnd) {
+        title = title.slice(0, durMatch.index).trim() || title;
+        if (qtStart) {
+          const endM = Math.min(1439, hhmmToMin(qtStart) + parsedDur);
+          qtEnd = minToHHMM(endM);
+        }
+      }
+    }
     const payload = {
       title,
       target_date: state.selectedDate,
       start_time: qtStart,
       end_time: qtEnd,
+      ...(parsedDur ? { duration_minutes: parsedDur } : {}),
       item_type: "task",
       priority: 3,
     };
@@ -3777,6 +3852,216 @@ async function loadAllInitialData() {
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadGeminiConfig()]);
 }
 
+/* ==================== PHASE 2 UX: FOCUS POMODORO PILL & COMMAND PALETTE (CTRL+K) ==================== */
+function renderFocusTimerUi() {
+  const ft = state.focusTimer;
+  const pill = document.getElementById("focus-timer-pill");
+  const hair = document.getElementById("focus-hairline-progress");
+  const fill = document.getElementById("focus-hairline-fill");
+  const titleEl = document.getElementById("focus-timer-title");
+  const clockEl = document.getElementById("focus-timer-clock");
+  const pauseBtn = document.getElementById("btn-focus-pause");
+  if (!pill) return;
+
+  if (!ft.active) {
+    pill.classList.add("hidden");
+    hair?.classList.add("hidden");
+    document.title = "Thư ký của Hoàng";
+    return;
+  }
+  pill.classList.remove("hidden");
+  pill.classList.toggle("is-paused", ft.paused);
+  hair?.classList.remove("hidden");
+  const m = String(Math.floor(ft.remainingSec / 60)).padStart(2, "0");
+  const s = String(ft.remainingSec % 60).padStart(2, "0");
+  const mmss = `${m}:${s}`;
+  if (titleEl) titleEl.textContent = ft.title || "Tập trung";
+  if (clockEl) clockEl.textContent = mmss;
+  if (pauseBtn) pauseBtn.textContent = ft.paused ? "▶" : "⏸";
+  if (fill) {
+    const pct = Math.min(100, Math.max(0, ((ft.totalSec - ft.remainingSec) / Math.max(1, ft.totalSec)) * 100));
+    fill.style.width = `${pct.toFixed(1)}%`;
+  }
+  document.title = `${mmss} • ${ft.title || "Thư ký của Hoàng"}`;
+}
+
+function stopFocusTimer(silent = false) {
+  const ft = state.focusTimer;
+  if (ft.timerId) clearInterval(ft.timerId);
+  ft.active = false;
+  ft.paused = false;
+  ft.timerId = null;
+  renderFocusTimerUi();
+  if (!silent) showBanner("Đã dừng bộ đếm tập trung.");
+}
+
+async function completeFocusSession() {
+  const ft = state.focusTimer;
+  const itemId = ft.itemId;
+  const title = ft.title;
+  const elapsedMin = Math.max(5, Math.round((ft.totalSec - ft.remainingSec) / 60) || Math.round(ft.totalSec / 60));
+  stopFocusTimer(true);
+  try {
+    if (itemId) {
+      await markItemDone(itemId, "done");
+    } else {
+      await api("/api/journal/checkin", {
+        method: "POST",
+        body: JSON.stringify({ status: "work", duration_minutes: elapsedMin, note: title || "Focus", target_date: state.selectedDate }),
+      });
+      await Promise.all([loadTimeAnalytics(), loadAnalyticsHistory()]);
+    }
+    showBanner(`Hoàn thành phiên tập trung (${elapsedMin}p): "${title}"!`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+window.startFocusTimer = (itemId, title, minutes = 25) => {
+  const ft = state.focusTimer;
+  if (ft.timerId) clearInterval(ft.timerId);
+  const secs = Math.max(60, Math.round(Number(minutes) || 25) * 60);
+  ft.active = true;
+  ft.paused = false;
+  ft.itemId = itemId || null;
+  ft.title = title || "Tập trung công việc";
+  ft.totalSec = secs;
+  ft.remainingSec = secs;
+  ft.timerId = setInterval(() => {
+    if (!ft.active || ft.paused) return;
+    ft.remainingSec = Math.max(0, ft.remainingSec - 1);
+    renderFocusTimerUi();
+    if (ft.remainingSec <= 0) {
+      completeFocusSession();
+    }
+  }, 1000);
+  renderFocusTimerUi();
+  showBanner(`Bắt đầu tập trung ${minutes}p: "${ft.title}"`);
+};
+
+function getCommandPaletteCommands() {
+  return [
+    { id: "tab_schedule", label: "Chuyển sang tab Lịch trình", hint: "Phím 1", run: () => switchMainTab("schedule") },
+    { id: "tab_analytics", label: "Chuyển sang tab Hiệu suất", hint: "Phím 2", run: () => switchMainTab("analytics") },
+    { id: "tab_ai", label: "Chuyển sang tab Phản hồi AI", hint: "Phím 3", run: () => switchMainTab("ai") },
+    {
+      id: "focus_25",
+      label: "Bắt đầu tập trung 25p (Việc ưu tiên)",
+      hint: "Pomodoro",
+      run: () => {
+        const naTitle = document.getElementById("na-title")?.textContent || "Tập trung 25p";
+        const firstPending = Object.values(state.scheduleById || {}).find((x) => x.status !== "done");
+        window.startFocusTimer(firstPending?.id || null, firstPending?.title || naTitle, 25);
+      },
+    },
+    {
+      id: "toggle_done_bottom",
+      label: `${state.sortDoneBottom ? "Tắt" : "Bật"} đưa việc đã xong xuống cuối`,
+      hint: "Lịch trình",
+      run: () => document.getElementById("btn-toggle-done-bottom")?.click(),
+    },
+    {
+      id: "quick_add",
+      label: "Thêm việc nhanh mới",
+      hint: "Phím T",
+      run: () => {
+        switchMainTab("schedule");
+        setTimeout(() => document.getElementById("qt-title")?.focus(), 40);
+      },
+    },
+    { id: "go_today", label: "Quay về ngày Hôm nay", hint: "Lịch", run: () => setTimelineDateToToday(true) && reloadCurrentScheduleScope() },
+    { id: "daily_summary", label: "Mở Tổng kết ngày", hint: "Báo cáo", run: () => generateAndShowDailySummary() },
+    { id: "open_goals", label: "Mở cài đặt Mục tiêu", hint: "Mục tiêu", run: () => openGoalsModal() },
+    { id: "open_settings", label: "Mở Cài đặt & Gemini", hint: "Cài đặt", run: () => openSettingsModal() },
+  ];
+}
+
+function renderCommandPalette(query = "") {
+  const listEl = document.getElementById("cmd-palette-list");
+  if (!listEl) return;
+  const q = (query || "").trim().toLowerCase();
+  const items = getCommandPaletteCommands().filter((c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
+  window.__cmdFiltered = items;
+  if (state.cmdPaletteIndex >= items.length) state.cmdPaletteIndex = 0;
+  if (!items.length) {
+    listEl.innerHTML = `<div class="muted-xs" style="padding:8px;">Không tìm thấy lệnh phù hợp.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map(
+      (c, idx) => `
+      <button type="button" class="cmd-palette-item ${idx === state.cmdPaletteIndex ? "active" : ""}" onclick="runCommandPaletteItem(${idx})">
+        <span>${esc(c.label)}</span>
+        <kbd class="kbd-chip">${esc(c.hint)}</kbd>
+      </button>
+    `
+    )
+    .join("");
+}
+
+window.runCommandPaletteItem = (idx) => {
+  const item = (window.__cmdFiltered || [])[idx];
+  closeCommandPalette();
+  if (item?.run) item.run();
+};
+
+function openCommandPalette() {
+  const modal = document.getElementById("cmd-palette-modal");
+  const inp = document.getElementById("cmd-palette-input");
+  if (!modal || !inp) return;
+  state.cmdPaletteIndex = 0;
+  inp.value = "";
+  renderCommandPalette("");
+  modal.classList.remove("hidden");
+  setTimeout(() => inp.focus(), 20);
+}
+
+function closeCommandPalette() {
+  document.getElementById("cmd-palette-modal")?.classList.add("hidden");
+}
+
+function setupPhase2Enhancements() {
+  document.getElementById("btn-toggle-done-bottom")?.addEventListener("click", (e) => {
+    state.sortDoneBottom = !state.sortDoneBottom;
+    e.currentTarget.classList.toggle("active", state.sortDoneBottom);
+    renderTimeline(state.lastTimelineBlocks || []);
+  });
+
+  document.getElementById("btn-focus-pause")?.addEventListener("click", () => {
+    if (!state.focusTimer.active) return;
+    state.focusTimer.paused = !state.focusTimer.paused;
+    renderFocusTimerUi();
+  });
+  document.getElementById("btn-focus-complete")?.addEventListener("click", completeFocusSession);
+  document.getElementById("btn-focus-stop")?.addEventListener("click", () => stopFocusTimer(false));
+
+  document.getElementById("btn-open-cmd-palette")?.addEventListener("click", openCommandPalette);
+  const cmdModal = document.getElementById("cmd-palette-modal");
+  const cmdInp = document.getElementById("cmd-palette-input");
+  cmdModal?.addEventListener("click", (e) => {
+    if (e.target === cmdModal) closeCommandPalette();
+  });
+  cmdInp?.addEventListener("input", () => {
+    state.cmdPaletteIndex = 0;
+    renderCommandPalette(cmdInp.value);
+  });
+  cmdInp?.addEventListener("keydown", (e) => {
+    const items = window.__cmdFiltered || [];
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.cmdPaletteIndex = items.length ? (state.cmdPaletteIndex + 1) % items.length : 0;
+      renderCommandPalette(cmdInp.value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.cmdPaletteIndex = items.length ? (state.cmdPaletteIndex - 1 + items.length) % items.length : 0;
+      renderCommandPalette(cmdInp.value);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      window.runCommandPaletteItem(state.cmdPaletteIndex);
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
   setupGoalsHandlers();
@@ -3788,6 +4073,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupGeminiHandlers();
   setupNotesHandlers();
   setupRightClickContextMenu();
+  setupPhase2Enhancements();
 
   document.getElementById("btn-confirm-delete-yes").addEventListener("click", async () => {
     const fn = state.pendingDeleteFn;
@@ -3813,8 +4099,31 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeDeletePopover();
       closeContextMenu();
       closeQuickEditModal();
+      closeCommandPalette();
       document.getElementById("custom-cal-popover")?.classList.add("hidden");
       return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      const cmdModal = document.getElementById("cmd-palette-modal");
+      if (cmdModal && !cmdModal.classList.contains("hidden")) closeCommandPalette();
+      else openCommandPalette();
+      return;
+    }
+    const active = document.activeElement;
+    const isTyping =
+      active &&
+      (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT");
+    if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === "1") return switchMainTab("schedule");
+      if (e.key === "2") return switchMainTab("analytics");
+      if (e.key === "3") return switchMainTab("ai");
+      if (e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        switchMainTab("schedule");
+        document.getElementById("qt-title")?.focus();
+        return;
+      }
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
       const active = document.activeElement;

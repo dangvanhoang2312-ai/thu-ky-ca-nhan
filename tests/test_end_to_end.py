@@ -1785,3 +1785,40 @@ def test_phase1_win_icon_3metric_steppers_history_column_and_two_way_sync(client
     assert ".analytics-right-split" in styles_css
     assert "selectAnalyticsHistoryDate" in app_js
     assert "stepTimeAllocation" in app_js
+
+
+def test_phase2_non_breaking_command_palette_focus_timer_finish_estimate_and_glyphs(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    # 1. All frozen Phase 1 elements remain completely intact
+    for frozen_id in (
+        'id="next-action-card"',
+        'id="weekly-goals-card"',
+        'id="alloc-sleep-hours"',
+        'id="alloc-work-hours"',
+        'id="alloc-free-hours"',
+        'id="day-ruler-track"',
+        'id="zigzag-roadmap-panel"',
+        'id="analytics-history-panel"',
+        'id="knowledge-review-panel"',
+    ):
+        assert frozen_id in index_html
+
+    # 2. Additive Phase 2 UX features present
+    assert 'id="cmd-palette-modal"' in index_html
+    assert 'id="btn-open-cmd-palette"' in index_html
+    assert 'id="focus-timer-pill"' in index_html
+    assert 'id="focus-hairline-progress"' in index_html
+    assert 'id="timeline-finish-est"' in index_html
+    assert 'id="btn-toggle-done-bottom"' in index_html
+    assert ".cmd-palette-card" in styles_css
+    assert ".focus-hairline" in styles_css
+    assert ".tl-signal-bars" in styles_css
+    assert "startFocusTimer" in app_js
+    assert "openCommandPalette" in app_js
+    assert "renderStatusRingSvg" in app_js
+    assert "renderSignalBarsSvg" in app_js
