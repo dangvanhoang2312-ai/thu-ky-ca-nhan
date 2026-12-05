@@ -7,6 +7,7 @@ from typing import Callable
 from core.plugin_manager import BaseModule
 from modules.capture import CaptureModule
 from modules.goals import GoalsModule
+from modules.journal import JournalModule
 from modules.notifier import NotifierModule
 from modules.qa import QAModule
 from modules.scheduler import SchedulerModule
@@ -30,6 +31,7 @@ def build_default_modules(
             on_open_dashboard=on_open_dashboard,
         ),
         QAModule(),
+        JournalModule(),
         NotifierModule(
             enable_tray=enable_tray,
             send_os_toast=send_os_toast,

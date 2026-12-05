@@ -427,4 +427,14 @@ class VoicePlannerService:
                 skipped += 1
             else:
                 saved.append(res)
+        if saved and self.ctx:
+            self.ctx.emit_event(
+                "activity_recorded",
+                {
+                    "event_type": "voice_planned",
+                    "title": f"Lên lịch kế hoạch ({len(saved)} việc)",
+                    "details": ", ".join(s["title"] for s in saved[:3]),
+                    "log_date": saved[0]["target_date"],
+                },
+            )
         return {"saved_count": len(saved), "skipped_duplicates": skipped, "saved_items": saved}

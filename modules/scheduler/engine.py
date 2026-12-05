@@ -144,6 +144,16 @@ class SchedulerService:
         self._emit_updated()
         result = dict(row)
         result["duplicate_skipped"] = False
+        if self.ctx:
+            self.ctx.emit_event(
+                "activity_recorded",
+                {
+                    "event_type": "task_added",
+                    "title": result["title"],
+                    "details": f"{result.get('start_time') or 'Linh hoạt'} • P{result['priority']}",
+                    "log_date": result["target_date"],
+                },
+            )
         return result
 
     def list_items(self, target_date: str | None = None, include_done: bool = True) -> list[dict[str, Any]]:
@@ -184,7 +194,19 @@ class SchedulerService:
             row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (item_id,)).fetchone()
 
         self._emit_updated()
-        return dict(row)
+        res = dict(row)
+        if self.ctx:
+            ev_type = "task_completed" if fields.get("status") == "done" else "task_updated"
+            self.ctx.emit_event(
+                "activity_recorded",
+                {
+                    "event_type": ev_type,
+                    "title": res["title"],
+                    "details": f"Trạng thái: {res['status']} • P{res['priority']}",
+                    "log_date": res["target_date"],
+                },
+            )
+        return res
 
     def delete_item(self, item_id: int) -> bool:
         with self.db.session() as conn:

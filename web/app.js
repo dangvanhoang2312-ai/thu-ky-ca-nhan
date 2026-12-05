@@ -7,6 +7,30 @@ function getLocalDateStr(d = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
+/* Crisp Lucide/Feather-style inline SVG icon registry (zero raw emojis) */
+const SVG_PATHS = {
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+  target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+  pin: '<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  sparkles: '<path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  bulb: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
+  help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  note: '<path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/>',
+  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+};
+
+function svgIcon(name, small = false) {
+  const paths = SVG_PATHS[name] || SVG_PATHS.sparkles;
+  return `<svg class="ico ${small ? "ico-sm" : ""}" viewBox="0 0 24 24">${paths}</svg>`;
+}
+
 const state = {
   lastSystemDay: getLocalDateStr(),
   selectedDate: getLocalDateStr(),
@@ -15,6 +39,8 @@ const state = {
   draftRoutines: [],
   draftFree: [],
   lastVoiceProposal: null,
+  lastQAAttempt: { question: "", imageFile: null },
+  pendingQAImage: null,
   pinEnabled: false,
   notes: [],
   qaCategories: [],
@@ -81,6 +107,8 @@ function openSettingsModal() {
   document.getElementById("settings-modal").classList.remove("hidden");
 }
 function closeSettingsModal() { document.getElementById("settings-modal").classList.add("hidden"); }
+function openSummaryModal() { document.getElementById("summary-modal").classList.remove("hidden"); }
+function closeSummaryModal() { document.getElementById("summary-modal").classList.add("hidden"); }
 
 function switchRightPane(paneName) {
   document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.pane === paneName));
@@ -106,6 +134,7 @@ function setupModalsAndAuth() {
   document.getElementById("close-goals-modal").addEventListener("click", closeGoalsModal);
   document.getElementById("btn-open-settings").addEventListener("click", openSettingsModal);
   document.getElementById("close-settings-modal").addEventListener("click", closeSettingsModal);
+  document.getElementById("close-summary-modal").addEventListener("click", closeSummaryModal);
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchRightPane(btn.dataset.pane));
@@ -188,7 +217,7 @@ function renderGoalsEditor() {
   document.getElementById("goals-editor-list").innerHTML = state.draftGoals.length
     ? state.draftGoals
         .map(
-          (g, idx) => `<div class="editor-row"><span><strong>[P${g.priority}]</strong> ${esc(g.title)}</span><button class="btn btn-danger btn-sm" onclick="removeDraftGoal(${idx})">✕</button></div>`
+          (g, idx) => `<div class="editor-row"><span><strong>[P${g.priority}]</strong> ${esc(g.title)}</span><button class="btn-icon" onclick="removeDraftGoal(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có mục tiêu</div>`;
@@ -196,7 +225,7 @@ function renderGoalsEditor() {
   document.getElementById("routines-editor-list").innerHTML = state.draftRoutines.length
     ? state.draftRoutines
         .map(
-          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn btn-danger btn-sm" onclick="removeDraftRoutine(${idx})">✕</button></div>`
+          (r, idx) => `<div class="editor-row"><span><strong>${esc(r.start_time)}–${esc(r.end_time)}</strong> ${esc(r.title)}</span><button class="btn-icon" onclick="removeDraftRoutine(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có khung giờ cố định</div>`;
@@ -208,7 +237,7 @@ function renderGoalsEditor() {
   document.getElementById("free-editor-list").innerHTML = state.draftFree.length
     ? state.draftFree
         .map(
-          (f, idx) => `<div class="editor-row"><span><strong>[P${f.priority}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn btn-danger btn-sm" onclick="removeDraftFree(${idx})">✕</button></div>`
+          (f, idx) => `<div class="editor-row"><span><strong>[P${f.priority}]</strong> ${esc(f.title)} (${f.est_minutes}p)</span><button class="btn-icon" onclick="removeDraftFree(${idx})" title="Xóa">${svgIcon("x", true)}</button></div>`
         )
         .join("")
     : `<div class="empty-state">Chưa có việc lúc rảnh</div>`;
@@ -303,7 +332,7 @@ function renderNextAction(na) {
   document.getElementById("na-title").textContent = na.title || "Không có việc tồn đọng";
   document.getElementById("na-reason").textContent = na.reason || "";
   const tags = [];
-  if (na.time_window) tags.push(`<span class="badge badge-info">⏰ ${esc(na.time_window)}</span>`);
+  if (na.time_window) tags.push(`<span class="badge badge-info">${svgIcon("clock", true)} ${esc(na.time_window)}</span>`);
   if (na.priority) tags.push(`<span class="badge">P${na.priority}</span>`);
   document.getElementById("na-meta").innerHTML = tags.join("");
 
@@ -311,7 +340,7 @@ function renderNextAction(na) {
   if (na.kind === "onboarding_required") {
     actions.innerHTML = `<button class="btn btn-primary btn-sm" onclick="openGoalsModal()">Thiết lập</button>`;
   } else if (na.item_id) {
-    actions.innerHTML = `<button class="btn btn-success btn-sm" onclick="markItemDone(${na.item_id}, 'done')">✓ Xong ngay</button>`;
+    actions.innerHTML = `<button class="btn btn-success btn-sm btn-ico" onclick="markItemDone(${na.item_id}, 'done')">${svgIcon("check", true)} <span>Xong ngay</span></button>`;
   } else {
     actions.innerHTML = "";
   }
@@ -324,7 +353,7 @@ function renderConflicts(conflicts) {
     return;
   }
   box.classList.remove("hidden");
-  box.innerHTML = `<strong>⚠️ Xung đột khung giờ:</strong> ` +
+  box.innerHTML = `<span class="icon-heading">${svgIcon("alert", true)} <strong>Xung đột khung giờ:</strong></span> ` +
     conflicts.map((c) => esc(c.message)).join(" • ");
 }
 
@@ -339,21 +368,21 @@ function renderTimeline(blocks) {
       const isDone = b.status === "done";
       const isItem = Boolean(b.item_id);
       const subParts = [];
-      if (b.goal_title) subParts.push(`🎯 ${b.goal_title}`);
-      if (b.location) subParts.push(`📍 ${b.location}`);
+      if (b.goal_title) subParts.push(`<span class="icon-heading">${svgIcon("target", true)} ${esc(b.goal_title)}</span>`);
+      if (b.location) subParts.push(`<span class="icon-heading">${svgIcon("pin", true)} ${esc(b.location)}</span>`);
       if (b.item_type === "free_optimized" && b.suggestion) {
-        subParts.push(`Gợi ý: ${b.suggestion.goal_title} (~${b.suggestion.est_minutes}p)`);
+        subParts.push(`<span>Gợi ý: ${esc(b.suggestion.goal_title)} (~${b.suggestion.est_minutes}p)</span>`);
       }
 
       let rightControls = "";
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
         rightControls = `
-          <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">✓</button>
+          <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
           <select class="btn-sm" onchange="changeItemPriority(${b.item_id}, this.value)" title="Ưu tiên">
             ${[5, 4, 3, 2, 1].map((p) => `<option value="${p}" ${Number(b.priority) === p ? "selected" : ""}>P${p}</option>`).join("")}
           </select>
-          <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id})" title="Xóa">✕</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id})" title="Xóa">${svgIcon("x", true)}</button>
         `;
       } else if (b.item_type === "free_optimized" && b.suggestion) {
         rightControls = `<button class="btn btn-secondary btn-sm" onclick="acceptFreeSuggestion('${esc(b.suggestion.title)}', '${b.start_time}', '${b.end_time}', ${b.suggestion.priority})">+ Chọn</button>`;
@@ -364,7 +393,7 @@ function renderTimeline(blocks) {
           <div class="tl-time">${esc(b.start_time)}–${esc(b.end_time)}</div>
           <div class="tl-body">
             <div class="tl-title">${esc(b.title)}</div>
-            ${subParts.length ? `<div class="tl-sub">${esc(subParts.join(" • "))}</div>` : ""}
+            ${subParts.length ? `<div class="tl-sub">${subParts.join("")}</div>` : ""}
           </div>
           <div class="tl-actions">${rightControls}</div>
         </div>
@@ -387,8 +416,8 @@ function renderUntimed(items) {
       <div class="editor-row ${i.status === "done" ? "is-done" : ""}">
         <span><strong>[P${i.priority}]</strong> ${esc(i.title)}</span>
         <div class="tl-actions">
-          <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">✓</button>
-          <button class="btn-icon" onclick="deleteScheduleItem(${i.id})">✕</button>
+          <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
+          <button class="btn-icon" onclick="deleteScheduleItem(${i.id})">${svgIcon("x", true)}</button>
         </div>
       </div>`
     )
@@ -456,9 +485,153 @@ function setupTimelineHandlers() {
     await loadTimeline();
     showBanner("Đã thêm vào lịch!");
   });
+
+  document.getElementById("btn-daily-summary").addEventListener("click", generateAndShowDailySummary);
 }
 
-/* ==================== UNIFIED QUICK ACTION BAR (VOICE + PLAN + GOOGLE Q&A + UPLOAD) ==================== */
+/* ==================== DAILY PROGRESS & END-OF-DAY SUMMARY ==================== */
+async function generateAndShowDailySummary() {
+  openSummaryModal();
+  const box = document.getElementById("summary-detail-box");
+  box.innerHTML = `<div class="muted">Đang tổng hợp tiến trình ngày ${esc(state.selectedDate)}...</div>`;
+  try {
+    const summary = await api("/api/journal/summary", {
+      method: "POST",
+      body: JSON.stringify({ target_date: state.selectedDate }),
+    });
+    const history = await api("/api/journal/summaries");
+    renderSummaryDetail(summary);
+    renderSummaryHistory(history, summary.summary_date);
+    showBanner(`Đã lưu bản tổng kết ngày ${summary.summary_date}!`);
+  } catch (err) {
+    box.innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
+  }
+}
+
+function renderSummaryDetail(s) {
+  document.getElementById("summary-modal-subtitle").textContent = `Cập nhật lúc ${s.updated_at}`;
+  const d = s.details || {};
+  const completedList = (d.completed_tasks || [])
+    .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)}</span></div>`)
+    .join("");
+  const pendingList = (d.pending_tasks || [])
+    .map((t) => `<div class="editor-row"><span>[P${t.priority}] ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || "Linh hoạt")}</span></div>`)
+    .join("");
+
+  document.getElementById("summary-detail-box").innerHTML = `
+    <div class="summary-kpis">
+      <div class="kpi-box"><div class="kpi-val">${s.completed_count}</div><div class="kpi-lbl">Đã hoàn thành</div></div>
+      <div class="kpi-box"><div class="kpi-val">${s.pending_count}</div><div class="kpi-lbl">Còn dang dở</div></div>
+      <div class="kpi-box"><div class="kpi-val">${s.total_completed_minutes}p</div><div class="kpi-lbl">Tổng thời lượng</div></div>
+    </div>
+    <div class="summary-text-pre">${esc(s.summary_text)}</div>
+    ${completedList ? `<div><strong>Chi tiết đã xong</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
+    ${pendingList ? `<div><strong>Cần lưu ý tiếp</strong><div class="qa-items-stack">${pendingList}</div></div>` : ""}
+  `;
+}
+
+function renderSummaryHistory(list, activeDate) {
+  const el = document.getElementById("summary-history-list");
+  if (!list.length) {
+    el.innerHTML = `<div class="empty-state">Chưa có lịch sử tổng kết.</div>`;
+    return;
+  }
+  el.innerHTML = list
+    .map(
+      (item) => `
+      <button type="button" class="summary-hist-item ${item.summary_date === activeDate ? "active" : ""}" onclick="viewSavedSummary('${esc(item.summary_date)}')">
+        <strong>${esc(item.summary_date)}</strong>
+        <div class="muted-xs">${item.completed_count} xong • ${item.pending_count} dang dở • ${item.total_completed_minutes}p</div>
+      </button>`
+    )
+    .join("");
+}
+
+window.viewSavedSummary = async (summaryDate) => {
+  const s = await api(`/api/journal/summaries/${summaryDate}`);
+  const history = await api("/api/journal/summaries");
+  renderSummaryDetail(s);
+  renderSummaryHistory(history, summaryDate);
+};
+
+/* ==================== UNIFIED QUICK ACTION BAR (VOICE + PLAN + Q&A WITH IMAGE + UPLOAD) ==================== */
+function setPendingQAImage(file) {
+  if (!file) return;
+  state.pendingQAImage = file;
+  const preview = document.getElementById("qa-image-preview");
+  const thumb = document.getElementById("qa-preview-thumb");
+  const nameEl = document.getElementById("qa-preview-name");
+  nameEl.textContent = file.name || "Ảnh dán từ Clipboard";
+  const reader = new FileReader();
+  reader.onload = () => {
+    thumb.src = String(reader.result || "");
+    preview.classList.remove("hidden");
+  };
+  reader.readAsDataURL(file);
+}
+
+function clearPendingQAImage() {
+  state.pendingQAImage = null;
+  document.getElementById("qa-image-preview").classList.add("hidden");
+  document.getElementById("qa-preview-thumb").src = "";
+  document.getElementById("qa-image-input").value = "";
+}
+
+async function executeQuickQA(questionOverride = null, imageOverride = null, forceMode = null) {
+  const input = document.getElementById("quick-command-input");
+  const question = questionOverride !== null ? questionOverride : input.value.trim();
+  const imgFile = imageOverride !== null ? imageOverride : state.pendingQAImage;
+
+  state.lastQAAttempt = { question, imageFile: imgFile };
+  switchRightPane("feed");
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden");
+  liveBox.classList.remove("assistant-diag-box");
+  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang tra cứu Google &amp; phân tích bản chất lĩnh vực...</span></div>`;
+
+  try {
+    let qaRes;
+    if (imgFile) {
+      const form = new FormData();
+      form.append("question", question);
+      form.append("file", imgFile, imgFile.name || "pasted.png");
+      if (forceMode) form.append("force_mode", forceMode);
+      qaRes = await api("/api/qa/ask-with-image", { method: "POST", body: form });
+    } else {
+      qaRes = await api("/api/qa/ask", {
+        method: "POST",
+        body: JSON.stringify({ question, force_mode: forceMode }),
+      });
+    }
+
+    if (qaRes.ok === false) {
+      renderQADiagnosticsInFeed(qaRes);
+      return;
+    }
+
+    renderQAResultInFeed(qaRes);
+    await loadQACategories();
+    if (questionOverride === null) {
+      input.value = "";
+      clearPendingQAImage();
+    }
+  } catch (err) {
+    renderQADiagnosticsInFeed({
+      error: err.message,
+      diagnostics: {
+        root_cause: err.message,
+        steps: [
+          { step: 1, title: "Kiểm tra kết nối cục bộ / mạng", detail: "Đảm bảo server 127.0.0.1 và mạng Internet vẫn hoạt động." },
+        ],
+        auto_actions: [
+          { action: "retry", label: "Thử lại" },
+          { action: "save_draft_note", label: "Lưu nháp vào Ghi chú" },
+        ],
+      },
+    });
+  }
+}
+
 function setupQuickActionBar() {
   const input = document.getElementById("quick-command-input");
   const micBtn = document.getElementById("btn-mic-toggle");
@@ -480,35 +653,37 @@ function setupQuickActionBar() {
     }
   };
 
-  const runQuickQA = async () => {
-    const question = input.value.trim();
-    if (!question) return showBanner("Hãy nhập câu hỏi cần tra cứu.", true);
-    switchRightPane("feed");
-    const liveBox = document.getElementById("active-assistant-card");
-    liveBox.classList.remove("hidden");
-    liveBox.innerHTML = `<div class="muted">🔍 Đang tra cứu Google & phân tích bản chất lĩnh vực...</div>`;
-    try {
-      const qaRes = await api("/api/qa/ask", {
-        method: "POST",
-        body: JSON.stringify({ question }),
-      });
-      renderQAResultInFeed(qaRes);
-      await loadQACategories();
-      input.value = "";
-    } catch (err) {
-      liveBox.classList.add("hidden");
-      showBanner(err.message, true);
-    }
-  };
-
   document.getElementById("btn-run-quick-input").addEventListener("click", runQuickPlan);
-  document.getElementById("btn-run-qa").addEventListener("click", runQuickQA);
+  document.getElementById("btn-run-qa").addEventListener("click", () => executeQuickQA());
+
+  // Attach Q&A image via file picker or Ctrl+V paste
+  const qaImgInput = document.getElementById("qa-image-input");
+  document.getElementById("btn-qa-attach-img").addEventListener("click", () => qaImgInput.click());
+  qaImgInput.addEventListener("change", () => {
+    if (qaImgInput.files.length) setPendingQAImage(qaImgInput.files[0]);
+  });
+  document.getElementById("btn-clear-qa-image").addEventListener("click", clearPendingQAImage);
+
+  input.addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          setPendingQAImage(blob);
+          showBanner("Đã dán ảnh từ clipboard cho câu hỏi!");
+        }
+        break;
+      }
+    }
+  });
+
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       const val = input.value.trim();
-      if (val.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai |ở đâu|khi nào)/i.test(val)) {
-        runQuickQA();
+      if (state.pendingQAImage || val.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai |ở đâu|khi nào)/i.test(val)) {
+        executeQuickQA();
       } else {
         runQuickPlan();
       }
@@ -551,7 +726,7 @@ function setupQuickActionBar() {
       micStatus.textContent = "";
       const spoken = input.value.trim();
       if (spoken) {
-        if (spoken.endsWith("?")) runQuickQA();
+        if (spoken.endsWith("?")) executeQuickQA();
         else runQuickPlan();
       }
     };
@@ -590,12 +765,12 @@ function setupQuickActionBar() {
 
 function renderVoiceProposalInFeed(p) {
   const liveBox = document.getElementById("active-assistant-card");
-  liveBox.classList.remove("hidden");
+  liveBox.classList.remove("hidden", "assistant-diag-box");
 
   let html = `
     <div class="section-row">
-      <span class="badge badge-info">🎙️ Kế hoạch đề xuất (${esc(p.target_date)})</span>
-      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">✕</button>
+      <span class="badge badge-info">${svgIcon("mic", true)} Kế hoạch đề xuất (${esc(p.target_date)})</span>
+      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
     </div>
   `;
 
@@ -610,33 +785,89 @@ function renderVoiceProposalInFeed(p) {
     .join("");
 
   if (p.proposed_items.length) {
-    html += `<button class="btn btn-success btn-sm btn-block" onclick="applyVoiceProposal()">✓ Áp dụng vào lịch trình</button>`;
+    html += `<button class="btn btn-success btn-sm btn-block btn-ico" onclick="applyVoiceProposal()">${svgIcon("check", true)} <span>Áp dụng vào lịch trình</span></button>`;
   }
   liveBox.innerHTML = html;
 }
 
 function renderQAResultInFeed(res) {
   const liveBox = document.getElementById("active-assistant-card");
-  liveBox.classList.remove("hidden");
-  const catAction = res.created_new_category ? "✨ Tạo mục mới" : "📂 Xếp vào mục có sẵn";
+  liveBox.classList.remove("hidden", "assistant-diag-box");
+  const catAction = res.created_new_category ? "Tạo mục mới" : "Xếp vào mục có sẵn";
   const sourcesHtml = (res.sources || [])
-    .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">🔗 ${esc(s.title)}</a>`)
+    .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">${svgIcon("link", true)} ${esc(s.title)}</a>`)
     .join("");
 
   liveBox.innerHTML = `
     <div class="section-row">
-      <div>
-        <span class="badge badge-note">${catAction}: ${esc(res.category.name)}</span>
+      <div class="row-actions" style="margin-top:0;">
+        <span class="badge badge-note">${svgIcon("folder", true)} ${catAction}: ${esc(res.category.name)}</span>
         ${res.subtopic ? `<span class="badge badge-info">${esc(res.subtopic)}</span>` : ""}
       </div>
-      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">✕</button>
+      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
     </div>
     <strong>${esc(res.question)}</strong>
+    ${res.image_url ? `<img class="qa-inline-thumb" src="${esc(res.image_url)}" alt="Ảnh đính kèm" />` : ""}
     <div class="qa-answer-text">${esc(res.answer)}</div>
     <div class="muted-xs">${esc(res.classification_reason)} • ${esc(res.search_engine)}</div>
     ${sourcesHtml ? `<div class="qa-sources">${sourcesHtml}</div>` : ""}
   `;
 }
+
+function renderQADiagnosticsInFeed(res) {
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden");
+  liveBox.classList.add("assistant-diag-box");
+  const diag = res.diagnostics || {};
+  const stepsHtml = (diag.steps || [])
+    .map((s) => `<div><strong>Bước ${s.step} — ${esc(s.title)}:</strong> <span class="muted">${esc(s.detail)}</span></div>`)
+    .join("");
+
+  const actionsHtml = (diag.auto_actions || [])
+    .map(
+      (a) => `<button type="button" class="btn btn-secondary btn-sm" onclick="handleQARecovery('${esc(a.action)}', '${esc(a.model || "")}')">${esc(a.label)}</button>`
+    )
+    .join("");
+
+  liveBox.innerHTML = `
+    <div class="section-row">
+      <span class="badge badge-unclear">${svgIcon("wrench", true)} Tự chẩn đoán &amp; Phương án sửa lỗi</span>
+      <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
+    </div>
+    <div><strong>Nguyên nhân:</strong> ${esc(diag.root_cause || res.error)}</div>
+    ${stepsHtml ? `<div class="diag-steps">${stepsHtml}</div>` : ""}
+    ${actionsHtml ? `<div class="row-actions">${actionsHtml}</div>` : ""}
+  `;
+}
+
+window.handleQARecovery = async (action, model) => {
+  const last = state.lastQAAttempt;
+  if (action === "retry") {
+    await executeQuickQA(last.question, last.imageFile, null);
+  } else if (action === "retry_without_gemini") {
+    await executeQuickQA(last.question, last.imageFile, "direct_web");
+  } else if (action === "switch_fallback_model") {
+    await api("/api/capture/gemini-config", {
+      method: "POST",
+      body: JSON.stringify({ model: model || "gemini-2.0-flash", enabled: true }),
+    });
+    await loadGeminiConfig();
+    await executeQuickQA(last.question, last.imageFile, null);
+  } else if (action === "open_settings") {
+    openSettingsModal();
+  } else if (action === "save_draft_note") {
+    await api("/api/capture/notes", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `Câu hỏi chờ tra cứu: ${(last.question || "Chưa có tiêu đề").slice(0, 60)}`,
+        content: last.question || "(Đính kèm ảnh)",
+        tags: "qa-draft",
+      }),
+    });
+    await loadNotes();
+    showBanner("Đã lưu nháp câu hỏi vào Ghi chú!");
+  }
+};
 
 window.applyVoiceProposal = async () => {
   if (!state.lastVoiceProposal?.proposed_items?.length) return;
@@ -667,7 +898,7 @@ async function uploadCaptureFile(file) {
 
 function renderLatestCaptureHero(c) {
   const liveBox = document.getElementById("active-assistant-card");
-  liveBox.classList.remove("hidden");
+  liveBox.classList.remove("hidden", "assistant-diag-box");
   liveBox.innerHTML = buildCaptureCardHtml(c, true);
 }
 
@@ -683,27 +914,27 @@ function buildCaptureCardHtml(c, isHero = false) {
       )
       .join("");
     if (c.status !== "confirmed") {
-      details += `<div class="row-actions"><button class="btn btn-sm btn-primary" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">✓ Lưu vào lịch</button></div>`;
+      details += `<div class="row-actions"><button class="btn btn-sm btn-primary btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">${svgIcon("check", true)} <span>Lưu vào lịch</span></button></div>`;
     }
   } else if (cat === "exercise") {
-    details = (a.solution_hints || []).map((h) => `<div class="muted">💡 ${esc(h)}</div>`).join("");
+    details = (a.solution_hints || []).map((h) => `<div class="muted icon-heading">${svgIcon("bulb", true)} <span>${esc(h)}</span></div>`).join("");
   } else if (cat === "note") {
     details = `<div class="muted">${esc(a.summary || "")}</div>`;
     if (c.status !== "confirmed") {
-      details += `<div class="row-actions"><button class="btn btn-sm btn-success" onclick="confirmCaptureAction(${c.id}, 'save_note')">📒 Lưu ghi chú</button></div>`;
+      details += `<div class="row-actions"><button class="btn btn-sm btn-success btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_note')">${svgIcon("note", true)} <span>Lưu ghi chú</span></button></div>`;
     }
   } else {
-    details = (a.clarifying_questions || []).map((q) => `<div class="muted">❓ ${esc(q)}</div>`).join("");
+    details = (a.clarifying_questions || []).map((q) => `<div class="muted icon-heading">${svgIcon("help", true)} <span>${esc(q)}</span></div>`).join("");
   }
 
   return `
     <div class="${isHero ? "" : "capture-card"}">
       <div class="section-row" style="margin-bottom:4px;">
-        <div>
+        <div class="row-actions" style="margin-top:0;">
           <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
           ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
         </div>
-        <span class="muted-xs">${c.status === "confirmed" ? "✅" : esc(c.created_at)}</span>
+        <span class="muted-xs">${c.status === "confirmed" ? "Đã lưu" : esc(c.created_at)}</span>
       </div>
       <strong>${esc(a.headline || "")}</strong>
       ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
@@ -760,7 +991,7 @@ function renderQACategories() {
     .filter(Boolean);
 
   if (!filteredCats.length) {
-    container.innerHTML = `<div class="empty-state">Chưa có câu hỏi nào. Nhập câu hỏi ở thanh trên và bấm <strong>🔍 Hỏi nhanh</strong>.</div>`;
+    container.innerHTML = `<div class="empty-state">Chưa có câu hỏi nào. Nhập câu hỏi ở thanh trên và bấm <strong>Hỏi nhanh</strong>.</div>`;
     return;
   }
 
@@ -769,8 +1000,8 @@ function renderQACategories() {
       (cat, idx) => `
       <details class="qa-cat-card" ${idx === 0 || q ? "open" : ""}>
         <summary>
-          <span>📂 ${esc(cat.name)} <span class="badge badge-info">${cat.items.length}</span></span>
-          <button type="button" class="btn-icon" onclick="event.preventDefault(); deleteQACategory(${cat.id})" title="Xóa chủ đề">✕</button>
+          <span class="icon-heading">${svgIcon("folder", true)} ${esc(cat.name)} <span class="badge badge-info">${cat.items.length}</span></span>
+          <button type="button" class="btn-icon" onclick="event.preventDefault(); deleteQACategory(${cat.id})" title="Xóa chủ đề">${svgIcon("x", true)}</button>
         </summary>
         ${cat.essence_summary ? `<div class="qa-cat-essence">${esc(cat.essence_summary)}</div>` : ""}
         <div class="qa-items-stack">
@@ -783,14 +1014,15 @@ function renderQACategories() {
                     ${it.subtopic ? `<span class="badge">${esc(it.subtopic)}</span>` : ""}
                     <span class="muted-xs">${esc(it.created_at)}</span>
                   </div>
-                  <button class="btn-icon" onclick="deleteQAItem(${it.id})" title="Xóa câu hỏi">✕</button>
+                  <button class="btn-icon" onclick="deleteQAItem(${it.id})" title="Xóa câu hỏi">${svgIcon("x", true)}</button>
                 </div>
                 <strong>${esc(it.question)}</strong>
+                ${it.image_url ? `<img class="qa-inline-thumb" src="${esc(it.image_url)}" alt="Ảnh đính kèm" />` : ""}
                 <div class="qa-answer-text">${esc(it.answer)}</div>
                 ${
                   it.sources?.length
                     ? `<div class="qa-sources">${it.sources
-                        .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">🔗 ${esc(s.title)}</a>`)
+                        .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">${svgIcon("link", true)} ${esc(s.title)}</a>`)
                         .join("")}</div>`
                     : ""
                 }
@@ -837,10 +1069,10 @@ async function loadGeminiConfig() {
     keyInput.placeholder = cfg.configured ? `Đã lưu (${cfg.masked_key}) — dán để đổi` : "Dán Gemini API Key (AIza...)...";
 
     if (cfg.enabled) {
-      pill.textContent = `🟢 ${cfg.model}`;
+      pill.textContent = cfg.model;
       pill.className = "badge badge-note";
     } else if (cfg.configured) {
-      pill.textContent = `🟡 Tạm tắt`;
+      pill.textContent = "Tạm tắt";
       pill.className = "badge badge-unclear";
     } else {
       pill.textContent = "OCR cục bộ";
@@ -914,7 +1146,7 @@ function renderNotes() {
     <div class="note-card">
       <div class="section-row">
         <strong>${esc(n.title)}</strong>
-        <button class="btn-icon" onclick="deleteNote(${n.id})">✕</button>
+        <button class="btn-icon" onclick="deleteNote(${n.id})">${svgIcon("x", true)}</button>
       </div>
       <div class="muted">${esc(n.summary || n.content)}</div>
       <div class="muted-xs">${esc(n.tags)} • ${esc(n.created_at)}</div>

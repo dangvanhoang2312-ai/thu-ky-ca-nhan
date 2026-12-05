@@ -463,6 +463,14 @@ class CaptureService:
             "analysis": analysis,
         }
         self.ctx.emit_event("capture_processed", result)
+        self.ctx.emit_event(
+            "activity_recorded",
+            {
+                "event_type": "capture_processed",
+                "title": analysis.get("headline") or f"Phân tích {input_type}",
+                "details": f"Nhóm: {analysis.get('category_label', analysis.get('category'))}",
+            },
+        )
         return result
 
     def confirm_capture(
@@ -527,6 +535,14 @@ class CaptureService:
                 )
                 note_id = int(cur.lastrowid)
                 conn.execute("UPDATE captures SET status = 'confirmed' WHERE id = ?", (capture_id,))
+            self.ctx.emit_event(
+                "activity_recorded",
+                {
+                    "event_type": "note_created",
+                    "title": title,
+                    "details": summary[:120],
+                },
+            )
             return {"ok": True, "action": "save_note", "note_id": note_id}
 
         raise ValueError(f"Hành động không hợp lệ: {action}")
@@ -560,7 +576,16 @@ class CaptureService:
                 (title.strip(), content.strip(), summary.strip() or content.strip()[:250], tags.strip(), now),
             )
             row = conn.execute("SELECT * FROM notes WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(row)
+        res = dict(row)
+        self.ctx.emit_event(
+            "activity_recorded",
+            {
+                "event_type": "note_created",
+                "title": res["title"],
+                "details": res["summary"][:120],
+            },
+        )
+        return res
 
     def delete_note(self, note_id: int) -> bool:
         with self.ctx.db.session() as conn:

@@ -1,25 +1,31 @@
-"""Quick Q&A Service, FastAPI Router, and BaseModule definition."""
+"""Quick Q&A Service (with image attachment + error diagnostics), Router, and Module."""
 
 from __future__ import annotations
 
 import json
+import uuid
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext, BaseModule
+from modules.capture.gemini_client import IMAGE_EXTENSIONS
 from modules.qa.classifier import SemanticQAClassifier
+from modules.qa.diagnostics import QAError, diagnose_qa_failure
 from modules.qa.search_client import WebSearchClient
 
 
 class AskQuestionPayload(BaseModel):
-    question: str = Field(..., min_length=2, max_length=1000)
+    question: str = Field(..., min_length=1, max_length=2000)
+    force_mode: str | None = None
 
 
 class QAService:
-    """Orchestrates live Google/Web search, essence-based classification, and persistent Q&A storage."""
+    """Orchestrates live Google/Web search (text + image), semantic classification, diagnostics, and SQLite storage."""
 
     def __init__(
         self,
@@ -28,9 +34,9 @@ class QAService:
         classifier: SemanticQAClassifier | None = None,
     ) -> None:
         self.ctx = ctx
-        gemini_store = ctx.get_service("gemini_store")
-        self.search_client = search_client or WebSearchClient(gemini_store=gemini_store)
-        self.classifier = classifier or SemanticQAClassifier(gemini_store=gemini_store)
+        self.gemini_store = ctx.get_service("gemini_store")
+        self.search_client = search_client or WebSearchClient(gemini_store=self.gemini_store)
+        self.classifier = classifier or SemanticQAClassifier(gemini_store=self.gemini_store)
 
     def _fetch_categories_for_classification(self) -> list[dict[str, Any]]:
         with self.ctx.db.session() as conn:
@@ -46,90 +52,144 @@ class QAService:
                 c["sample_questions"] = [r["question"] for r in rows]
         return cats
 
-    def ask_and_store(self, question: str) -> dict[str, Any]:
-        """Search online for the question, classify by essence, and store into SQLite."""
-        cleaned_q = question.strip()
-        if not cleaned_q:
-            raise ValueError("Vui lòng nhập câu hỏi.")
+    def ask_and_store(
+        self,
+        question: str,
+        image_path: Path | None = None,
+        force_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Search online for text/image question, classify by essence, or return structured diagnostics on error."""
+        cleaned_q = (question or "").strip()
+        stage = "validation"
+        cfg_status = self.gemini_store.load() if self.gemini_store else {"enabled": False, "model": ""}
+        diag_ctx = {
+            "gemini_enabled": bool(cfg_status.get("enabled") and cfg_status.get("api_key")),
+            "model": cfg_status.get("model", "gemini-2.5-flash"),
+            "has_image": image_path is not None,
+        }
 
-        search_res = self.search_client.answer_question(cleaned_q)
-        answer = search_res["answer"]
-        sources = search_res.get("sources", [])
-        search_engine = search_res.get("search_engine", "web")
+        try:
+            if not cleaned_q and image_path is None:
+                raise QAError("invalid_input", "validation", "Câu hỏi đang trống. Hãy nhập câu hỏi hoặc đính kèm ảnh.")
+            if not cleaned_q and image_path is not None:
+                cleaned_q = "Phân tích và giải đáp nội dung trong hình ảnh"
+            elif len(cleaned_q) < 2 and image_path is None:
+                raise QAError("invalid_input", "validation", "Câu hỏi quá ngắn (cần ít nhất 2 ký tự).")
 
-        existing_cats = self._fetch_categories_for_classification()
-        decision = self.classifier.classify(cleaned_q, answer, existing_cats)
+            stage = "search"
+            search_res = self.search_client.answer_question(
+                cleaned_q,
+                image_path=image_path,
+                force_mode=force_mode,
+            )
+            answer = search_res["answer"]
+            sources = search_res.get("sources", [])
+            search_engine = search_res.get("search_engine", "web")
+            image_ocr = search_res.get("image_ocr_text", "")
 
-        now = utc_now_iso()
-        created_new_category = False
-
-        with self.ctx.db.session() as conn:
-            if decision["action"] == "match" and decision.get("category_id"):
-                category_id = int(decision["category_id"])
-                cat_row = conn.execute("SELECT * FROM qa_categories WHERE id = ?", (category_id,)).fetchone()
-                if cat_row is None:
-                    raise RuntimeError("Mục phân loại không tồn tại.")
-                conn.execute("UPDATE qa_categories SET updated_at = ? WHERE id = ?", (now, category_id))
+            stage = "classification"
+            existing_cats = self._fetch_categories_for_classification()
+            classify_input = f"{cleaned_q} {image_ocr}".strip()
+            if force_mode == "direct_web":
+                decision = self.classifier._classify_local(classify_input, answer, existing_cats)
             else:
-                cat_name = decision["category_name"]
-                existing_same = conn.execute(
-                    "SELECT * FROM qa_categories WHERE LOWER(name) = LOWER(?)",
-                    (cat_name,),
-                ).fetchone()
-                if existing_same:
-                    category_id = int(existing_same["id"])
+                decision = self.classifier.classify(classify_input, answer, existing_cats)
+
+            stage = "storage"
+            now = utc_now_iso()
+            created_new_category = False
+            stored_image_path = str(image_path) if image_path else ""
+
+            with self.ctx.db.session() as conn:
+                if decision["action"] == "match" and decision.get("category_id"):
+                    category_id = int(decision["category_id"])
+                    cat_row = conn.execute("SELECT * FROM qa_categories WHERE id = ?", (category_id,)).fetchone()
+                    if cat_row is None:
+                        raise RuntimeError("Mục phân loại không tồn tại.")
                     conn.execute("UPDATE qa_categories SET updated_at = ? WHERE id = ?", (now, category_id))
                 else:
-                    cur_cat = conn.execute(
-                        """
-                        INSERT INTO qa_categories(name, essence_summary, domain_key, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            cat_name,
-                            decision.get("essence_summary", ""),
-                            decision.get("domain_key", ""),
-                            now,
-                            now,
-                        ),
+                    cat_name = decision["category_name"]
+                    existing_same = conn.execute(
+                        "SELECT * FROM qa_categories WHERE LOWER(name) = LOWER(?)",
+                        (cat_name,),
+                    ).fetchone()
+                    if existing_same:
+                        category_id = int(existing_same["id"])
+                        conn.execute("UPDATE qa_categories SET updated_at = ? WHERE id = ?", (now, category_id))
+                    else:
+                        cur_cat = conn.execute(
+                            """
+                            INSERT INTO qa_categories(name, essence_summary, domain_key, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                cat_name,
+                                decision.get("essence_summary", ""),
+                                decision.get("domain_key", ""),
+                                now,
+                                now,
+                            ),
+                        )
+                        category_id = int(cur_cat.lastrowid)
+                        created_new_category = True
+
+                cur_item = conn.execute(
+                    """
+                    INSERT INTO qa_items(
+                        category_id, subtopic, question, answer, image_path, sources_json,
+                        classification_reason, search_engine, created_at
                     )
-                    category_id = int(cur_cat.lastrowid)
-                    created_new_category = True
-
-            cur_item = conn.execute(
-                """
-                INSERT INTO qa_items(
-                    category_id, subtopic, question, answer, sources_json,
-                    classification_reason, search_engine, created_at
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        category_id,
+                        decision.get("subtopic", ""),
+                        cleaned_q,
+                        answer,
+                        stored_image_path,
+                        json.dumps(sources, ensure_ascii=False),
+                        decision.get("reason", ""),
+                        search_engine,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    category_id,
-                    decision.get("subtopic", ""),
-                    cleaned_q,
-                    answer,
-                    json.dumps(sources, ensure_ascii=False),
-                    decision.get("reason", ""),
-                    search_engine,
-                    now,
-                ),
-            )
-            item_id = int(cur_item.lastrowid)
-            cat_dict = dict(conn.execute("SELECT * FROM qa_categories WHERE id = ?", (category_id,)).fetchone())
+                item_id = int(cur_item.lastrowid)
+                cat_dict = dict(conn.execute("SELECT * FROM qa_categories WHERE id = ?", (category_id,)).fetchone())
 
-        return {
-            "id": item_id,
-            "question": cleaned_q,
-            "answer": answer,
-            "sources": sources,
-            "search_engine": search_engine,
-            "category": cat_dict,
-            "subtopic": decision.get("subtopic", ""),
-            "created_new_category": created_new_category,
-            "classification_reason": decision.get("reason", ""),
-            "created_at": now,
-        }
+            self.ctx.emit_event(
+                "activity_recorded",
+                {
+                    "event_type": "qa_answered",
+                    "title": cleaned_q,
+                    "details": f"Lĩnh vực: {cat_dict['name']}",
+                },
+            )
+
+            return {
+                "ok": True,
+                "id": item_id,
+                "question": cleaned_q,
+                "answer": answer,
+                "has_image": bool(stored_image_path),
+                "image_url": f"/api/qa/image/{item_id}" if stored_image_path else None,
+                "sources": sources,
+                "search_engine": search_engine,
+                "category": cat_dict,
+                "subtopic": decision.get("subtopic", ""),
+                "created_new_category": created_new_category,
+                "classification_reason": decision.get("reason", ""),
+                "created_at": now,
+            }
+
+        except Exception as exc:
+            diagnostics = diagnose_qa_failure(exc, stage=stage, context=diag_ctx)
+            return {
+                "ok": False,
+                "question": cleaned_q,
+                "error": diagnostics["root_cause"],
+                "diagnostics": diagnostics,
+                "has_image": image_path is not None,
+            }
 
     def list_categories_with_items(self) -> list[dict[str, Any]]:
         """Return all categories along with their grouped Q&A items."""
@@ -144,12 +204,23 @@ class QAService:
         by_cat: dict[int, list[dict[str, Any]]] = {}
         for it in items:
             it["sources"] = json.loads(it.pop("sources_json", "[]") or "[]")
+            img_p = it.pop("image_path", "") or ""
+            it["has_image"] = bool(img_p and Path(img_p).exists())
+            it["image_url"] = f"/api/qa/image/{it['id']}" if it["has_image"] else None
             by_cat.setdefault(it["category_id"], []).append(it)
 
         for c in cats:
             c["items"] = by_cat.get(c["id"], [])
             c["item_count"] = len(c["items"])
         return cats
+
+    def get_item_image_path(self, item_id: int) -> Path | None:
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT image_path FROM qa_items WHERE id = ?", (item_id,)).fetchone()
+        if not row or not row["image_path"]:
+            return None
+        p = Path(row["image_path"])
+        return p if p.exists() else None
 
     def delete_item(self, item_id: int) -> bool:
         with self.ctx.db.session() as conn:
@@ -169,15 +240,55 @@ class QAService:
             return cur.rowcount > 0
 
 
-def create_qa_router(service: QAService) -> APIRouter:
+def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
     router = APIRouter(prefix="/api/qa", tags=["qa"])
 
     @router.post("/ask")
     def ask_question(payload: AskQuestionPayload) -> dict[str, Any]:
-        try:
-            return service.ask_and_store(payload.question)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return service.ask_and_store(payload.question, force_mode=payload.force_mode)
+
+    @router.post("/ask-with-image")
+    async def ask_question_with_image(
+        question: str = Form(default=""),
+        force_mode: str | None = Form(default=None),
+        file: UploadFile | None = File(default=None),
+    ) -> dict[str, Any]:
+        saved_path: Path | None = None
+        if file is not None and file.filename:
+            suffix = Path(file.filename).suffix.lower() or ".png"
+            if suffix not in IMAGE_EXTENSIONS:
+                return {
+                    "ok": False,
+                    "question": question,
+                    "error": f"Định dạng ảnh '{suffix}' chưa hỗ trợ.",
+                    "diagnostics": diagnose_qa_failure(
+                        QAError("invalid_input", "validation", f"Định dạng ảnh '{suffix}' chưa hỗ trợ."),
+                        stage="validation",
+                    ),
+                }
+            qa_images_dir.mkdir(parents=True, exist_ok=True)
+            saved_path = qa_images_dir / f"qa_{uuid.uuid4().hex[:12]}{suffix}"
+            content = await file.read()
+            if not content:
+                return {
+                    "ok": False,
+                    "question": question,
+                    "error": "Tệp ảnh đính kèm đang rỗng.",
+                    "diagnostics": diagnose_qa_failure(
+                        QAError("invalid_input", "validation", "Tệp ảnh đính kèm đang rỗng."),
+                        stage="validation",
+                    ),
+                }
+            saved_path.write_bytes(content)
+
+        return service.ask_and_store(question=question, image_path=saved_path, force_mode=force_mode)
+
+    @router.get("/image/{item_id}")
+    def get_qa_image(item_id: int):
+        p = service.get_item_image_path(item_id)
+        if p is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy ảnh.")
+        return FileResponse(p)
 
     @router.get("/categories")
     def list_categories() -> list[dict[str, Any]]:
@@ -200,8 +311,8 @@ def create_qa_router(service: QAService) -> APIRouter:
 
 class QAModule(BaseModule):
     name = "qa"
-    version = "1.0.0"
-    description = "Hỏi nhanh tra cứu Google/Web trực tuyến và tự phân loại theo bản chất lĩnh vực."
+    version = "1.1.0"
+    description = "Hỏi nhanh tra Google/Web (kèm ảnh, tự chẩn đoán lỗi) & tự phân loại theo bản chất lĩnh vực."
 
     def __init__(self) -> None:
         self.service: QAService | None = None
@@ -210,7 +321,8 @@ class QAModule(BaseModule):
     def on_register(self, ctx: AppContext) -> None:
         self.service = QAService(ctx)
         ctx.register_service("qa", self.service)
-        self._router = create_qa_router(self.service)
+        qa_images_dir = ctx.config.captures_dir / "qa_images"
+        self._router = create_qa_router(self.service, qa_images_dir)
 
     def get_router(self) -> APIRouter | None:
         return self._router

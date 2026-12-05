@@ -34,9 +34,10 @@ Chạy kiểm thử tự động:
 
 ---
 
-## 3. Dùng Gemini API đọc ảnh ngay trên giao diện
+## 3. Dùng Gemini API đọc ảnh & Hỏi nhanh thông minh
 
-1. Bấm nút **⚙️ Cài đặt** ở góc trên bên phải.
-2. Dán **Gemini API Key** của bạn vào mục **✨ Gemini API**, chọn model (`gemini-2.5-flash` mặc định) rồi bấm **Lưu Key** (hoặc **Kiểm tra**).
+1. Bấm nút **Cài đặt** ở góc trên bên phải.
+2. Dán **Gemini API Key** của bạn vào mục **Gemini API**, chọn model (`gemini-2.5-flash` mặc định) rồi bấm **Lưu Key** (hoặc **Kiểm tra**).
 3. Key được lưu cục bộ tại `data/gemini_secret.json` — đường dẫn này đã được thêm vào `.gitignore` nên không bao giờ bị commit lên Git.
-4. Khi bật Gemini, ảnh chụp từ `Ctrl + Shift + S` hoặc kéo-thả sẽ được gửi kèm `Mục tiêu hiện tại` tới Gemini Vision để đọc bảng biểu/chữ viết tay và phân loại 4 ngữ cảnh; nếu mất mạng hoặc hết quota, hệ thống tự động quay về OCR cục bộ (`local_ocr`).
+4. Khi bật Gemini, ảnh chụp từ `Ctrl + Shift + S`, tệp kéo-thả hoặc ảnh đính kèm trong **Hỏi nhanh** (`+ Chèn ảnh` / `Ctrl+V`) sẽ được phân tích đa phương thức kèm `Google Search Grounding`; nếu gặp lỗi mạng/API/quota, hệ thống hiển thị ngay bảng chẩn đoán nguyên nhân & phương án khắc phục 1-click.
+5. Cuối ngày, bấm **Tổng kết ngày** trên khung lịch trình để tổng hợp toàn bộ việc đã làm, việc còn dang dở, câu hỏi và ghi chú trong ngày.

@@ -1,16 +1,21 @@
-"""Online Google / Web search client for Quick Q&A (supports Gemini Google Search Grounding + Direct Web Search)."""
+"""Online Google / Web search client for Quick Q&A (supports text + image, Gemini Grounding + Direct Web Search)."""
 
 from __future__ import annotations
 
+import base64
 import logging
+import mimetypes
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
-from modules.capture.gemini_client import DEFAULT_GEMINI_MODEL, GEMINI_API_BASE, GeminiConfigStore
+from modules.capture.gemini_client import DEFAULT_GEMINI_MODEL, GEMINI_API_BASE, IMAGE_EXTENSIONS, GeminiConfigStore
+from modules.capture.ocr_engine import extract_text_from_image
+from modules.qa.diagnostics import QAError
 
 logger = logging.getLogger(__name__)
 
@@ -24,45 +29,71 @@ DEFAULT_HEADERS = {
 
 
 class WebSearchClient:
-    """Fetches real-time web/Google information and synthesizes concise Vietnamese answers."""
+    """Fetches real-time web/Google information (supporting text and attached images)."""
 
     def __init__(
         self,
         gemini_store: GeminiConfigStore | None = None,
         transport: httpx.BaseTransport | None = None,
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 25.0,
     ) -> None:
         self.gemini_store = gemini_store
         self.transport = transport
         self.timeout_seconds = timeout_seconds
 
-    def answer_question(self, question: str) -> dict[str, Any]:
-        """Query Google Search (via Gemini Grounding if enabled, or live Web Search) and return answer + sources."""
+    def answer_question(
+        self,
+        question: str,
+        image_path: Path | None = None,
+        force_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Query Google Search (via Gemini Grounding if enabled, or direct web search + OCR) for text + optional image."""
         cleaned = question.strip()
-        if not cleaned:
-            raise ValueError("Câu hỏi không được để trống.")
+        if not cleaned and image_path is None:
+            raise QAError("invalid_input", "validation", "Vui lòng nhập câu hỏi hoặc đính kèm hình ảnh.")
+        if not cleaned and image_path is not None:
+            cleaned = "Phân tích nội dung hình ảnh và giải đáp chi tiết."
 
-        if self.gemini_store is not None and self.gemini_store.is_active():
-            try:
-                return self._search_with_gemini_grounding(cleaned)
-            except Exception as exc:
-                logger.warning("Gemini Google Search grounding failed (%s); falling back to direct web search.", exc)
+        if force_mode != "direct_web" and self.gemini_store is not None and self.gemini_store.is_active():
+            return self._search_with_gemini_grounding(cleaned, image_path=image_path)
 
-        return self._search_direct_web(cleaned)
+        return self._search_direct_web(cleaned, image_path=image_path)
 
-    def _search_with_gemini_grounding(self, question: str) -> dict[str, Any]:
+    @staticmethod
+    def _build_image_part(image_path: Path) -> dict[str, Any]:
+        mime_type, _ = mimetypes.guess_type(str(image_path))
+        if not mime_type or not mime_type.startswith("image/"):
+            mime_type = "image/png"
+        b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        return {"inlineData": {"mimeType": mime_type, "data": b64}}
+
+    def _search_with_gemini_grounding(
+        self,
+        question: str,
+        image_path: Path | None = None,
+    ) -> dict[str, Any]:
         assert self.gemini_store is not None
         cfg = self.gemini_store.load()
         model = cfg["model"] or DEFAULT_GEMINI_MODEL
         url = f"{GEMINI_API_BASE}/{model}:generateContent"
 
         prompt = (
-            "Hãy tra cứu Google để lấy thông tin mới và chính xác nhất, sau đó trả lời ngắn gọn, "
-            "rõ ràng, súc tích bằng tiếng Việt (tối đa 4-6 câu hoặc gạch đầu dòng ngắn) cho câu hỏi sau:\n"
-            f"{question}"
+            "Hãy phân tích kỹ câu hỏi"
+            + (" và hình ảnh đính kèm" if image_path else "")
+            + ", tra cứu Google khi cần thông tin thực tế/cập nhật, rồi trả lời rõ ràng, súc tích bằng tiếng Việt "
+            f"(tối đa 5-7 câu hoặc gạch đầu dòng ngắn):\n{question}"
         )
+
+        parts: list[dict[str, Any]] = []
+        if image_path is not None and image_path.exists() and image_path.suffix.lower() in IMAGE_EXTENSIONS:
+            try:
+                parts.append(self._build_image_part(image_path))
+            except Exception as exc:
+                raise QAError("invalid_input", "image_read", f"Không đọc được tệp ảnh đính kèm: {exc}") from exc
+        parts.append({"text": prompt})
+
         body = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "tools": [{"google_search": {}}],
         }
         headers = {
@@ -70,21 +101,35 @@ class WebSearchClient:
             "Content-Type": "application/json",
         }
 
-        with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
-            resp = client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini Google Search HTTP {resp.status_code}: {resp.text[:250]}")
-            data = resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
+                resp = client.post(url, headers=headers, json=body)
+                # If a model rejects combining inlineData + google_search, retry multimodal vision without search tool
+                if resp.status_code == 400 and image_path is not None:
+                    fallback_body = {"contents": [{"role": "user", "parts": parts}]}
+                    resp = client.post(url, headers=headers, json=fallback_body)
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise QAError("network_error", "search", f"Lỗi kết nối mạng tới Gemini: {exc}") from exc
 
+        if resp.status_code in (401, 403):
+            raise QAError("invalid_api_key", "search", f"Gemini API Key không hợp lệ (HTTP {resp.status_code}).")
+        if resp.status_code == 429:
+            raise QAError("quota_or_rate_limit", "search", "Gemini API đang vượt giới hạn quota (HTTP 429).")
+        if resp.status_code == 404:
+            raise QAError("model_not_found", "search", f"Model '{model}' không tồn tại hoặc không khả dụng (HTTP 404).")
+        if resp.status_code >= 400:
+            raise QAError("search_or_api_error", "search", f"Gemini API trả về lỗi HTTP {resp.status_code}: {resp.text[:240]}")
+
+        data = resp.json()
         candidates = data.get("candidates") or []
         if not candidates:
-            raise RuntimeError("Gemini không trả về nội dung.")
+            raise QAError("search_no_results", "search", "Gemini không trả về câu trả lời nào cho truy vấn này.")
 
         cand = candidates[0]
-        parts = cand.get("content", {}).get("parts", [])
-        answer_text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+        resp_parts = cand.get("content", {}).get("parts", [])
+        answer_text = "\n".join(p.get("text", "") for p in resp_parts if p.get("text")).strip()
         if not answer_text:
-            raise RuntimeError("Câu trả lời từ Gemini đang rỗng.")
+            raise QAError("search_no_results", "search", "Câu trả lời từ Gemini đang trống.")
 
         sources: list[dict[str, str]] = []
         seen_urls: set[str] = set()
@@ -101,67 +146,88 @@ class WebSearchClient:
             "answer": answer_text,
             "sources": sources[:5],
             "search_engine": f"google_grounding:{model}",
+            "image_ocr_text": "",
         }
 
-    def _search_direct_web(self, question: str) -> dict[str, Any]:
-        """Direct HTTP web lookup (Google HTML -> DuckDuckGo HTML -> Wikipedia API fallback)."""
+    def _search_direct_web(self, question: str, image_path: Path | None = None) -> dict[str, Any]:
+        """Direct HTTP web lookup (with local OCR extraction if image is attached)."""
+        image_ocr_text = ""
+        search_query = question
+        if image_path is not None and image_path.exists():
+            try:
+                image_ocr_text = extract_text_from_image(image_path).strip()
+            except Exception as exc:
+                logger.warning("Local OCR on Q&A image failed: %s", exc)
+            if image_ocr_text:
+                # Combine user question with concise snippet from image for search
+                compact_ocr = " ".join(image_ocr_text.split())[:180]
+                search_query = f"{question} {compact_ocr}".strip()
+
         results: list[dict[str, str]] = []
         engine_used = "web_search"
+        network_failed = False
 
-        with httpx.Client(
-            timeout=self.timeout_seconds,
-            headers=DEFAULT_HEADERS,
-            follow_redirects=True,
-            transport=self.transport,
-        ) as client:
-            # 1. Try Google Search HTML
-            results = self._try_google_html(client, question)
-            if results:
-                engine_used = "google_search"
-
-            # 2. Fallback to DuckDuckGo HTML if Google returned JS/consent wall
-            if not results:
-                results = self._try_duckduckgo_html(client, question)
+        try:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                headers=DEFAULT_HEADERS,
+                follow_redirects=True,
+                transport=self.transport,
+            ) as client:
+                results, net_err = self._try_google_html(client, search_query)
+                network_failed = network_failed or net_err
                 if results:
-                    engine_used = "duckduckgo_web"
+                    engine_used = "google_search"
 
-            # 3. Enrich or fallback with Wikipedia Vietnamese/English summary API
-            if not results:
-                results = self._try_wikipedia(client, question)
-                if results:
-                    engine_used = "wikipedia_api"
+                if not results:
+                    results, net_err = self._try_duckduckgo_html(client, search_query)
+                    network_failed = network_failed or net_err
+                    if results:
+                        engine_used = "duckduckgo_web"
+
+                if not results:
+                    results, net_err = self._try_wikipedia(client, search_query)
+                    network_failed = network_failed or net_err
+                    if results:
+                        engine_used = "wikipedia_api"
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise QAError("network_error", "search", f"Không kết nối được Internet để tra cứu: {exc}") from exc
 
         if not results:
-            return {
-                "answer": (
-                    "Chưa lấy được kết quả tìm kiếm trực tuyến cho câu hỏi này "
-                    "(có thể do mất kết nối mạng hoặc bộ lọc tìm kiếm). "
-                    "Bạn có thể bật Gemini API Key trong ⚙️ Cài đặt để dùng Google Search Grounding trực tiếp."
-                ),
-                "sources": [],
-                "search_engine": "offline_fallback",
-            }
+            if network_failed:
+                raise QAError("network_error", "search", "Kết nối mạng tới công cụ tìm kiếm bị lỗi hoặc quá thời gian chờ.")
+            if image_ocr_text:
+                return {
+                    "answer": f"Đã đọc được nội dung từ ảnh đính kèm:\n{image_ocr_text[:600]}\n\n(Chưa tìm thấy kết quả web bổ sung; hãy bật Gemini API Key để phân tích hình ảnh chuyên sâu.)",
+                    "sources": [],
+                    "search_engine": "local_ocr",
+                    "image_ocr_text": image_ocr_text,
+                }
+            raise QAError("search_no_results", "search", "Không tìm thấy kết quả phù hợp từ Google/Web cho câu hỏi này.")
 
         snippets = [r["snippet"] for r in results if r.get("snippet")]
+        answer_lines: list[str] = []
+        if image_ocr_text:
+            answer_lines.append(f"[Nội dung đọc từ ảnh]: {' '.join(image_ocr_text.split())[:220]}")
         if snippets:
-            top_lines = snippets[:3]
-            answer_text = "\n".join(f"• {ln}" for ln in top_lines)
+            answer_lines.extend(f"• {ln}" for ln in snippets[:3])
         else:
-            answer_text = " • ".join(r["title"] for r in results[:3])
+            answer_lines.append(" • ".join(r["title"] for r in results[:3]))
 
         sources = [{"title": r["title"][:120], "url": r["url"]} for r in results[:5] if r.get("url")]
         return {
-            "answer": answer_text,
+            "answer": "\n".join(answer_lines),
             "sources": sources,
             "search_engine": engine_used,
+            "image_ocr_text": image_ocr_text,
         }
 
     @staticmethod
-    def _try_google_html(client: httpx.Client, question: str) -> list[dict[str, str]]:
+    def _try_google_html(client: httpx.Client, question: str) -> tuple[list[dict[str, str]], bool]:
         try:
             resp = client.get("https://www.google.com/search", params={"q": question, "hl": "vi", "num": "5"})
             if resp.status_code != 200:
-                return []
+                return [], False
             soup = BeautifulSoup(resp.text, "html.parser")
             items: list[dict[str, str]] = []
             for block in soup.select("div.g, div.tF2Cxc"):
@@ -178,16 +244,18 @@ class WebSearchClient:
                 snippet_el = block.select_one("div.VwiC3b, span.aCOpRe, div[data-sncf]")
                 snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
                 items.append({"title": h3.get_text(" ", strip=True), "url": href, "snippet": snippet})
-            return items[:5]
+            return items[:5], False
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
+            return [], True
         except Exception:
-            return []
+            return [], False
 
     @staticmethod
-    def _try_duckduckgo_html(client: httpx.Client, question: str) -> list[dict[str, str]]:
+    def _try_duckduckgo_html(client: httpx.Client, question: str) -> tuple[list[dict[str, str]], bool]:
         try:
             resp = client.post("https://html.duckduckgo.com/html/", data={"q": question, "kl": "vn-vi"})
             if resp.status_code != 200:
-                return []
+                return [], False
             soup = BeautifulSoup(resp.text, "html.parser")
             items: list[dict[str, str]] = []
             for res in soup.select("div.result"):
@@ -208,12 +276,15 @@ class WebSearchClient:
                         "snippet": snip.get_text(" ", strip=True) if snip else "",
                     }
                 )
-            return items[:5]
+            return items[:5], False
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
+            return [], True
         except Exception:
-            return []
+            return [], False
 
     @staticmethod
-    def _try_wikipedia(client: httpx.Client, question: str) -> list[dict[str, str]]:
+    def _try_wikipedia(client: httpx.Client, question: str) -> tuple[list[dict[str, str]], bool]:
+        net_err = False
         for lang in ("vi", "en"):
             try:
                 resp = client.get(
@@ -243,7 +314,10 @@ class WebSearchClient:
                             "snippet": clean_snip,
                         }
                     )
-                return out
+                return out, False
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
+                net_err = True
+                continue
             except Exception:
                 continue
-        return []
+        return [], net_err

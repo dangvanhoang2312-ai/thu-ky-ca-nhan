@@ -461,3 +461,157 @@ def test_desktop_capture_non_blocking_controls(client_and_ctx):
     desktop._cancel_active_overlay = lambda: None
     assert desktop.cancel_active_capture() is True
     desktop._cancel_active_overlay = None
+
+
+def test_daily_progress_logging_and_end_of_day_summary(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
+
+    today_str = date.today().isoformat()
+    t1 = client.post(
+        "/api/scheduler/items",
+        json={"title": "Hoàn thiện API Python", "target_date": today_str, "start_time": "09:00", "end_time": "10:30", "priority": 5},
+    ).json()
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Đọc tài liệu chương 4", "target_date": today_str, "start_time": "15:00", "end_time": "16:00", "priority": 3},
+    )
+    client.patch(f"/api/scheduler/items/{t1['id']}", json={"status": "done"})
+    client.post("/api/capture/notes", json={"title": "Ghi chú kiến trúc", "content": "Tách module journal riêng."})
+
+    # Verify activity logs recorded automatically
+    logs = client.get(f"/api/journal/activity?target_date={today_str}").json()
+    ev_types = {l["event_type"] for l in logs}
+    assert {"task_added", "task_completed", "note_created"}.issubset(ev_types)
+
+    # Generate End-of-Day Summary
+    sum_res = client.post("/api/journal/summary", json={"target_date": today_str})
+    assert sum_res.status_code == 200
+    summary = sum_res.json()
+    assert summary["completed_count"] == 1
+    assert summary["pending_count"] == 1
+    assert summary["total_completed_minutes"] == 90
+    assert "Hoàn thiện API Python" in summary["summary_text"]
+    assert "Đọc tài liệu chương 4" in summary["summary_text"]
+
+    # Historical summaries endpoint persists it
+    hist = client.get("/api/journal/summaries").json()
+    assert len(hist) == 1
+    assert hist[0]["summary_date"] == today_str
+    assert client.get(f"/api/journal/summaries/{today_str}").status_code == 200
+
+
+def test_quick_qa_with_image_and_error_diagnostics(client_and_ctx):
+    client, ctx, tmp = client_and_ctx
+    qa_svc = ctx.get_service("qa")
+
+    # 1. Enable Gemini and mock multimodal Q&A + image attachment
+    client.post(
+        "/api/capture/gemini-config",
+        json={"api_key": "AIzaSyMockQAKey1234", "model": "gemini-2.5-flash", "enabled": True},
+    )
+
+    def _mock_gemini_qa_ok(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        parts = payload["contents"][0]["parts"]
+        # First call is search+answer (may include inlineData); second call is classifier
+        if any("inlineData" in p for p in parts):
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": "Ảnh chứa phương trình 2x + 6 = 14, suy ra x = 4."}]},
+                            "groundingMetadata": {
+                                "groundingChunks": [{"web": {"uri": "https://example.com/math", "title": "Toán cơ bản"}}]
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "action": "create",
+                                            "category_name": "Toán học & Giải phương trình",
+                                            "essence_summary": "Giải phương trình đại số",
+                                            "domain_key": "mathematics",
+                                            "subtopic": "Phương trình bậc nhất",
+                                            "reason": "Câu hỏi kèm ảnh về giải phương trình toán học.",
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    qa_svc.search_client.transport = httpx.MockTransport(_mock_gemini_qa_ok)
+    qa_svc.classifier.transport = httpx.MockTransport(_mock_gemini_qa_ok)
+
+    img_path = create_mock_capture_image(tmp / "qa_math.png", ["Solve: 2x + 6 = 14"])
+    with img_path.open("rb") as f:
+        res = client.post(
+            "/api/qa/ask-with-image",
+            files={"file": ("qa_math.png", f, "image/png")},
+            data={"question": "Giải giúp tôi bài toán trong ảnh này?"},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["has_image"] is True
+    assert "x = 4" in body["answer"]
+    assert client.get(body["image_url"]).status_code == 200
+
+    # 2. Simulate Gemini 401 invalid API key -> must return structured diagnostics & recovery actions
+    qa_svc.search_client.transport = httpx.MockTransport(lambda _r: httpx.Response(401, text="API key not valid"))
+    err_401 = client.post("/api/qa/ask", json={"question": "Docker là gì?"}).json()
+    assert err_401["ok"] is False
+    assert err_401["diagnostics"]["error_code"] == "invalid_api_key"
+    assert len(err_401["diagnostics"]["steps"]) >= 2
+    assert any(a["action"] == "retry_without_gemini" for a in err_401["diagnostics"]["auto_actions"])
+
+    # 3. Simulate Gemini 429 quota exceeded -> must offer fallback model switch
+    qa_svc.search_client.transport = httpx.MockTransport(lambda _r: httpx.Response(429, text="RESOURCE_EXHAUSTED"))
+    err_429 = client.post("/api/qa/ask", json={"question": "Docker là gì?"}).json()
+    assert err_429["ok"] is False
+    assert err_429["diagnostics"]["error_code"] == "quota_or_rate_limit"
+    assert any(a["action"] == "switch_fallback_model" for a in err_429["diagnostics"]["auto_actions"])
+
+    # 4. Simulate network ConnectError on direct_web -> must return network_error diagnostics
+    def _raise_connect(_req):
+        raise httpx.ConnectError("No internet")
+
+    qa_svc.search_client.transport = httpx.MockTransport(_raise_connect)
+    err_net = client.post("/api/qa/ask", json={"question": "Docker là gì?", "force_mode": "direct_web"}).json()
+    assert err_net["ok"] is False
+    assert err_net["diagnostics"]["error_code"] == "network_error"
+    assert any(a["action"] == "save_draft_note" for a in err_net["diagnostics"]["auto_actions"])
+
+
+def test_clean_lucide_svg_icons_and_no_raw_emojis(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+
+    assert "btn-daily-summary" in html
+    assert "btn-qa-attach-img" in html
+    assert "qa-image-preview" in html
+    assert "summary-modal" in html
+    assert '<svg class="ico"' in html
+    assert "renderQADiagnosticsInFeed" in js
+    assert "handleQARecovery" in js
+
+    for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
+        assert raw_emoji not in html
+        assert raw_emoji not in js

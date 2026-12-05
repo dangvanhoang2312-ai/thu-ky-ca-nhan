@@ -60,11 +60,14 @@ local-personal-assistant/
 │   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + fallback an toàn về local OCR
 │   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Overlay không khóa app & Floating Popup
 │   │   └── router.py           # API /api/capture/* & /api/capture/gemini-config
-│   ├── qa/                     # Module 5: Hỏi nhanh tra Google/Web & Tự phân loại theo bản chất lĩnh vực
-│   │   ├── __init__.py         # QAService, /api/qa/* router & QAModule
-│   │   ├── search_client.py    # Google Search Grounding (Gemini) + Direct Web Search fallback
-│   │   └── classifier.py       # Phân tích bản chất lĩnh vực (Gemini Semantic + Local Domain Ontology)
-│   └── notifier/               # Module 6: System Tray & Windows Toast Notification
+│   ├── qa/                     # Module 5: Hỏi nhanh tra Google/Web (kèm ảnh, tự chẩn đoán lỗi) & phân loại bản chất
+│   │   ├── __init__.py         # QAService, /api/qa/* (ask, ask-with-image, image) & QAModule
+│   │   ├── search_client.py    # Google Search Grounding (Gemini + inlineData) + Direct Web Search + OCR fallback
+│   │   ├── classifier.py       # Phân tích bản chất lĩnh vực (Gemini Semantic + Local Domain Ontology)
+│   │   └── diagnostics.py      # Tự chẩn đoán nguyên nhân lỗi & bảng phương án khắc phục từng bước
+│   ├── journal/                # Module 6: Lưu tiến trình hàng ngày & Tổng kết cuối ngày
+│   │   └── __init__.py         # JournalService, event hooks (activity_recorded), /api/journal/* & JournalModule
+│   └── notifier/               # Module 7: System Tray & Windows Toast Notification
 │       ├── __init__.py
 │       ├── toast.py            # Gửi thông báo Windows Toast (winotify / PowerShell fallback)
 │       ├── tray.py             # Biểu tượng System Tray (pystray) với menu nhanh
@@ -180,10 +183,30 @@ erDiagram
         TEXT subtopic
         TEXT question
         TEXT answer
+        TEXT image_path
         TEXT sources_json
         TEXT classification_reason
         TEXT search_engine
         TEXT created_at
+    }
+    activity_logs {
+        INTEGER id PK
+        TEXT log_date
+        TEXT event_type
+        TEXT title
+        TEXT details
+        TEXT created_at
+    }
+    daily_summaries {
+        INTEGER id PK
+        TEXT summary_date UK
+        INTEGER completed_count
+        INTEGER pending_count
+        INTEGER total_completed_minutes
+        TEXT summary_text
+        TEXT summary_json
+        TEXT created_at
+        TEXT updated_at
     }
 
     goals ||--o{ free_time_activities : "links"

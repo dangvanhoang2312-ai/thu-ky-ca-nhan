@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS qa_items (
     subtopic TEXT NOT NULL DEFAULT '',
     question TEXT NOT NULL,
     answer TEXT NOT NULL,
+    image_path TEXT NOT NULL DEFAULT '',
     sources_json TEXT NOT NULL DEFAULT '[]',
     classification_reason TEXT NOT NULL DEFAULT '',
     search_engine TEXT NOT NULL DEFAULT 'web',
@@ -123,6 +124,29 @@ CREATE TABLE IF NOT EXISTS qa_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_qa_items_category ON qa_items(category_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    log_date TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_date ON activity_logs(log_date, id DESC);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    summary_date TEXT NOT NULL UNIQUE,
+    completed_count INTEGER NOT NULL DEFAULT 0,
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    total_completed_minutes INTEGER NOT NULL DEFAULT 0,
+    summary_text TEXT NOT NULL,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -159,9 +183,13 @@ class DatabaseManager:
             conn.close()
 
     def init_db(self) -> None:
-        """Create database tables if they do not exist."""
+        """Create database tables and apply non-destructive schema migrations."""
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Safe additive migration for existing DBs
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(qa_items)").fetchall()}
+            if "image_path" not in cols:
+                conn.execute("ALTER TABLE qa_items ADD COLUMN image_path TEXT NOT NULL DEFAULT ''")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Fetch a single setting value by key."""
