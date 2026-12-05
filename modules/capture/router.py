@@ -104,34 +104,46 @@ def create_capture_router(
 
     @router.post("/upload")
     async def upload_capture(
-        file: UploadFile = File(...),
+        file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
         user_prompt: str = Form(default=""),
     ) -> dict[str, Any]:
-        suffix = Path(file.filename or "upload.png").suffix.lower() or ".bin"
+        upload_list = [f for f in (files or []) if f is not None and f.filename]
+        if file is not None and file.filename:
+            upload_list.append(file)
+        if not upload_list:
+            raise HTTPException(status_code=400, detail="Chưa có tệp nào được gửi lên.")
+
         allowed_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".html", ".htm", ".txt", ".md", ".csv"}
-        if suffix not in allowed_exts:
-            raise HTTPException(status_code=400, detail=f"Định dạng tệp '{suffix}' chưa được hỗ trợ.")
-
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Tệp tải lên đang rỗng.")
-
-        input_type = "html" if suffix in (".html", ".htm") else ("text_file" if suffix in (".txt", ".md", ".csv") else "image_drop")
-        tmp_path: Path | None = None
+        tmp_paths: list[Path] = []
+        input_type = "image_drop"
         try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
-                tf.write(content)
-                tmp_path = Path(tf.name)
-            return service.process_input(
+            for up in upload_list:
+                suffix = Path(up.filename or "upload.png").suffix.lower() or ".bin"
+                if suffix not in allowed_exts:
+                    raise HTTPException(status_code=400, detail=f"Định dạng tệp '{suffix}' chưa được hỗ trợ.")
+                content = await up.read()
+                if not content:
+                    raise HTTPException(status_code=400, detail="Tệp tải lên đang rỗng.")
+                if len(upload_list) == 1:
+                    input_type = "html" if suffix in (".html", ".htm") else ("text_file" if suffix in (".txt", ".md", ".csv") else "image_drop")
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                    tf.write(content)
+                    tmp_paths.append(Path(tf.name))
+                content = b""
+
+            res = service.process_input(
                 input_type=input_type,
-                file_path=tmp_path,
+                file_path=tmp_paths[0],
+                file_paths=tmp_paths,
                 user_prompt=user_prompt,
                 ephemeral_file=True,
             )
+            res["image_count"] = len(tmp_paths)
+            return res
         finally:
-            content = b""
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+            for tp in tmp_paths:
+                tp.unlink(missing_ok=True)
 
     @router.post("/text")
     def submit_text(payload: TextCapturePayload) -> dict[str, Any]:

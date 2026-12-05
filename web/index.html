@@ -235,13 +235,16 @@
     <!-- 2. Simplified Unified Framed Input Bar -->
     <section class="action-bar-wrap">
       <div class="action-bar-framed" id="unified-input-frame">
-        <input
-          type="text"
-          id="quick-command-input"
-          class="action-input"
-          placeholder="Nhập kế hoạch, câu hỏi tra cứu Google, hoặc nhấn Ctrl+V dán ảnh..."
-          autocomplete="off"
-        />
+        <div class="action-input-cluster">
+          <div id="qa-image-preview" class="chat-inline-thumbs hidden" aria-label="Ảnh đã dán Ctrl+V"></div>
+          <input
+            type="text"
+            id="quick-command-input"
+            class="action-input"
+            placeholder="Nhập kế hoạch, câu hỏi tra cứu Google, hoặc nhấn Ctrl+V dán ảnh..."
+            autocomplete="off"
+          />
+        </div>
         <div class="action-btn-group">
           <button id="btn-mic-toggle" class="btn btn-secondary btn-ico" title="Thu âm giọng nói tiếng Việt">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
@@ -256,15 +259,6 @@
             <span>Hỏi nhanh</span>
           </button>
         </div>
-      </div>
-
-      <!-- Attached Clipboard Image Preview Pill (Ctrl+V) -->
-      <div id="qa-image-preview" class="qa-image-preview hidden">
-        <img id="qa-preview-thumb" src="" alt="Ảnh đã dán Ctrl+V" />
-        <span id="qa-preview-name" class="muted-xs"></span>
-        <button type="button" id="btn-clear-qa-image" class="btn-icon" title="Gỡ ảnh">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-        </button>
       </div>
     </section>
 
@@ -372,16 +366,19 @@
             <div id="na-actions"></div>
           </div>
 
-          <!-- Weekly Goals Hero Card (Right 50%, synchronized style with Next Action) -->
+          <!-- Weekly Goals Hero Card (Right 50%, synchronized 1:1 with Next Action) -->
           <div class="weekly-goals-card" id="weekly-goals-card">
-            <div class="section-row">
-              <span class="na-eyebrow icon-heading">
+            <div class="wg-main">
+              <div class="na-eyebrow icon-heading">
                 <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
                 <span>MỤC TIÊU TRONG TUẦN</span>
-              </span>
-              <span id="wg-count" class="muted-xs">0 mục tiêu</span>
+              </div>
+              <h2 id="wg-hero-title">Danh sách mục tiêu tuần</h2>
+              <div id="weekly-goals-card-list" class="wg-list"></div>
+              <div class="na-meta">
+                <span id="wg-count" class="badge badge-info">0 mục tiêu</span>
+              </div>
             </div>
-            <div id="weekly-goals-card-list" class="wg-list"></div>
           </div>
         </div>
 
@@ -399,7 +396,13 @@
             </div>
             <div class="panel-head-right">
               <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
-              <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+              <div class="date-picker-wrap" id="timeline-date-wrap">
+                <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+                <button type="button" id="btn-open-cal-popover" class="btn-cal-trigger" title="Chọn lịch hiện đại">
+                  <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                </button>
+                <div id="custom-cal-popover" class="custom-cal-popover hidden" role="dialog" aria-label="Chọn ngày"></div>
+              </div>
               <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
               <button id="btn-daily-summary" class="btn btn-secondary btn-sm btn-ico" title="Tổng kết tiến trình và lưu lịch sử cuối ngày">
                 <svg class="ico" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
@@ -422,17 +425,17 @@
 
             <div id="timeline-list" class="timeline-grid"></div>
 
-            <!-- Compact Inline Task Adder -->
+            <!-- Compact Inline Task Adder (no type dropdown, clean time pickers) -->
             <form id="quick-task-form" class="inline-task-form">
               <input type="text" id="qt-title" placeholder="+ Thêm việc nhanh..." required />
-              <input type="time" id="qt-start" title="Bắt đầu" />
-              <input type="time" id="qt-end" title="Kết thúc" />
-              <select id="qt-type">
-                <option value="task">Việc</option>
-                <option value="deadline">Deadline</option>
-                <option value="exam">Thi</option>
-                <option value="fixed_class">Hàng ngày</option>
-              </select>
+              <label class="clean-time-field" title="Giờ bắt đầu">
+                <span class="clean-time-hint">Bắt đầu</span>
+                <input type="time" id="qt-start" class="clean-time is-empty-time" title="Bắt đầu" />
+              </label>
+              <label class="clean-time-field" title="Giờ kết thúc">
+                <span class="clean-time-hint">Kết thúc</span>
+                <input type="time" id="qt-end" class="clean-time is-empty-time" title="Kết thúc" />
+              </label>
               <button type="submit" class="btn btn-secondary btn-sm">Thêm</button>
             </form>
 
@@ -499,14 +502,14 @@
             </div>
             <div class="kr-compose">
               <div class="kr-input-row">
-                <textarea id="knowledge-review-input" rows="3" placeholder="Nhập hoặc bấm Mic nói nội dung vừa học hôm nay để Gemini chắt lọc 5W1H + 3 ý..."></textarea>
+                <textarea id="knowledge-review-input" rows="3" placeholder="Nhập hoặc bấm Mic nói nội dung vừa học hôm nay (sửa chính tả trước khi lưu)..."></textarea>
                 <button type="button" id="btn-kr-mic" class="btn btn-secondary btn-ico kr-mic-btn" title="Nói kiến thức vừa học (xử lý trên RAM)">
                   <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
                   <span>Mic</span>
                 </button>
               </div>
               <div class="row-actions" style="justify-content:space-between;margin-top:0;">
-                <span class="muted-xs">Chắt lọc 3 ý (5W1H • Ứng dụng • Cần xem lại)</span>
+                <span class="muted-xs">Chắt lọc 3 ý (Ý cốt lõi • Ứng dụng • Cần xem lại)</span>
                 <button type="button" id="btn-generate-knowledge" class="btn btn-primary btn-sm">Chắt lọc &amp; Lưu</button>
               </div>
             </div>

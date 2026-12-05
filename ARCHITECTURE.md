@@ -220,6 +220,7 @@ erDiagram
         TEXT condensed_text
         TEXT source_engine
         TEXT updated_at
+        INTEGER is_locked
     }
 
     goals ||--o{ free_time_activities : "links"
@@ -261,12 +262,12 @@ class BaseModule(ABC):
 - `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`, `POST/PATCH /api/scheduler/items`: Trả lịch trình thực tế trong ngày sắp xếp tăng dần liên tục từ `00:00` (không chèn gợi ý sáo rỗng *"Dành 45 phút cho mục tiêu..."*); tự động phân loại độ gấp 4 mức theo số ngày còn lại (`Cứ từ từ` > 15d, `Chuẩn bị dần đi` 8–15d, `Sắp tới rồi, sắp tới rồi` 4–7d, `Em nhắc anh` ≤ 3d) và tách riêng 2 nhóm chủ động (`Deadline`, `Hàng ngày`); kiểm tra trùng giờ (`FixedConflictError` / `HTTP 409`) chống đè lên lịch cố định và giờ ngủ kèm gợi ý khung giờ trống.
 - `POST/PATCH /api/goals/items`: Lưu danh sách mục tiêu (bao gồm `Mục tiêu trong tuần`).
 - `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`: Cập nhật phân bổ 8-8-8, chỉnh trực tiếp khung ngủ/học trên `Trục 00:00 – 24:00`, hỗ trợ `Ctrl + Z` hoàn tác toàn diện.
-- `GET/POST /api/journal/knowledge-review`, `GET /api/journal/progress`, `POST /api/journal/summary`: Hỗ trợ Mic RAM + Gemini chắt lọc đúng 3 phần 5W1H cụ thể (`Ý cốt lõi`, `Ứng dụng vào đâu`, `Điểm cần xem lại`) lưu SQLite `daily_knowledge_reviews`; `Tổng kết ngày` sinh thêm đoạn nhận xét thẳng thắn (`ai_commentary`) kèm bảng thống kê tiến độ ngày/tuần/tháng.
-- `GET/POST /api/capture/*`: Đọc ảnh `Ctrl+V` trên bộ nhớ, lưu kho ghi chú cô đặc & xóa ảnh tạm ngay lập tức.
-- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`):**
-  1. `Lịch trình` (mặc định): Thanh tiêu đề tối giản (`Mục tiêu`, `Cài đặt`); khung trên cùng cưa đôi 50/50 đồng bộ kiểu dáng giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần** (chỉ hiển thị sạch sẽ mục tiêu hiện tại); bên dưới chỉ hiện công việc thực tế kèm chấm màu và nhãn tự động (không ghi chú giải màu trong ngoặc).
-  2. `Hiệu suất`: Biểu đồ tròn 24h theo chiều kim đồng hồ từ 12h + `Trục 00:00 – 24:00` thu gọn bên trái (giữ nguyên `Học/Làm | Đặt lịch | Ngủ`) + **Sơ đồ lộ trình Ziczac dạng ô vuông thu gọn (`68×68px` Drag & Drop)** chỉ gồm công việc trong ngày.
-  3. `Phản hồi AI`: Chia đôi 50/50 giữa khung **Phản hồi AI** (trái) và **Review kiến thức trong ngày** (phải, có nút Mic). Sinh nhật Thư ký chỉ lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
+- `GET /api/journal/knowledge-review`, `GET /api/journal/knowledge-reviews`, `POST/PATCH/DELETE /api/journal/knowledge-review*`, `POST /api/journal/knowledge-review/restore`: Hỗ trợ Mic RAM (đổ chữ vào ô nhập để kiểm tra chính tả trước khi lưu) + Gemini chắt lọc 3 ý (`Ý cốt lõi`, `Ứng dụng vào đâu`, `Điểm cần xem lại`) lưu SQLite `daily_knowledge_reviews`; cho phép **Sửa** và **Xóa** (kèm `Ctrl+Z` hoàn tác) trong vòng 3 ngày, **tự khóa vĩnh viễn sau 3 ngày** (`is_locked=1`, HTTP `403`).
+- `POST /api/capture/upload` & `POST /api/qa/ask-with-image`: Hỗ trợ dán/gửi **nhiều ảnh (`Ctrl+V` nối tiếp)** qua `files` đồng thời xử lý thuần RAM / xóa tệp tạm tức thì.
+- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`, bật `user-select: text` cho phép copy-paste):**
+  1. `Lịch trình` (mặc định): Khung trên cùng cưa đôi 50/50 đồng bộ hoàn toàn giao diện giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần**; bộ chọn lịch & giờ dark-theme với icon đồng hồ/lịch màu trắng sáng, ẩn `--:-- --` trên ô trống, bỏ dropdown chọn loại việc rườm rà; bên dưới chỉ hiện công việc thực tế kèm chấm màu và nhãn tự động.
+  2. `Hiệu suất`: Biểu đồ tròn 24h (`230px`) theo chiều kim đồng hồ từ 12h + phần còn lại **chia đôi 50/50 (`minmax(0, 1fr) minmax(0, 1fr)`)** giữa `Trục 00:00 – 24:00` (giữ nguyên `Học/Làm | Đặt lịch | Ngủ`) và **Sơ đồ lộ trình Ziczac dạng ô vuông thu gọn (`68×68px` Drag & Drop)**.
+  3. `Phản hồi AI`: Chia đôi 50/50 giữa **Phản hồi AI** (không lặp lại nguyên văn lời nói thô trên thanh tab/đầu khung, sửa nút `Làm mới`, dán nhiều ảnh inline ngay trong thanh chat) và **Review kiến thức trong ngày** (sửa/xóa + khóa vĩnh viễn sau 3 ngày). Sinh nhật Thư ký lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).

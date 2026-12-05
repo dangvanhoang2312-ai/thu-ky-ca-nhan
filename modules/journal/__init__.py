@@ -31,6 +31,22 @@ class KnowledgeReviewPayload(BaseModel):
     use_gemini: bool = True
 
 
+class KnowledgeReviewUpdatePayload(BaseModel):
+    core: str = Field(..., min_length=1, max_length=1200)
+    application: str = Field(default="", max_length=1200)
+    review_points: str = Field(default="", max_length=1200)
+
+
+class KnowledgeReviewRestorePayload(BaseModel):
+    review_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    raw_input: str = Field(default="", max_length=2000)
+    core_points: list[str] = Field(default_factory=list)
+    condensed_text: str = Field(default="", max_length=4000)
+    source_engine: str = Field(default="local-condensed", max_length=80)
+    updated_at: str = Field(default="", max_length=64)
+    is_locked: int = 0
+
+
 class SleepHoursPayload(BaseModel):
     sleep_hours: float = Field(..., ge=0.0, le=16.0)
     target_date: str | None = None
@@ -500,6 +516,46 @@ class JournalService:
             "review_points": review_pts,
         }
 
+    def _format_knowledge_row(self, row: Any, conn: Any | None = None) -> dict[str, Any]:
+        d = dict(row)
+        pts = json.loads(d.pop("core_points_json", "[]") or "[]")
+        d["core_points"] = pts
+        core_val = pts[0].split(":", 1)[-1].strip() if len(pts) >= 1 else ""
+        app_val = pts[1].split(":", 1)[-1].strip() if len(pts) >= 2 else ""
+        rev_val = pts[2].split(":", 1)[-1].strip() if len(pts) >= 3 else ""
+        d["sections"] = {
+            "core": core_val,
+            "core_5w1h": core_val,
+            "application": app_val,
+            "review_points": rev_val,
+        }
+
+        ref_str = (str(d.get("updated_at") or "").strip()[:10]) or str(d.get("review_date") or "").strip()[:10]
+        days_since = 0
+        try:
+            if ref_str:
+                days_since = (date.today() - date.fromisoformat(ref_str)).days
+        except ValueError:
+            days_since = 0
+
+        persisted_lock = bool(int(d.get("is_locked") or 0))
+        if days_since > 3 and not persisted_lock:
+            persisted_lock = True
+            d["is_locked"] = 1
+            if conn is not None and d.get("id"):
+                conn.execute("UPDATE daily_knowledge_reviews SET is_locked = 1 WHERE id = ?", (d["id"],))
+            else:
+                with self.ctx.db.session() as write_conn:
+                    if d.get("id"):
+                        write_conn.execute("UPDATE daily_knowledge_reviews SET is_locked = 1 WHERE id = ?", (d["id"],))
+
+        locked = persisted_lock or (days_since > 3)
+        d["locked"] = locked
+        d["is_locked"] = 1 if locked else 0
+        d["days_since_edit"] = max(0, days_since)
+        d["days_remaining_editable"] = 0 if locked else max(0, 3 - max(0, days_since))
+        return d
+
     def get_knowledge_review(self, target_date: str | None = None) -> dict[str, Any]:
         resolved_date = target_date or date.today().isoformat()
         with self.ctx.db.session() as conn:
@@ -507,24 +563,119 @@ class JournalService:
                 "SELECT * FROM daily_knowledge_reviews WHERE review_date = ?",
                 (resolved_date,),
             ).fetchone()
-        if not row:
-            return {
-                "review_date": resolved_date,
-                "core_points": [],
-                "sections": {},
-                "condensed_text": "",
-                "source_engine": "none",
-                "updated_at": "",
-            }
-        d = dict(row)
-        pts = json.loads(d.pop("core_points_json", "[]") or "[]")
-        d["core_points"] = pts
-        d["sections"] = {
-            "core_5w1h": pts[0].split(":", 1)[-1].strip() if len(pts) >= 1 else "",
-            "application": pts[1].split(":", 1)[-1].strip() if len(pts) >= 2 else "",
-            "review_points": pts[2].split(":", 1)[-1].strip() if len(pts) >= 3 else "",
-        }
-        return d
+            if not row:
+                return {
+                    "id": None,
+                    "review_date": resolved_date,
+                    "core_points": [],
+                    "sections": {},
+                    "condensed_text": "",
+                    "source_engine": "none",
+                    "updated_at": "",
+                    "locked": False,
+                    "is_locked": 0,
+                    "days_since_edit": 0,
+                    "days_remaining_editable": 3,
+                }
+            return self._format_knowledge_row(row, conn=conn)
+
+    def list_knowledge_reviews(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self.ctx.db.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM daily_knowledge_reviews ORDER BY review_date DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._format_knowledge_row(r, conn=conn) for r in rows]
+
+    def update_knowledge_review(
+        self,
+        review_id: int,
+        core: str,
+        application: str = "",
+        review_points: str = "",
+    ) -> dict[str, Any] | None:
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT * FROM daily_knowledge_reviews WHERE id = ?", (review_id,)).fetchone()
+            if not row:
+                return None
+            formatted = self._format_knowledge_row(row, conn=conn)
+            if formatted["locked"]:
+                raise PermissionError("Bản review kiến thức đã quá 3 ngày không sửa và đã bị khóa vĩnh viễn.")
+
+            clean_core = re.sub(r"\s+", " ", core).strip()[:600]
+            if not clean_core:
+                raise ValueError("Ý cốt lõi không được để trống.")
+            clean_app = re.sub(r"\s+", " ", application).strip()[:600]
+            clean_rev = re.sub(r"\s+", " ", review_points).strip()[:600]
+
+            points = [
+                f"Ý cốt lõi: {clean_core}",
+                f"Ứng dụng vào đâu: {clean_app}",
+                f"Điểm cần xem lại: {clean_rev}",
+            ]
+            condensed_text = "\n".join(points)
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE daily_knowledge_reviews
+                SET core_points_json = ?, condensed_text = ?, updated_at = ?, is_locked = 0
+                WHERE id = ?
+                """,
+                (json.dumps(points, ensure_ascii=False), condensed_text, now, review_id),
+            )
+            updated_row = conn.execute("SELECT * FROM daily_knowledge_reviews WHERE id = ?", (review_id,)).fetchone()
+            out = self._format_knowledge_row(updated_row, conn=conn)
+        self.record_event("knowledge_updated", "Cập nhật review kiến thức", clean_core[:120], out["review_date"])
+        out["ok"] = True
+        return out
+
+    def delete_knowledge_review(self, review_id: int) -> dict[str, Any] | None:
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT * FROM daily_knowledge_reviews WHERE id = ?", (review_id,)).fetchone()
+            if not row:
+                return None
+            formatted = self._format_knowledge_row(row, conn=conn)
+            if formatted["locked"]:
+                raise PermissionError("Bản review kiến thức đã quá 3 ngày không sửa và đã bị khóa vĩnh viễn.")
+            conn.execute("DELETE FROM daily_knowledge_reviews WHERE id = ?", (review_id,))
+        self.record_event("knowledge_deleted", "Xóa review kiến thức", formatted["review_date"], formatted["review_date"])
+        return {"ok": True, "deleted": formatted}
+
+    def restore_knowledge_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        review_date = payload["review_date"]
+        pts = list(payload.get("core_points") or [])
+        condensed = payload.get("condensed_text") or "\n".join(pts)
+        now = payload.get("updated_at") or utc_now_iso()
+        is_locked = 1 if payload.get("is_locked") else 0
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO daily_knowledge_reviews(
+                    review_date, raw_input, core_points_json, condensed_text, source_engine, updated_at, is_locked
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(review_date) DO UPDATE SET
+                    raw_input = excluded.raw_input,
+                    core_points_json = excluded.core_points_json,
+                    condensed_text = excluded.condensed_text,
+                    source_engine = excluded.source_engine,
+                    updated_at = excluded.updated_at,
+                    is_locked = excluded.is_locked
+                """,
+                (
+                    review_date,
+                    payload.get("raw_input", ""),
+                    json.dumps(pts, ensure_ascii=False),
+                    condensed,
+                    payload.get("source_engine", "local-condensed"),
+                    now,
+                    is_locked,
+                ),
+            )
+            row = conn.execute("SELECT * FROM daily_knowledge_reviews WHERE review_date = ?", (review_date,)).fetchone()
+            out = self._format_knowledge_row(row, conn=conn)
+        out["ok"] = True
+        return out
 
     def generate_knowledge_review(
         self,
@@ -535,6 +686,15 @@ class JournalService:
     ) -> dict[str, Any]:
         """Condense today's learned knowledge using Gemini (or compact local fallback) and persist in SQLite."""
         resolved_date = target_date or date.today().isoformat()
+        with self.ctx.db.session() as conn:
+            existing = conn.execute(
+                "SELECT * FROM daily_knowledge_reviews WHERE review_date = ?",
+                (resolved_date,),
+            ).fetchone()
+            if existing:
+                fmt_existing = self._format_knowledge_row(existing, conn=conn)
+                if fmt_existing["locked"]:
+                    raise PermissionError("Bản review kiến thức ngày này đã quá 3 ngày và bị khóa vĩnh viễn.")
         raw_parts: list[str] = []
         if (content or "").strip():
             raw_parts.append(content.strip())
@@ -615,7 +775,7 @@ class JournalService:
             source_engine = "local-condensed"
 
         points = [
-            f"Ý cốt lõi (5W1H): {sections['core_5w1h']}",
+            f"Ý cốt lõi: {sections['core_5w1h']}",
             f"Ứng dụng vào đâu: {sections['application']}",
             f"Điểm cần xem lại: {sections['review_points']}",
         ]
@@ -627,28 +787,24 @@ class JournalService:
             conn.execute(
                 """
                 INSERT INTO daily_knowledge_reviews(
-                    review_date, raw_input, core_points_json, condensed_text, source_engine, updated_at
+                    review_date, raw_input, core_points_json, condensed_text, source_engine, updated_at, is_locked
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(review_date) DO UPDATE SET
                     raw_input = excluded.raw_input,
                     core_points_json = excluded.core_points_json,
                     condensed_text = excluded.condensed_text,
                     source_engine = excluded.source_engine,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    is_locked = 0
                 """,
                 (resolved_date, compact_raw, json.dumps(points, ensure_ascii=False), condensed_text, source_engine, now),
             )
-        self.record_event("knowledge_reviewed", "Cô đặc kiến thức 5W1H", f"3 phần ({source_engine})", resolved_date)
-        return {
-            "ok": True,
-            "review_date": resolved_date,
-            "sections": sections,
-            "core_points": points,
-            "condensed_text": condensed_text,
-            "source_engine": source_engine,
-            "updated_at": now,
-        }
+            saved_row = conn.execute("SELECT * FROM daily_knowledge_reviews WHERE review_date = ?", (resolved_date,)).fetchone()
+            saved_out = self._format_knowledge_row(saved_row, conn=conn)
+        self.record_event("knowledge_reviewed", "Cô đặc kiến thức trong ngày", f"3 phần ({source_engine})", resolved_date)
+        saved_out["ok"] = True
+        return saved_out
 
     def _generate_daily_ai_commentary(
         self,
@@ -1052,6 +1208,10 @@ def create_journal_router(service: JournalService) -> APIRouter:
     def get_knowledge_review(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
         return service.get_knowledge_review(target_date=target_date)
 
+    @router.get("/knowledge-reviews")
+    def list_knowledge_reviews(limit: int = Query(default=30, ge=1, le=90)) -> list[dict[str, Any]]:
+        return service.list_knowledge_reviews(limit=limit)
+
     @router.post("/knowledge-review")
     def post_knowledge_review(payload: KnowledgeReviewPayload) -> dict[str, Any]:
         try:
@@ -1060,8 +1220,41 @@ def create_journal_router(service: JournalService) -> APIRouter:
                 target_date=payload.target_date,
                 use_gemini=payload.use_gemini,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/knowledge-review/{review_id}")
+    def patch_knowledge_review(review_id: int, payload: KnowledgeReviewUpdatePayload) -> dict[str, Any]:
+        try:
+            updated = service.update_knowledge_review(
+                review_id=review_id,
+                core=payload.core,
+                application=payload.application,
+                review_points=payload.review_points,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản review kiến thức.")
+        return updated
+
+    @router.delete("/knowledge-review/{review_id}")
+    def delete_knowledge_review(review_id: int) -> dict[str, Any]:
+        try:
+            res = service.delete_knowledge_review(review_id=review_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not res:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản review kiến thức.")
+        return res
+
+    @router.post("/knowledge-review/restore")
+    def restore_knowledge_review(payload: KnowledgeReviewRestorePayload) -> dict[str, Any]:
+        return service.restore_knowledge_review(payload.model_dump())
 
     @router.get("/progress")
     def get_progress_table(

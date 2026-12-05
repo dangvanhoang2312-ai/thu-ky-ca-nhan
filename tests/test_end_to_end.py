@@ -1540,3 +1540,132 @@ def test_clean_topbar_hero_weekly_goals_auto_urgency_tiers_and_compact_zigzag(cl
     assert "btn-ruler-save-sleep" in index_html
     assert "rgba(14, 165, 233, 0.14)" in styles_css
     assert "classifyUrgency" in app_js
+
+
+def test_knowledge_review_crud_3day_lock_multi_image_and_ui_refinements(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    from datetime import date as _date, timedelta as _td
+    from io import BytesIO
+    from PIL import Image
+
+    # 1. Knowledge review without (5W1H) label + Edit / Delete / Restore within 3 days
+    today_iso = _date.today().isoformat()
+    created = client.post(
+        "/api/journal/knowledge-review",
+        json={
+            "content": "Học quy trình xếp hàng đợi; Áp dụng vào bài tập khai thác đội tàu; Cần xem lại công thức phân bổ.",
+            "target_date": today_iso,
+            "use_gemini": False,
+        },
+    ).json()
+    assert created["ok"] is True
+    assert created["locked"] is False
+    assert created["core_points"][0].startswith("Ý cốt lõi:")
+    assert "(5W1H)" not in created["condensed_text"]
+    kr_id = created["id"]
+
+    # Edit within 3 days
+    patched = client.patch(
+        f"/api/journal/knowledge-review/{kr_id}",
+        json={
+            "core": "Quy trình tối ưu hàng đợi M/M/1",
+            "application": "Bài tập vận tải biển",
+            "review_points": "Công thức hệ số sử dụng rho",
+        },
+    )
+    assert patched.status_code == 200
+    assert "Quy trình tối ưu hàng đợi M/M/1" in patched.json()["sections"]["core"]
+
+    # Delete & Restore (Ctrl+Z undo backend)
+    deleted_resp = client.delete(f"/api/journal/knowledge-review/{kr_id}")
+    assert deleted_resp.status_code == 200
+    snapshot = deleted_resp.json()["deleted"]
+    assert client.get(f"/api/journal/knowledge-review?target_date={today_iso}").json()["core_points"] == []
+
+    restored = client.post("/api/journal/knowledge-review/restore", json=snapshot)
+    assert restored.status_code == 200
+    assert len(restored.json()["core_points"]) == 3
+
+    # 2. Permanent auto-lock after > 3 days without edits
+    old_date = (_date.today() - _td(days=5)).isoformat()
+    old_created = client.post(
+        "/api/journal/knowledge-review",
+        json={
+            "content": "Kiến thức 5 ngày trước; Áp dụng thử; Cần kiểm tra.",
+            "target_date": old_date,
+            "use_gemini": False,
+        },
+    ).json()
+    old_id = old_created["id"]
+    with ctx.db.session() as conn:
+        conn.execute(
+            "UPDATE daily_knowledge_reviews SET updated_at = ? WHERE id = ?",
+            (f"{old_date}T08:00:00Z", old_id),
+        )
+
+    all_reviews = client.get("/api/journal/knowledge-reviews").json()
+    old_item = next(r for r in all_reviews if r["id"] == old_id)
+    assert old_item["locked"] is True
+    assert old_item["is_locked"] == 1
+
+    # Locked review blocks PATCH, DELETE, and overwrite POST with HTTP 403
+    assert client.patch(
+        f"/api/journal/knowledge-review/{old_id}",
+        json={"core": "Sửa lậu", "application": "", "review_points": ""},
+    ).status_code == 403
+    assert client.delete(f"/api/journal/knowledge-review/{old_id}").status_code == 403
+    assert client.post(
+        "/api/journal/knowledge-review",
+        json={"content": "Ghi đè lậu", "target_date": old_date, "use_gemini": False},
+    ).status_code == 403
+
+    # 3. Multi-image capture upload & multi-image Q&A endpoints (ephemeral RAM/temp cleanup)
+    buf1 = BytesIO()
+    Image.new("RGB", (40, 20), color=(255, 255, 255)).save(buf1, format="PNG")
+    buf2 = BytesIO()
+    Image.new("RGB", (40, 20), color=(240, 240, 240)).save(buf2, format="PNG")
+
+    cap_multi = client.post(
+        "/api/capture/upload",
+        data={"user_prompt": "Tóm tắt 2 ảnh lịch học"},
+        files=[
+            ("files", ("img1.png", buf1.getvalue(), "image/png")),
+            ("files", ("img2.png", buf2.getvalue(), "image/png")),
+        ],
+    )
+    assert cap_multi.status_code == 200
+    assert cap_multi.json()["image_count"] == 2
+    assert cap_multi.json()["file_path"] == ""
+
+    qa_multi = client.post(
+        "/api/qa/ask-with-image",
+        data={"question": "Giải thích 2 hình này", "force_mode": "direct_web"},
+        files=[
+            ("files", ("q1.png", buf1.getvalue(), "image/png")),
+            ("files", ("q2.png", buf2.getvalue(), "image/png")),
+        ],
+    )
+    assert qa_multi.status_code == 200
+    assert qa_multi.json()["image_count"] == 2
+
+    # 4. Frontend layout, styling, multi-image paste, spellcheck mic, and clean controls assertions
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert "user-select: text;" in styles_css
+    assert "grid-template-columns: 230px minmax(0, 1fr) minmax(0, 1fr);" in styles_css
+    assert "filter: brightness(0) invert(1)" in styles_css
+    assert "is-empty-time" in index_html and "is-empty-time" in styles_css
+    assert 'id="qt-type"' not in index_html
+    assert 'id="custom-cal-popover"' in index_html
+    assert 'id="wg-hero-title"' in index_html
+    assert "chat-inline-thumbs" in index_html and "chat-inline-thumbs" in styles_css
+    assert "pendingQAImages" in app_js
+    assert "(5W1H)" not in index_html
+    assert '1. Ý cốt lõi (5W1H)' not in app_js
+    assert '`Đã nhận: "${' not in app_js
+    assert "openKnowledgeEdit" in app_js and "deleteKnowledgeReviewItem" in app_js
+    assert "onZigzagDrop" in app_js
+    assert "btn-ruler-save-work" in index_html and "btn-ruler-save-sleep" in index_html

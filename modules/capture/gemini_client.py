@@ -306,14 +306,24 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
   "clarifying_questions": ["Câu hỏi làm rõ (nếu là unclear)"]
 }}"""
 
-    def _build_parts(self, prompt_text: str, file_path: Path | None) -> list[dict[str, Any]]:
+    def _build_parts(
+        self,
+        prompt_text: str,
+        file_path: Path | None,
+        file_paths: list[Path] | None = None,
+    ) -> list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
-        if file_path is not None and file_path.exists() and file_path.suffix.lower() in IMAGE_EXTENSIONS:
-            mime_type, _ = mimetypes.guess_type(str(file_path))
-            if not mime_type:
-                mime_type = "image/png"
-            b64_data = base64.b64encode(file_path.read_bytes()).decode("ascii")
-            parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
+        candidates: list[Path] = []
+        for p in [file_path, *(file_paths or [])]:
+            if p is not None and p not in candidates:
+                candidates.append(p)
+        for p in candidates:
+            if p.exists() and p.suffix.lower() in IMAGE_EXTENSIONS:
+                mime_type, _ = mimetypes.guess_type(str(p))
+                if not mime_type:
+                    mime_type = "image/png"
+                b64_data = base64.b64encode(p.read_bytes()).decode("ascii")
+                parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
         parts.append({"text": prompt_text})
         return parts
 
@@ -325,13 +335,14 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
         existing_items: list[dict[str, Any]],
         table_rows: list[list[str]] | None = None,
         file_path: Path | None = None,
+        file_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
         if not self.config_store.is_active():
             raise RuntimeError("Gemini API chưa được bật hoặc chưa có API Key.")
 
         prompt_text = self._build_prompt(raw_text=raw_text, user_prompt=user_prompt, goals_ctx=goals_ctx)
         body = {
-            "contents": [{"role": "user", "parts": self._build_parts(prompt_text, file_path)}],
+            "contents": [{"role": "user", "parts": self._build_parts(prompt_text, file_path, file_paths)}],
             "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
         }
 

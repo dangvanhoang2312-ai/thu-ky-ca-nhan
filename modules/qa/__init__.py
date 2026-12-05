@@ -74,30 +74,42 @@ class QAService:
         image_path: Path | None = None,
         force_mode: str | None = None,
         persist_image: bool = True,
+        image_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
-        """Search online for text/image question, classify by essence, or return structured diagnostics on error."""
+        """Search online for text/image(s) question, classify by essence, or return structured diagnostics on error."""
+        all_images: list[Path] = []
+        for p in [image_path, *(image_paths or [])]:
+            if p is not None and p not in all_images:
+                all_images.append(p)
+        primary_img = all_images[0] if all_images else None
+
         cleaned_q = (question or "").strip()
         stage = "validation"
         cfg_status = self.gemini_store.load() if self.gemini_store else {"enabled": False, "model": ""}
         diag_ctx = {
             "gemini_enabled": bool(cfg_status.get("enabled") and cfg_status.get("api_key")),
             "model": cfg_status.get("model", "gemini-2.5-flash"),
-            "has_image": image_path is not None,
+            "has_image": bool(all_images),
         }
 
         try:
-            if not cleaned_q and image_path is None:
+            if not cleaned_q and not all_images:
                 raise QAError("invalid_input", "validation", "Câu hỏi đang trống. Hãy nhập câu hỏi hoặc đính kèm ảnh.")
-            if not cleaned_q and image_path is not None:
-                cleaned_q = "Phân tích và giải đáp nội dung trong hình ảnh"
-            elif len(cleaned_q) < 2 and image_path is None:
+            if not cleaned_q and all_images:
+                cleaned_q = (
+                    f"Phân tích và giải đáp nội dung {len(all_images)} hình ảnh đính kèm"
+                    if len(all_images) > 1
+                    else "Phân tích và giải đáp nội dung trong hình ảnh"
+                )
+            elif len(cleaned_q) < 2 and not all_images:
                 raise QAError("invalid_input", "validation", "Câu hỏi quá ngắn (cần ít nhất 2 ký tự).")
 
             stage = "search"
             search_res = self.search_client.answer_question(
                 cleaned_q,
-                image_path=image_path,
+                image_path=primary_img,
                 force_mode=force_mode,
+                image_paths=all_images,
             )
             answer = search_res["answer"]
             sources = search_res.get("sources", [])
@@ -315,46 +327,54 @@ def create_qa_router(service: QAService, qa_images_dir: Path) -> APIRouter:
         question: str = Form(default=""),
         force_mode: str | None = Form(default=None),
         file: UploadFile | None = File(default=None),
+        files: list[UploadFile] | None = File(default=None),
     ) -> dict[str, Any]:
-        tmp_path: Path | None = None
+        upload_list = [f for f in (files or []) if f is not None and f.filename]
         if file is not None and file.filename:
-            suffix = Path(file.filename).suffix.lower() or ".png"
-            if suffix not in IMAGE_EXTENSIONS:
-                return {
-                    "ok": False,
-                    "question": question,
-                    "error": f"Định dạng ảnh '{suffix}' chưa hỗ trợ.",
-                    "diagnostics": diagnose_qa_failure(
-                        QAError("invalid_input", "validation", f"Định dạng ảnh '{suffix}' chưa hỗ trợ."),
-                        stage="validation",
-                    ),
-                }
-            content = await file.read()
-            if not content:
-                return {
-                    "ok": False,
-                    "question": question,
-                    "error": "Tệp ảnh đính kèm đang rỗng.",
-                    "diagnostics": diagnose_qa_failure(
-                        QAError("invalid_input", "validation", "Tệp ảnh đính kèm đang rỗng."),
-                        stage="validation",
-                    ),
-                }
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
-                tf.write(content)
-                tmp_path = Path(tf.name)
-            content = b""
+            upload_list.append(file)
 
+        tmp_paths: list[Path] = []
         try:
-            return service.ask_and_store(
+            for up in upload_list:
+                suffix = Path(up.filename or "pasted.png").suffix.lower() or ".png"
+                if suffix not in IMAGE_EXTENSIONS:
+                    return {
+                        "ok": False,
+                        "question": question,
+                        "error": f"Định dạng ảnh '{suffix}' chưa hỗ trợ.",
+                        "diagnostics": diagnose_qa_failure(
+                            QAError("invalid_input", "validation", f"Định dạng ảnh '{suffix}' chưa hỗ trợ."),
+                            stage="validation",
+                        ),
+                    }
+                content = await up.read()
+                if not content:
+                    return {
+                        "ok": False,
+                        "question": question,
+                        "error": "Tệp ảnh đính kèm đang rỗng.",
+                        "diagnostics": diagnose_qa_failure(
+                            QAError("invalid_input", "validation", "Tệp ảnh đính kèm đang rỗng."),
+                            stage="validation",
+                        ),
+                    }
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                    tf.write(content)
+                    tmp_paths.append(Path(tf.name))
+                content = b""
+
+            res = service.ask_and_store(
                 question=question,
-                image_path=tmp_path,
+                image_path=tmp_paths[0] if tmp_paths else None,
+                image_paths=tmp_paths,
                 force_mode=force_mode,
                 persist_image=False,
             )
+            res["image_count"] = len(tmp_paths)
+            return res
         finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+            for tp in tmp_paths:
+                tp.unlink(missing_ok=True)
 
     @router.get("/image/{item_id}")
     def get_qa_image(item_id: int):

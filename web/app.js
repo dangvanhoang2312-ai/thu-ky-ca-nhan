@@ -24,6 +24,8 @@ const SVG_PATHS = {
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
   note: '<path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/>',
   calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
 };
 
 function svgIcon(name, small = false) {
@@ -39,8 +41,12 @@ const state = {
   draftRoutines: [],
   draftFree: [],
   lastVoiceProposal: null,
-  lastQAAttempt: { question: "", imageFile: null },
-  pendingQAImage: null,
+  lastQAAttempt: { question: "", imageFiles: [] },
+  pendingQAImages: [],
+  pendingQAPreviews: [],
+  knowledgeReviews: [],
+  editingKnowledgeId: null,
+  calPopoverMonth: null,
   pinEnabled: false,
   notes: [],
   qaCategories: [],
@@ -249,6 +255,18 @@ async function undoLastAction() {
         method: "POST",
         body: JSON.stringify(rec.snapshot),
       });
+    } else if (rec.kind === "knowledge_patch") {
+      await api(`/api/journal/knowledge-review/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      await loadKnowledgeReview();
+    } else if (rec.kind === "knowledge_restore") {
+      await api("/api/journal/knowledge-review/restore", {
+        method: "POST",
+        body: JSON.stringify(rec.item),
+      });
+      await loadKnowledgeReview();
     }
     showBanner(`Đã hoàn tác: "${rec.label || "thao tác vừa rồi"}"`);
   } catch (err) {
@@ -652,13 +670,18 @@ async function loadGoalsContext() {
 
 function renderWeeklyGoalsCard() {
   const listEl = document.getElementById("weekly-goals-card-list");
+  const titleEl = document.getElementById("wg-hero-title");
   const countEl = document.getElementById("wg-count");
   if (!listEl) return;
   const weekGoals = state.goalsByScope?.week || [];
   if (countEl) countEl.textContent = `${weekGoals.length} mục tiêu`;
   if (!weekGoals.length) {
-    listEl.innerHTML = `<div class="muted">Chưa có mục tiêu tuần hiện tại.</div>`;
+    if (titleEl) titleEl.textContent = "Chưa có mục tiêu tuần";
+    listEl.innerHTML = `<div class="muted">Thêm mục tiêu tuần trong mục "Mục tiêu" hoặc tab "Tuần này".</div>`;
     return;
+  }
+  if (titleEl) {
+    titleEl.textContent = weekGoals[0].title;
   }
   listEl.innerHTML = weekGoals
     .map((g) => {
@@ -991,16 +1014,16 @@ async function toggleClickVoiceCapture({
 
     if (spokenText.length >= 2) {
       clearWavRam();
-      if (statusEl) statusEl.textContent = `Đã nhận: "${spokenText}"`;
+      if (statusEl) statusEl.textContent = mode === "text" ? "Đã chép giọng nói — kiểm tra chính tả trước khi lưu" : "";
       if (onTranscript) await onTranscript(spokenText);
       return;
     }
 
     if (wavBuffer && wavBuffer.byteLength > 2000) {
-      if (statusEl) statusEl.textContent = "Đang xử lý giọng nói trên RAM...";
+      if (statusEl) statusEl.textContent = "Đang xử lý giọng nói...";
       try {
         const tDate = typeof getTargetDate === "function" ? getTargetDate() : getLocalDateStr();
-        const hasImg = Boolean(state.pendingQAImage);
+        const hasImg = Boolean(state.pendingQAImages.length);
         const res = await api(
           `/api/voice/transcribe-ram?mode=${encodeURIComponent(mode)}&has_image=${hasImg}&target_date=${encodeURIComponent(tDate)}`,
           {
@@ -1010,7 +1033,7 @@ async function toggleClickVoiceCapture({
           }
         );
         if (inputEl && res.transcript) inputEl.value = res.transcript;
-        if (statusEl) statusEl.textContent = res.transcript ? `Đã nhận: "${res.transcript}"` : "";
+        if (statusEl) statusEl.textContent = mode === "text" && res.transcript ? "Đã chép giọng nói — kiểm tra chính tả trước khi lưu" : "";
         if (onServerResult) await onServerResult(res);
         else if (onTranscript && res.transcript) await onTranscript(res.transcript);
       } catch (err) {
@@ -1959,6 +1982,65 @@ window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
   await loadTimeline();
 };
 
+function syncCleanTimeInput(el) {
+  if (!el) return;
+  el.classList.toggle("is-empty-time", !el.value);
+}
+
+function renderCustomCalPopover() {
+  const pop = document.getElementById("custom-cal-popover");
+  if (!pop) return;
+  const baseStr = state.calPopoverMonth || state.selectedDate || getLocalDateStr();
+  const [y, m] = baseStr.split("-").map(Number);
+  const firstDt = new Date(y, m - 1, 1);
+  const startOffset = (firstDt.getDay() + 6) % 7;
+  const gridStart = new Date(y, m - 1, 1 - startOffset);
+  const todayStr = getLocalDateStr();
+  const monthNames = [
+    "Tháng 1", "Tháng 2", "Tháng 3", "Tháng 4", "Tháng 5", "Tháng 6",
+    "Tháng 7", "Tháng 8", "Tháng 9", "Tháng 10", "Tháng 11", "Tháng 12",
+  ];
+  const cells = [];
+  for (let i = 0; i < 42; i++) {
+    const dt = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+    const iso = getLocalDateStr(dt);
+    const cls = ["custom-cal-day"];
+    if (dt.getMonth() !== m - 1) cls.push("is-other-month");
+    if (iso === todayStr) cls.push("is-today");
+    if (iso === state.selectedDate) cls.push("is-selected");
+    cells.push(`<button type="button" class="${cls.join(" ")}" onclick="selectCustomCalDate('${iso}')">${dt.getDate()}</button>`);
+  }
+  pop.innerHTML = `
+    <div class="custom-cal-head">
+      <button type="button" class="custom-cal-nav-btn" onclick="shiftCustomCalMonth(-1)" title="Tháng trước">‹</button>
+      <span>${monthNames[(m - 1 + 12) % 12]} / ${y}</span>
+      <button type="button" class="custom-cal-nav-btn" onclick="shiftCustomCalMonth(1)" title="Tháng sau">›</button>
+    </div>
+    <div class="custom-cal-weekdays">
+      <span>T2</span><span>T3</span><span>T4</span><span>T5</span><span>T6</span><span>T7</span><span>CN</span>
+    </div>
+    <div class="custom-cal-days">${cells.join("")}</div>
+  `;
+}
+
+window.shiftCustomCalMonth = (delta) => {
+  const baseStr = state.calPopoverMonth || state.selectedDate || getLocalDateStr();
+  const [y, m] = baseStr.split("-").map(Number);
+  const nextDt = new Date(y, m - 1 + delta, 1);
+  state.calPopoverMonth = getLocalDateStr(nextDt);
+  renderCustomCalPopover();
+};
+
+window.selectCustomCalDate = async (isoDate) => {
+  state.selectedDate = isoDate;
+  state.calPopoverMonth = isoDate;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = isoDate;
+  document.getElementById("custom-cal-popover")?.classList.add("hidden");
+  updateTodayButtonVisibility();
+  await reloadCurrentScheduleScope();
+};
+
 function setupTimelineHandlers() {
   const dateInput = document.getElementById("timeline-date");
   setTimelineDateToToday(false);
@@ -1969,8 +2051,38 @@ function setupTimelineHandlers() {
 
   dateInput.addEventListener("change", () => {
     state.selectedDate = dateInput.value || getLocalDateStr();
+    state.calPopoverMonth = state.selectedDate;
     updateTodayButtonVisibility();
     reloadCurrentScheduleScope();
+  });
+
+  const calBtn = document.getElementById("btn-open-cal-popover");
+  const calPop = document.getElementById("custom-cal-popover");
+  if (calBtn && calPop) {
+    calBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = calPop.classList.contains("hidden");
+      if (willOpen) {
+        state.calPopoverMonth = state.selectedDate || getLocalDateStr();
+        renderCustomCalPopover();
+        calPop.classList.remove("hidden");
+      } else {
+        calPop.classList.add("hidden");
+      }
+    });
+    document.addEventListener("click", (e) => {
+      if (calPop.classList.contains("hidden")) return;
+      if (!e.target.closest?.("#timeline-date-wrap")) calPop.classList.add("hidden");
+    });
+  }
+
+  ["qt-start", "qt-end"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    syncCleanTimeInput(el);
+    el.addEventListener("input", () => syncCleanTimeInput(el));
+    el.addEventListener("change", () => syncCleanTimeInput(el));
+    el.addEventListener("blur", () => syncCleanTimeInput(el));
   });
 
   document.getElementById("btn-today-date").addEventListener("click", () => {
@@ -2029,7 +2141,7 @@ function setupTimelineHandlers() {
       target_date: state.selectedDate,
       start_time: qtStart,
       end_time: qtEnd,
-      item_type: document.getElementById("qt-type").value,
+      item_type: "task",
       priority: 3,
     };
     let saved;
@@ -2050,8 +2162,16 @@ function setupTimelineHandlers() {
       pushUndoRecord({ kind: "schedule_created", id: saved.id, label: title });
     }
     document.getElementById("qt-title").value = "";
-    document.getElementById("qt-start").value = "";
-    document.getElementById("qt-end").value = "";
+    const qtStartEl = document.getElementById("qt-start");
+    const qtEndEl = document.getElementById("qt-end");
+    if (qtStartEl) {
+      qtStartEl.value = "";
+      syncCleanTimeInput(qtStartEl);
+    }
+    if (qtEndEl) {
+      qtEndEl.value = "";
+      syncCleanTimeInput(qtEndEl);
+    }
     await loadTimeline();
     if (!qtStart || !qtEnd) {
       const q = !qtStart && !qtEnd
@@ -2085,12 +2205,89 @@ async function loadKnowledgeReview() {
   const box = document.getElementById("knowledge-review-output");
   if (!box) return;
   try {
-    const res = await api(`/api/journal/knowledge-review?target_date=${state.selectedDate}`);
-    renderKnowledgeReview(res);
+    const [res, listRes] = await Promise.all([
+      api(`/api/journal/knowledge-review?target_date=${state.selectedDate}`),
+      api("/api/journal/knowledge-reviews?limit=20").catch(() => []),
+    ]);
+    state.knowledgeReviews = Array.isArray(listRes) ? listRes : [];
+    renderKnowledgeReview(res, state.knowledgeReviews);
   } catch (_) {}
 }
 
-function renderKnowledgeReview(res) {
+function extractKnowledgeSections(item) {
+  const sec = item?.sections || {};
+  const pts = item?.core_points || [];
+  return {
+    core: sec.core || sec.core_5w1h || (pts[0] || "").replace(/^Ý cốt lõi[^:]*:\s*/i, ""),
+    application: sec.application || (pts[1] || "").replace(/^Ứng dụng[^:]*:\s*/i, ""),
+    review_points: sec.review_points || (pts[2] || "").replace(/^Điểm cần xem lại[^:]*:\s*/i, ""),
+  };
+}
+
+function buildKnowledgeCardHtml(item, isCurrent = true) {
+  const s = extractKnowledgeSections(item);
+  const id = item.id;
+  const locked = Boolean(item.locked);
+  const isEditing = id && state.editingKnowledgeId === id && !locked;
+
+  const lockOrActions = !id
+    ? ""
+    : locked
+      ? `<span class="kr-lock-pill" title="Đã quá 3 ngày không sửa — khóa vĩnh viễn">${svgIcon("lock", true)} Khóa</span>`
+      : `<div class="row-actions" style="margin-top:0;">
+           <button type="button" class="btn btn-secondary btn-sm" onclick="openKnowledgeEdit(${id})">Sửa</button>
+           <button type="button" class="btn btn-ghost btn-sm" onclick="deleteKnowledgeReviewItem(${id}, this)">Xóa</button>
+         </div>`;
+
+  if (isEditing) {
+    return `
+      <div class="kr-card-shell">
+        <div class="section-row">
+          <strong>Chỉnh sửa Review (${esc(formatDayMonth(item.review_date))})</strong>
+          <button type="button" class="btn-icon" onclick="cancelKnowledgeEdit()">${svgIcon("x", true)}</button>
+        </div>
+        <div class="kr-edit-fields">
+          <label class="muted-xs">1. Ý cốt lõi</label>
+          <textarea id="kr-edit-core-${id}" rows="2">${esc(s.core)}</textarea>
+          <label class="muted-xs">2. Ứng dụng vào đâu</label>
+          <input type="text" id="kr-edit-app-${id}" value="${esc(s.application)}" />
+          <label class="muted-xs">3. Điểm cần xem lại</label>
+          <input type="text" id="kr-edit-rev-${id}" value="${esc(s.review_points)}" />
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-primary btn-sm" onclick="saveKnowledgeEdit(${id})">Lưu thay đổi</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="cancelKnowledgeEdit()">Hủy</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (isCurrent) {
+    return `
+      <div class="kr-card-shell">
+        <div class="section-row">
+          <span class="muted-xs">Ngày ${esc(formatDayMonth(item.review_date))}${item.updated_at ? ` • Lưu ${esc(formatDayMonth(item.updated_at))}` : ""}</span>
+          ${lockOrActions}
+        </div>
+        <div class="kr-point-card"><strong>1. Ý cốt lõi:</strong> ${esc(stripYearInFeedback(s.core))}</div>
+        <div class="kr-point-card"><strong>2. Ứng dụng vào đâu:</strong> ${esc(stripYearInFeedback(s.application))}</div>
+        <div class="kr-point-card"><strong>3. Điểm cần xem lại:</strong> ${esc(stripYearInFeedback(s.review_points))}</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="kr-history-item">
+      <div class="section-row">
+        <strong>${esc(formatDayMonth(item.review_date))}</strong>
+        ${lockOrActions}
+      </div>
+      <div class="muted-xs">${esc(stripYearInFeedback(s.core))}</div>
+    </div>
+  `;
+}
+
+function renderKnowledgeReview(res, historyList = state.knowledgeReviews) {
   const box = document.getElementById("knowledge-review-output");
   const badge = document.getElementById("kr-engine-badge");
   if (!box) return;
@@ -2102,22 +2299,83 @@ function renderKnowledgeReview(res) {
 
   const sec = res?.sections || {};
   const pts = res?.core_points || [];
-  if (!pts.length && !sec.core_5w1h) {
-    box.innerHTML = `<div class="empty-state">Chưa có bản review kiến thức ngày ${esc(formatDayMonth(state.selectedDate))}. Nhập hoặc bấm Mic nói nội dung vừa học.</div>`;
-    return;
+  let html = "";
+  if (!pts.length && !sec.core && !sec.core_5w1h) {
+    html = `<div class="empty-state">Chưa có bản review kiến thức ngày ${esc(formatDayMonth(state.selectedDate))}. Nhập hoặc bấm Mic nói nội dung vừa học.</div>`;
+  } else {
+    html = buildKnowledgeCardHtml(res, true);
   }
 
-  const c5 = sec.core_5w1h || (pts[0] || "").replace(/^Ý cốt lõi[^:]*:\s*/i, "");
-  const appTo = sec.application || (pts[1] || "").replace(/^Ứng dụng[^:]*:\s*/i, "");
-  const rev = sec.review_points || (pts[2] || "").replace(/^Điểm cần xem lại[^:]*:\s*/i, "");
-
-  box.innerHTML = `
-    <div class="kr-point-card"><strong>1. Ý cốt lõi (5W1H):</strong> ${esc(stripYearInFeedback(c5))}</div>
-    <div class="kr-point-card"><strong>2. Ứng dụng vào đâu:</strong> ${esc(stripYearInFeedback(appTo))}</div>
-    <div class="kr-point-card"><strong>3. Điểm cần xem lại:</strong> ${esc(stripYearInFeedback(rev))}</div>
-    ${res.updated_at ? `<div class="muted-xs">Lưu lúc ${esc(formatDayMonth(res.updated_at))}</div>` : ""}
-  `;
+  const others = (historyList || []).filter((it) => it.review_date !== (res?.review_date || state.selectedDate));
+  if (others.length) {
+    html += `<div class="kr-history-list"><span class="muted-xs">Các ngày đã lưu (${others.length})</span>${others
+      .slice(0, 8)
+      .map((it) => buildKnowledgeCardHtml(it, false))
+      .join("")}</div>`;
+  }
+  box.innerHTML = html;
 }
+
+window.openKnowledgeEdit = (id) => {
+  state.editingKnowledgeId = id;
+  loadKnowledgeReview();
+};
+
+window.cancelKnowledgeEdit = () => {
+  state.editingKnowledgeId = null;
+  loadKnowledgeReview();
+};
+
+window.saveKnowledgeEdit = async (id) => {
+  const core = document.getElementById(`kr-edit-core-${id}`)?.value.trim() || "";
+  const application = document.getElementById(`kr-edit-app-${id}`)?.value.trim() || "";
+  const review_points = document.getElementById(`kr-edit-rev-${id}`)?.value.trim() || "";
+  if (!core) return showBanner("Ý cốt lõi không được để trống.", true);
+
+  const prevItem = (state.knowledgeReviews || []).find((x) => x.id === id);
+  const prevSec = prevItem ? extractKnowledgeSections(prevItem) : null;
+
+  try {
+    await api(`/api/journal/knowledge-review/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ core, application, review_points }),
+    });
+    if (prevSec) {
+      pushUndoRecord({
+        kind: "knowledge_patch",
+        id,
+        patch: { core: prevSec.core, application: prevSec.application, review_points: prevSec.review_points },
+        label: `Sửa review ngày ${formatDayMonth(prevItem.review_date)}`,
+      });
+    }
+    state.editingKnowledgeId = null;
+    await loadKnowledgeReview();
+    showBanner("Đã cập nhật bản review kiến thức! (Ctrl+Z để hoàn tác)");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deleteKnowledgeReviewItem = (id, btnEl) => {
+  const found = (state.knowledgeReviews || []).find((x) => x.id === id);
+  if (found?.locked) {
+    showBanner("Bản review đã quá 3 ngày và bị khóa vĩnh viễn.", true);
+    return;
+  }
+  requestConfirmDelete(btnEl, async () => {
+    const res = await api(`/api/journal/knowledge-review/${id}`, { method: "DELETE" });
+    if (res?.deleted) {
+      pushUndoRecord({
+        kind: "knowledge_restore",
+        item: res.deleted,
+        label: `Review ngày ${formatDayMonth(res.deleted.review_date)}`,
+      });
+    }
+    if (state.editingKnowledgeId === id) state.editingKnowledgeId = null;
+    await loadKnowledgeReview();
+    showBanner("Đã xóa bản review kiến thức • Nhấn Ctrl+Z để khôi phục.");
+  });
+};
 
 function setupKnowledgeReviewHandlers() {
   const btn = document.getElementById("btn-generate-knowledge");
@@ -2136,9 +2394,17 @@ function setupKnowledgeReviewHandlers() {
         mode: "text",
         onTranscript: (spoken) => {
           if (spoken) inp.value = spoken;
+          if (micStatus) micStatus.textContent = "";
+          inp.focus();
+          showBanner("Đã chép giọng nói vào ô nhập — kiểm tra chính tả trước khi bấm 'Chắt lọc & Lưu'.");
         },
         onServerResult: (res) => {
           if (res?.transcript) inp.value = res.transcript;
+          if (micStatus) micStatus.textContent = "";
+          inp.focus();
+          if (res?.transcript) {
+            showBanner("Đã chép giọng nói vào ô nhập — kiểm tra chính tả trước khi bấm 'Chắt lọc & Lưu'.");
+          }
         },
       });
     });
@@ -2149,13 +2415,13 @@ function setupKnowledgeReviewHandlers() {
     const content = (inp?.value || "").trim();
     btn.disabled = true;
     try {
-      const res = await api("/api/journal/knowledge-review", {
+      await api("/api/journal/knowledge-review", {
         method: "POST",
         body: JSON.stringify({ content, target_date: state.selectedDate, use_gemini: true }),
       });
-      renderKnowledgeReview(res);
+      await loadKnowledgeReview();
       if (inp) inp.value = "";
-      showBanner("Đã chắt lọc 5W1H + 3 ý & lưu SQLite!");
+      showBanner("Đã chắt lọc 3 ý & lưu!");
     } catch (err) {
       showBanner(err.message, true);
     } finally {
@@ -2328,30 +2594,62 @@ window.viewSavedSummary = async (summaryDate) => {
 };
 
 /* ==================== SIMPLIFIED UNIFIED INPUT BAR (MIC + CTRL+V PASTE SAVE + GOOGLE Q&A) ==================== */
-function setPendingPastedImage(file) {
-  if (!file) return;
-  state.pendingQAImage = file;
+function renderPendingPastedImages() {
   const preview = document.getElementById("qa-image-preview");
-  const thumb = document.getElementById("qa-preview-thumb");
-  const nameEl = document.getElementById("qa-preview-name");
-  nameEl.textContent = file.name || "Ảnh dán từ Clipboard (Ctrl+V)";
-  const reader = new FileReader();
-  reader.onload = () => {
-    thumb.src = String(reader.result || "");
-    preview.classList.remove("hidden");
-  };
-  reader.readAsDataURL(file);
+  if (!preview) return;
+  if (!state.pendingQAImages.length) {
+    preview.innerHTML = "";
+    preview.classList.add("hidden");
+    return;
+  }
+  preview.classList.remove("hidden");
+  preview.innerHTML = state.pendingQAImages
+    .map((f, idx) => {
+      const src = state.pendingQAPreviews[idx] || "";
+      const altName = esc(f?.name || `Ảnh ${idx + 1}`);
+      return `
+        <div class="chat-thumb-chip" title="${altName}">
+          <img src="${src}" alt="${altName}" />
+          <button type="button" class="chat-thumb-remove" onclick="removePendingPastedImage(${idx})" title="Gỡ ảnh">×</button>
+        </div>
+      `;
+    })
+    .join("");
 }
 
-function clearPendingPastedImage() {
-  state.pendingQAImage = null;
-  document.getElementById("qa-image-preview").classList.add("hidden");
-  document.getElementById("qa-preview-thumb").src = "";
+function addPendingPastedImages(files) {
+  const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+  if (!list.length) return;
+  list.forEach((file) => {
+    const idx = state.pendingQAImages.length;
+    state.pendingQAImages.push(file);
+    state.pendingQAPreviews.push("");
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.pendingQAPreviews[idx] = String(reader.result || "");
+      renderPendingPastedImages();
+    };
+    reader.readAsDataURL(file);
+  });
+  renderPendingPastedImages();
 }
 
-async function readClipboardImageIfMissing() {
-  if (state.pendingQAImage) return state.pendingQAImage;
-  if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") return null;
+window.removePendingPastedImage = (idx) => {
+  state.pendingQAImages.splice(idx, 1);
+  state.pendingQAPreviews.splice(idx, 1);
+  renderPendingPastedImages();
+};
+
+function clearPendingPastedImages() {
+  state.pendingQAImages = [];
+  state.pendingQAPreviews = [];
+  renderPendingPastedImages();
+}
+
+async function readClipboardImagesIfMissing() {
+  if (state.pendingQAImages.length) return state.pendingQAImages;
+  if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") return [];
+  const collected = [];
   try {
     const items = await navigator.clipboard.read();
     for (const item of items) {
@@ -2359,20 +2657,19 @@ async function readClipboardImageIfMissing() {
       if (imgType) {
         const blob = await item.getType(imgType);
         const ext = imgType.split("/")[1] || "png";
-        const file = new File([blob], `clipboard.${ext}`, { type: imgType });
-        setPendingPastedImage(file);
-        return file;
+        collected.push(new File([blob], `clipboard_${collected.length + 1}.${ext}`, { type: imgType }));
       }
     }
+    if (collected.length) addPendingPastedImages(collected);
   } catch (_) {
-    return null;
+    return [];
   }
-  return null;
+  return state.pendingQAImages;
 }
 
 async function processPastedImageToNotes() {
-  const imgFile = await readClipboardImageIfMissing();
-  if (!imgFile) {
+  const imgFiles = await readClipboardImagesIfMissing();
+  if (!imgFiles.length) {
     showBanner("Hãy sao chép ảnh rồi nhấn Ctrl+V vào ô nhập trước khi lưu thông tin.", true);
     document.getElementById("quick-command-input").focus();
     return;
@@ -2381,18 +2678,19 @@ async function processPastedImageToNotes() {
   switchRightPane("feed");
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
-  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang phân tích ảnh vừa dán &amp; lưu vào Kho ghi chú...</span></div>`;
+  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang phân tích ${imgFiles.length} ảnh vừa dán &amp; lưu vào Kho ghi chú...</span></div>`;
 
   const promptText = document.getElementById("quick-command-input").value.trim();
   const form = new FormData();
-  form.append("file", imgFile, imgFile.name || "pasted.png");
+  imgFiles.forEach((f, idx) => {
+    form.append("files", f, f.name || `pasted_${idx + 1}.png`);
+  });
   form.append("user_prompt", promptText);
 
   try {
     const capRes = await api("/api/capture/upload", { method: "POST", body: form });
     const a = capRes.analysis || {};
 
-    // Automatically persist analyzed information into Notes (unless user explicitly reviews schedule events, or save summary as note)
     let savedToNotes = false;
     if (a.category === "note" || a.category === "unclear") {
       await api(`/api/capture/${capRes.id}/confirm`, {
@@ -2416,32 +2714,34 @@ async function processPastedImageToNotes() {
 
     renderLatestCaptureHero(capRes, savedToNotes);
     await Promise.all([loadRecentCaptures(), loadNotes()]);
-    clearPendingPastedImage();
+    clearPendingPastedImages();
     document.getElementById("quick-command-input").value = "";
-    showBanner(savedToNotes ? "Đã phân tích ảnh & lưu vào Kho ghi chú!" : "Đã phân tích ảnh!");
+    showBanner(savedToNotes ? `Đã phân tích ${imgFiles.length} ảnh & lưu vào Kho ghi chú!` : `Đã phân tích ${imgFiles.length} ảnh!`);
   } catch (err) {
     liveBox.classList.add("hidden");
     showBanner(err.message, true);
   }
 }
 
-async function executeQuickQA(questionOverride = null, imageOverride = null, forceMode = null) {
+async function executeQuickQA(questionOverride = null, imagesOverride = null, forceMode = null) {
   const input = document.getElementById("quick-command-input");
   const question = questionOverride !== null ? questionOverride : input.value.trim();
-  const imgFile = imageOverride !== null ? imageOverride : state.pendingQAImage;
+  const imgFiles = imagesOverride !== null ? imagesOverride : [...state.pendingQAImages];
 
-  state.lastQAAttempt = { question, imageFile: imgFile };
+  state.lastQAAttempt = { question, imageFiles: imgFiles };
   switchRightPane("feed");
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
-  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang tra cứu Google &amp; phân tích bản chất lĩnh vực...</span></div>`;
+  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang tra cứu Google &amp; phân tích${imgFiles.length ? ` (${imgFiles.length} ảnh)` : ""}...</span></div>`;
 
   try {
     let qaRes;
-    if (imgFile) {
+    if (imgFiles.length) {
       const form = new FormData();
       form.append("question", question);
-      form.append("file", imgFile, imgFile.name || "pasted.png");
+      imgFiles.forEach((f, idx) => {
+        form.append("files", f, f.name || `pasted_${idx + 1}.png`);
+      });
       if (forceMode) form.append("force_mode", forceMode);
       qaRes = await api("/api/qa/ask-with-image", { method: "POST", body: form });
     } else {
@@ -2459,7 +2759,7 @@ async function executeQuickQA(questionOverride = null, imageOverride = null, for
     renderQAResultInFeed(qaRes);
     if (questionOverride === null) {
       input.value = "";
-      clearPendingPastedImage();
+      clearPendingPastedImages();
     }
   } catch (err) {
     renderQADiagnosticsInFeed({
@@ -2541,7 +2841,7 @@ function setupQuickActionBar() {
           <span class="badge badge-info">${svgIcon("sparkles", true)} Cần xác nhận ý định</span>
           <button class="btn-icon" onclick="document.getElementById('active-assistant-card').classList.add('hidden')">${svgIcon("x", true)}</button>
         </div>
-        <div>${esc(info.question || `Với "${text}", bạn muốn thực hiện thao tác nào?`)}</div>
+        <div>${esc(info.question || "Chọn thao tác cho yêu cầu vừa nhận:")}</div>
         <div class="intent-choice-actions">
           <button type="button" class="btn btn-secondary btn-sm" onclick="resolveUncertainIntent('search')">Tìm kiếm trên mạng</button>
           ${secondBtn}
@@ -2594,8 +2894,12 @@ function setupQuickActionBar() {
 
   const routeUnifiedCommand = async (overrideText = null) => {
     const text = (overrideText !== null ? overrideText : input.value).trim();
-    const hasImage = Boolean(state.pendingQAImage);
+    const hasImage = state.pendingQAImages.length > 0;
     if (!text && !hasImage) return;
+    if (hasImage && !text) {
+      await executeQuickQA();
+      return;
+    }
     try {
       const info = await api("/api/voice/classify-intent", {
         method: "POST",
@@ -2609,20 +2913,20 @@ function setupQuickActionBar() {
 
   document.getElementById("btn-paste-save-image").addEventListener("click", processPastedImageToNotes);
   document.getElementById("btn-run-qa").addEventListener("click", () => executeQuickQA());
-  document.getElementById("btn-clear-qa-image").addEventListener("click", clearPendingPastedImage);
 
-  // Ctrl+V clipboard image paste anywhere inside unified input bar
+  // Multi-image Ctrl+V clipboard paste inside unified input bar
   input.addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
+    const pastedFiles = [];
     for (const item of items) {
       if (item.type && item.type.startsWith("image/")) {
         const blob = item.getAsFile();
-        if (blob) {
-          setPendingPastedImage(blob);
-          showBanner("Đã nhận ảnh Ctrl+V! Bấm 'Chèn ảnh' để lưu hoặc 'Hỏi nhanh'.");
-        }
-        break;
+        if (blob) pastedFiles.push(blob);
       }
+    }
+    if (pastedFiles.length) {
+      addPendingPastedImages(pastedFiles);
+      showBanner(`Đã đính kèm ${pastedFiles.length} ảnh (tổng ${state.pendingQAImages.length} ảnh). Nhấn 'Chèn ảnh' hoặc 'Hỏi nhanh' / Enter.`);
     }
   });
 
@@ -2633,7 +2937,7 @@ function setupQuickActionBar() {
     }
   });
 
-  // Click-to-Start / Click-to-Stop in-RAM Mic capture -> auto-infer intent & execute or clarify
+  // Click-to-Start / Click-to-Stop in-RAM Mic capture -> auto-infer intent & execute cleanly without raw echo
   micBtn.addEventListener("click", () => {
     toggleClickVoiceCapture({
       buttonEl: micBtn,
@@ -2644,9 +2948,11 @@ function setupQuickActionBar() {
       mode: "auto",
       getTargetDate: () => getLocalDateStr(),
       onTranscript: async (spoken) => {
+        if (micStatus) micStatus.textContent = "";
         await routeUnifiedCommand(spoken);
       },
       onServerResult: async (res) => {
+        if (micStatus) micStatus.textContent = "";
         if (res.intent === "schedule" && res.plan) {
           setTimelineDateToToday(false);
           switchRightPane("feed");
@@ -2655,17 +2961,34 @@ function setupQuickActionBar() {
             pushUndoRecord({ kind: "schedule_created", ids: appliedIds, label: res.plan.proposed_items?.[0]?.title || "Lịch giọng nói" });
             await loadTimeline();
             input.value = "";
-            showBanner(`Đã thu âm trên RAM & xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
+            showBanner(`Đã xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
           }
           renderVoiceProposalInFeed(res.plan, appliedIds);
           return;
         }
-        await executeClassifiedIntent(res, res.transcript || "", Boolean(state.pendingQAImage));
+        await executeClassifiedIntent(res, res.transcript || "", state.pendingQAImages.length > 0);
       },
     });
   });
 
-  document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
+  const refreshBtn = document.getElementById("btn-refresh-captures");
+  if (refreshBtn) {
+    refreshBtn.innerHTML = `<span class="icon-heading">${svgIcon("refresh", true)}<span>Làm mới</span></span>`;
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.disabled = true;
+      const ico = refreshBtn.querySelector(".ico");
+      if (ico) ico.classList.add("spin-icon");
+      try {
+        await Promise.all([loadRecentCaptures(), loadNotes(), loadQACategories()]);
+        showBanner("Đã làm mới danh sách phân tích!");
+      } catch (err) {
+        showBanner(`Không thể làm mới: ${err.message}`, true);
+      } finally {
+        refreshBtn.disabled = false;
+        if (ico) ico.classList.remove("spin-icon");
+      }
+    });
+  }
 }
 
 function renderClarificationQuestionsHtml(questions, proposedItems, appliedIds) {
@@ -2815,17 +3138,18 @@ function renderQADiagnosticsInFeed(res) {
 
 window.handleQARecovery = async (action, model) => {
   const last = state.lastQAAttempt;
+  const imgList = last.imageFiles || (last.imageFile ? [last.imageFile] : []);
   if (action === "retry") {
-    await executeQuickQA(last.question, last.imageFile, null);
+    await executeQuickQA(last.question, imgList, null);
   } else if (action === "retry_without_gemini") {
-    await executeQuickQA(last.question, last.imageFile, "direct_web");
+    await executeQuickQA(last.question, imgList, "direct_web");
   } else if (action === "switch_fallback_model") {
     await api("/api/capture/gemini-config", {
       method: "POST",
       body: JSON.stringify({ model: model || "gemini-3.5-flash-lite", enabled: true }),
     });
     await loadGeminiConfig();
-    await executeQuickQA(last.question, last.imageFile, null);
+    await executeQuickQA(last.question, imgList, null);
   } else if (action === "open_settings") {
     openSettingsModal();
   } else if (action === "save_draft_note") {
@@ -3370,6 +3694,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeDeletePopover();
       closeContextMenu();
       closeQuickEditModal();
+      document.getElementById("custom-cal-popover")?.classList.add("hidden");
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {

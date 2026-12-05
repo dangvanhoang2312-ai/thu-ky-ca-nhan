@@ -391,21 +391,28 @@ class CaptureService:
         file_path: Path | None = None,
         user_prompt: str = "",
         ephemeral_file: bool = False,
+        file_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
         """Run extraction + Gemini Vision (if enabled) or local OCR auto-inference + persist capture record."""
         table_rows: list[list[str]] | None = None
         extracted = raw_text
         is_image_file = False
 
-        if file_path is not None:
-            suffix = file_path.suffix.lower()
+        all_paths: list[Path] = []
+        for p in [file_path, *(file_paths or [])]:
+            if p is not None and p not in all_paths:
+                all_paths.append(p)
+        primary_path = all_paths[0] if all_paths else None
+
+        if primary_path is not None:
+            suffix = primary_path.suffix.lower()
             if suffix in (".html", ".htm"):
-                html_str = read_text_file_safe(file_path)
+                html_str = read_text_file_safe(primary_path)
                 parsed = extract_text_from_html(html_str)
                 extracted = parsed["raw_text"]
                 table_rows = parsed["table_rows"]
             elif suffix in (".txt", ".md", ".csv"):
-                extracted = read_text_file_safe(file_path)
+                extracted = read_text_file_safe(primary_path)
             else:
                 is_image_file = True
         elif input_type == "html" and raw_text:
@@ -429,7 +436,8 @@ class CaptureService:
                     goals_ctx=goals_ctx,
                     existing_items=existing_items,
                     table_rows=table_rows,
-                    file_path=file_path,
+                    file_path=primary_path,
+                    file_paths=all_paths,
                 )
                 if not extracted and analysis.get("extracted_text"):
                     extracted = str(analysis["extracted_text"])
@@ -439,21 +447,26 @@ class CaptureService:
                 analysis = None
 
         if analysis is None:
-            if is_image_file and file_path is not None and not extracted:
-                extracted = extract_text_from_image(file_path)
+            if is_image_file and all_paths and not extracted:
+                ocr_chunks: list[str] = []
+                for idx, img_p in enumerate(all_paths):
+                    txt = extract_text_from_image(img_p).strip()
+                    if txt:
+                        ocr_chunks.append(f"[Ảnh {idx + 1}]: {txt}" if len(all_paths) > 1 else txt)
+                extracted = "\n".join(ocr_chunks).strip()
             analysis = self.analyzer.analyze(
                 raw_text=extracted,
                 user_prompt=user_prompt,
                 goals_ctx=goals_ctx,
                 existing_items=existing_items,
                 table_rows=table_rows,
-                file_path=file_path,
+                file_path=primary_path,
             )
             analysis.setdefault("engine_used", "local_ocr")
             if gemini_error:
                 analysis["fallback_notice"] = f"Gemini lỗi ({gemini_error}), đã tự chuyển về bộ đọc cục bộ."
 
-        stored_path = "" if ephemeral_file else (str(file_path) if file_path else "")
+        stored_path = "" if ephemeral_file else (str(primary_path) if primary_path else "")
         now = utc_now_iso()
         with self.ctx.db.session() as conn:
             cur = conn.execute(

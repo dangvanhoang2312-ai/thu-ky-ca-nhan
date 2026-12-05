@@ -52,18 +52,27 @@ class WebSearchClient:
         question: str,
         image_path: Path | None = None,
         force_mode: str | None = None,
+        image_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
-        """Query Google Search (via Gemini Grounding if enabled, or direct web search + OCR) for text + optional image."""
+        """Query Google Search (via Gemini Grounding if enabled, or direct web search + OCR) for text + optional image(s)."""
+        all_images: list[Path] = []
+        for p in [image_path, *(image_paths or [])]:
+            if p is not None and p not in all_images:
+                all_images.append(p)
         cleaned = question.strip()
-        if not cleaned and image_path is None:
+        if not cleaned and not all_images:
             raise QAError("invalid_input", "validation", "Vui lòng nhập câu hỏi hoặc đính kèm hình ảnh.")
-        if not cleaned and image_path is not None:
-            cleaned = "Phân tích nội dung hình ảnh và giải đáp chi tiết."
+        if not cleaned and all_images:
+            cleaned = (
+                f"Phân tích nội dung {len(all_images)} hình ảnh đính kèm và giải đáp chi tiết."
+                if len(all_images) > 1
+                else "Phân tích nội dung hình ảnh và giải đáp chi tiết."
+            )
 
         if force_mode != "direct_web" and self.gemini_store is not None and self.gemini_store.is_active():
-            return self._search_with_gemini_grounding(cleaned, image_path=image_path)
+            return self._search_with_gemini_grounding(cleaned, image_path=image_path, image_paths=all_images)
 
-        return self._search_direct_web(cleaned, image_path=image_path)
+        return self._search_direct_web(cleaned, image_path=image_path, image_paths=all_images)
 
     @staticmethod
     def _build_image_part(image_path: Path) -> dict[str, Any]:
@@ -77,25 +86,32 @@ class WebSearchClient:
         self,
         question: str,
         image_path: Path | None = None,
+        image_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
         assert self.gemini_store is not None
         cfg = self.gemini_store.load()
         model = cfg["model"] or DEFAULT_GEMINI_MODEL
         url = f"{GEMINI_API_BASE}/{model}:generateContent"
 
+        all_images: list[Path] = []
+        for p in [image_path, *(image_paths or [])]:
+            if p is not None and p not in all_images:
+                all_images.append(p)
+
         prompt = (
             "Hãy phân tích kỹ câu hỏi"
-            + (" và hình ảnh đính kèm" if image_path else "")
+            + (f" và {len(all_images)} hình ảnh đính kèm" if len(all_images) > 1 else (" và hình ảnh đính kèm" if all_images else ""))
             + ", tra cứu Google khi cần thông tin thực tế/cập nhật, rồi trả lời rõ ràng, súc tích bằng tiếng Việt "
             f"(tối đa 5-7 câu hoặc gạch đầu dòng ngắn):\n{question}"
         )
 
         parts: list[dict[str, Any]] = []
-        if image_path is not None and image_path.exists() and image_path.suffix.lower() in IMAGE_EXTENSIONS:
-            try:
-                parts.append(self._build_image_part(image_path))
-            except Exception as exc:
-                raise QAError("invalid_input", "image_read", f"Không đọc được tệp ảnh đính kèm: {exc}") from exc
+        for img_p in all_images:
+            if img_p.exists() and img_p.suffix.lower() in IMAGE_EXTENSIONS:
+                try:
+                    parts.append(self._build_image_part(img_p))
+                except Exception as exc:
+                    raise QAError("invalid_input", "image_read", f"Không đọc được tệp ảnh đính kèm: {exc}") from exc
         parts.append({"text": prompt})
 
         body = {
@@ -168,17 +184,31 @@ class WebSearchClient:
             return QAError("model_not_found", "search", f"Không tìm thấy model khả dụng (404 từ {model}).")
         return QAError("search_or_api_error", "search", str(exc))
 
-    def _search_direct_web(self, question: str, image_path: Path | None = None) -> dict[str, Any]:
-        """Direct HTTP web lookup (with local OCR extraction if image is attached)."""
+    def _search_direct_web(
+        self,
+        question: str,
+        image_path: Path | None = None,
+        image_paths: list[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Direct HTTP web lookup (with local OCR extraction if image(s) attached)."""
+        all_images: list[Path] = []
+        for p in [image_path, *(image_paths or [])]:
+            if p is not None and p not in all_images:
+                all_images.append(p)
         image_ocr_text = ""
         search_query = question
-        if image_path is not None and image_path.exists():
-            try:
-                image_ocr_text = extract_text_from_image(image_path).strip()
-            except Exception as exc:
-                logger.warning("Local OCR on Q&A image failed: %s", exc)
+        if all_images:
+            ocr_parts: list[str] = []
+            for idx, img_p in enumerate(all_images):
+                if img_p.exists():
+                    try:
+                        txt = extract_text_from_image(img_p).strip()
+                        if txt:
+                            ocr_parts.append(f"[Ảnh {idx + 1}]: {txt}" if len(all_images) > 1 else txt)
+                    except Exception as exc:
+                        logger.warning("Local OCR on Q&A image failed: %s", exc)
+            image_ocr_text = "\n".join(ocr_parts).strip()
             if image_ocr_text:
-                # Combine user question with concise snippet from image for search
                 compact_ocr = " ".join(image_ocr_text.split())[:180]
                 search_query = f"{question} {compact_ocr}".strip()
 
