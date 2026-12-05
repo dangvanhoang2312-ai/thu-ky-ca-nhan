@@ -53,12 +53,12 @@ local-personal-assistant/
 │   │   ├── __init__.py
 │   │   ├── parser.py           # Trích xuất đầu việc & ràng buộc thời gian tiếng Việt, đối chiếu mục tiêu
 │   │   └── router.py           # API /api/voice/*
-│   ├── capture/                # Module 4: Smart Region Capture (Ctrl+Shift+S), Portal HTML/Text & Auto-Inference
+│   ├── capture/                # Module 4: Phân tích ảnh dán Ctrl+V (Gemini Vision / OCR) & Kho ghi chú
 │   │   ├── __init__.py
-│   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách bảng HTML/Text
-│   │   ├── gemini_client.py    # Lưu API Key cục bộ (gitignored) & GeminiVisionAnalyzer đọc ảnh đa phương thức
-│   │   ├── analyzer.py         # Cơ chế tự suy luận 4 ngữ cảnh + fallback an toàn về local OCR
-│   │   ├── desktop_capture.py  # Global Hotkey (Ctrl+Shift+S), Overlay không khóa app & Floating Popup
+│   │   ├── ocr_engine.py       # OCR cục bộ (RapidOCR / Windows OCR fallback) & bóc tách văn bản
+│   │   ├── gemini_client.py    # Lưu API Key cục bộ (gitignored), 404 fallback & GeminiVisionAnalyzer
+│   │   ├── analyzer.py         # Cơ chế tự suy luận ngữ cảnh + fallback an toàn về local OCR
+│   │   ├── desktop_capture.py  # Tiện ích desktop hỗ trợ nền (tắt phím tắt vùng trên bản tối giản)
 │   │   └── router.py           # API /api/capture/* & /api/capture/gemini-config
 │   ├── qa/                     # Module 5: Hỏi nhanh tra Google/Web (kèm ảnh, tự chẩn đoán lỗi) & phân loại bản chất
 │   │   ├── __init__.py         # QAService, /api/qa/* (ask, ask-with-image, image) & QAModule
@@ -248,8 +248,8 @@ class BaseModule(ABC):
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).
 4. Khởi động Uvicorn ở luồng nền chỉ trên `127.0.0.1:<port>` (mặc định `8765`, tự động tìm cổng trống trên `127.0.0.1` nếu bận).
-5. Khởi chạy background services của các module (`capture` lắng nghe `Ctrl+Shift+S`, `notifier` chạy System Tray & Toast Scheduler).
-6. Mở cửa sổ desktop độc lập `pywebview` (`1050x700`, không thanh URL/tab trình duyệt) trỏ về `http://127.0.0.1:<port>`; khi bấm đóng `[X]`, cửa sổ ẩn xuống System Tray để tiếp tục chạy ngầm.
+5. Khởi chạy background services (`notifier` chạy System Tray & Toast Scheduler; `journal` ghi nhận tiến trình; `qa` phục vụ Hỏi nhanh Google Search Grounding).
+6. Thiết lập `SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")` và mở cửa sổ desktop độc lập `pywebview` (`1050x700`, icon `assets/icon.ico`, không thanh URL/tab trình duyệt) trỏ về `http://127.0.0.1:<port>`; khi bấm đóng `[X]`, cửa sổ ẩn xuống System Tray để tiếp tục chạy ngầm.
 
 ### Luồng mở rộng với Gemini / Antigravity:
 - `modules/capture/analyzer.py` và `modules/voice/parser.py` được thiết kế theo mô hình **Strategy / Provider Adapter** (`BaseAIAnalyzer`).

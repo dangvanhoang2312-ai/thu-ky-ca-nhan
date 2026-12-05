@@ -37,7 +37,11 @@ class NotifierModule(BaseModule):
         self._router = create_notifier_router(self.service)
 
         desktop_cap = ctx.get_service("desktop_capture")
-        capture_cb = desktop_cap.trigger_region_capture if desktop_cap else None
+        capture_cb = (
+            desktop_cap.trigger_region_capture
+            if (desktop_cap and getattr(desktop_cap, "hotkey_active", False))
+            else None
+        )
 
         self.tray = SystemTrayController(
             app_name=ctx.config.app_name,

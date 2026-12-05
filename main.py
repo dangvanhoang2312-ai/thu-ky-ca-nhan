@@ -20,14 +20,6 @@ from core.server import create_app
 from modules import build_default_modules
 
 
-def _set_windows_app_user_model_id(app_id: str) -> None:
-    """Detach Windows Taskbar grouping/icon from pythonw.exe using explicit AppUserModelID."""
-    try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
-    except Exception:
-        pass
-
-
 def _ensure_safe_stdio_for_pythonw() -> None:
     """When launched via pythonw.exe on Windows, sys.stdout/stderr are None; redirect to local log."""
     if sys.stdout is None or sys.stderr is None:
@@ -77,7 +69,8 @@ def main() -> None:
     preliminary = load_config(port=args.port)
     chosen_port = _find_free_loopback_port(preliminary.port)
     config = load_config(port=chosen_port)
-    _set_windows_app_user_model_id(config.app_id)
+    # Must be called before any window/tray handle is created so Windows Taskbar uses our custom icon
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")
 
     state: dict[str, object] = {
         "server": None,
@@ -110,7 +103,7 @@ def main() -> None:
             srv.should_exit = True
 
     modules = build_default_modules(
-        enable_desktop_hotkey=not args.headless,
+        enable_desktop_hotkey=False,
         enable_tray=not args.headless,
         send_os_toast=not args.headless,
         on_open_dashboard=_open_dashboard,

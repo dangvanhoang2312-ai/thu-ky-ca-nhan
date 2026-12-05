@@ -39,5 +39,8 @@ Chạy kiểm thử tự động:
 1. Bấm nút **Cài đặt** ở góc trên bên phải.
 2. Dán **Gemini API Key** của bạn vào mục **Gemini API**, chọn model (`gemini-3.5-flash-lite` mặc định) rồi bấm **Lưu Key** (hoặc **Kiểm tra**).
 3. Key được lưu cục bộ tại `data/gemini_secret.json` — đường dẫn này đã được thêm vào `.gitignore` nên không bao giờ bị commit lên Git.
-4. Khi bật Gemini, ảnh chụp từ `Ctrl + Shift + S`, tệp kéo-thả hoặc ảnh đính kèm trong **Hỏi nhanh** (`+ Chèn ảnh` / `Ctrl+V`) sẽ được phân tích đa phương thức kèm `Google Search Grounding`; nếu gặp lỗi mạng/API/quota, hệ thống hiển thị ngay bảng chẩn đoán nguyên nhân & phương án khắc phục 1-click.
-5. Cuối ngày, bấm **Tổng kết ngày** trên khung lịch trình để tổng hợp toàn bộ việc đã làm, việc còn dang dở, câu hỏi và ghi chú trong ngày.
+4. Khi bật Gemini:
+   - Nhấn `Ctrl + V` dán ảnh vào thanh nhập liệu rồi bấm **Chèn ảnh (Lưu thông tin)** để Gemini Vision phân tích và lưu vào Kho ghi chú (tự fallback về `local_ocr` nếu offline).
+   - Hoặc bấm **Hỏi nhanh** để tra cứu trực tiếp qua **Google Search Grounding** (hỗ trợ cả văn bản lẫn ảnh vừa dán) và tự động gom nhóm theo bản chất lĩnh vực.
+5. Trong hộp thoại **Mục tiêu**, có thể nhập tay hoặc bấm nút **Mic** để nói mục tiêu & khung giờ cố định bằng tiếng Việt.
+6. Cuối ngày, bấm **Tổng kết ngày** trên khung lịch trình để tổng hợp toàn bộ việc đã làm, việc còn dang dở, câu hỏi và ghi chú trong ngày.

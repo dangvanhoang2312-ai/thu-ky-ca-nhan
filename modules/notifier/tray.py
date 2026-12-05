@@ -76,13 +76,17 @@ class SystemTrayController:
             if self.on_quit:
                 self.on_quit()
 
-        menu = pystray.Menu(
-            pystray.MenuItem("Mở Dashboard (127.0.0.1)", _open_dashboard, default=True),
-            pystray.MenuItem("Chụp vùng màn hình (Ctrl+Shift+S)", _capture),
+        menu_items = [
+            pystray.MenuItem("Mở Trợ Lý Lịch Trình", _open_dashboard, default=True),
             pystray.MenuItem("Nhắc việc cần làm ngay", _next_action),
+        ]
+        if self.on_capture_region:
+            menu_items.append(pystray.MenuItem("Chụp vùng màn hình", _capture))
+        menu_items.extend([
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Thoát trợ lý", _quit),
-        )
+        ])
+        menu = pystray.Menu(*menu_items)
 
         self._icon = pystray.Icon("local_personal_assistant", _create_tray_image(), self.app_name, menu)
         self._thread = threading.Thread(target=self._run_icon, daemon=True, name="SystemTrayThread")

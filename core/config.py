@@ -33,7 +33,7 @@ class AppConfig:
     gemini_secret_path: Path = DEFAULT_GEMINI_SECRET_PATH
     hotkey: str = "<ctrl>+<shift>+s"
     app_name: str = "Trợ Lý Lịch Trình Cục Bộ"
-    app_id: str = "LocalPersonalAssistant.Windows"
+    app_id: str = "hoang.local.assistant.v2"
 
     def __post_init__(self) -> None:
         if self.host != ALLOWED_HOST:

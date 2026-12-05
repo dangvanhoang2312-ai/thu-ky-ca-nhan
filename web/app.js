@@ -46,6 +46,7 @@ const state = {
   qaCategories: [],
   recognition: null,
   isRecording: false,
+  activeGoalMicBtn: null,
 };
 
 function esc(str) {
@@ -77,17 +78,23 @@ async function api(path, options = {}) {
   return data;
 }
 
+function setTimelineDateToToday(reload = false) {
+  const today = getLocalDateStr();
+  state.lastSystemDay = today;
+  state.selectedDate = today;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = today;
+  updateTodayButtonVisibility();
+  if (reload) loadTimeline().catch(() => {});
+}
+
 function syncDateIfMidnightPassed() {
   const nowDay = getLocalDateStr();
   if (nowDay !== state.lastSystemDay) {
     const wasOnOldToday = state.selectedDate === state.lastSystemDay;
     state.lastSystemDay = nowDay;
     if (wasOnOldToday) {
-      state.selectedDate = nowDay;
-      const dateInput = document.getElementById("timeline-date");
-      if (dateInput) dateInput.value = nowDay;
-      updateTodayButtonVisibility();
-      loadTimeline().catch(() => {});
+      setTimelineDateToToday(true);
     }
   }
 }
@@ -95,6 +102,34 @@ function syncDateIfMidnightPassed() {
 function updateTodayButtonVisibility() {
   const btn = document.getElementById("btn-today-date");
   if (btn) btn.classList.toggle("hidden", state.selectedDate === getLocalDateStr());
+}
+
+/* Parse Vietnamese spoken routine like "Ngủ trưa từ 12 giờ đến 13 giờ 30" or "Tập thể dục từ 17h30 đến 18h15" */
+function parseSpokenRoutine(text) {
+  const cleaned = (text || "").trim();
+  const timeRange = /(?:từ\s+)?(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?\s*(?:đến|tới|-|–)\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?/i;
+  const m = cleaned.match(timeRange);
+  if (!m) return { title: cleaned, start_time: null, end_time: null };
+
+  const normHour = (hRaw, minRaw, periodHint) => {
+    let h = Number(hRaw);
+    const mins = minRaw === "rưỡi" ? 30 : (minRaw ? Number(minRaw) : 0);
+    const p = (periodHint || "").toLowerCase();
+    if ((p === "chiều" || p === "tối") && h < 12) h += 12;
+    else if (p === "trưa" && h >= 1 && h <= 10) h += 12;
+    h = Math.max(0, Math.min(23, h));
+    return `${String(h).padStart(2, "0")}:${String(Math.max(0, Math.min(59, mins))).padStart(2, "0")}`;
+  };
+
+  const p1 = m[3] || m[6] || "";
+  const p2 = m[6] || m[3] || "";
+  const start_time = normHour(m[1], m[2], p1);
+  let end_time = normHour(m[4], m[5], p2);
+  if (end_time <= start_time && Number(m[4]) < 12 && !m[6]) {
+    end_time = normHour(m[4], m[5], "chiều");
+  }
+  const title = cleaned.replace(m[0], "").replace(/\s+/g, " ").trim().replace(/^[,\s-]+|[,\s-]+$/g, "") || cleaned;
+  return { title, start_time, end_time };
 }
 
 /* ==================== MODALS & RIGHT PANE ==================== */
@@ -201,7 +236,7 @@ function setupModalsAndAuth() {
   });
 }
 
-/* ==================== GOALS & ONBOARDING ==================== */
+/* ==================== GOALS & ONBOARDING (WITH VOICE INPUT) ==================== */
 async function loadGoalsContext() {
   const ctx = await api("/api/goals/context");
   state.goalsContext = ctx;
@@ -247,7 +282,70 @@ window.removeDraftGoal = (idx) => { state.draftGoals.splice(idx, 1); renderGoals
 window.removeDraftRoutine = (idx) => { state.draftRoutines.splice(idx, 1); renderGoalsEditor(); };
 window.removeDraftFree = (idx) => { state.draftFree.splice(idx, 1); renderGoalsEditor(); };
 
+function startSingleFieldVoice(buttonEl, onFinalText) {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const statusEl = document.getElementById("goals-mic-status");
+  if (!SpeechRec) {
+    showBanner("Trình duyệt/WebView chưa hỗ trợ nhận diện giọng nói; hãy nhập tay trực tiếp.", true);
+    return;
+  }
+  if (state.isRecording && state.recognition) {
+    state.recognition.stop();
+    return;
+  }
+  const rec = new SpeechRec();
+  rec.lang = "vi-VN";
+  rec.continuous = false;
+  rec.interimResults = true;
+  let transcript = "";
+
+  rec.onstart = () => {
+    state.isRecording = true;
+    state.activeGoalMicBtn = buttonEl;
+    buttonEl.classList.add("recording-pulse");
+    if (statusEl) statusEl.textContent = "Đang nghe tiếng Việt...";
+  };
+  rec.onresult = (ev) => {
+    let txt = "";
+    for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + " ";
+    transcript = txt.trim();
+  };
+  rec.onerror = (ev) => {
+    if (statusEl) statusEl.textContent = `Lỗi Mic: ${ev.error}`;
+  };
+  rec.onend = () => {
+    state.isRecording = false;
+    buttonEl.classList.remove("recording-pulse");
+    state.activeGoalMicBtn = null;
+    if (statusEl) statusEl.textContent = transcript ? `Đã nhận: "${transcript}"` : "";
+    if (transcript) onFinalText(transcript);
+  };
+  state.recognition = rec;
+  rec.start();
+}
+
 function setupGoalsHandlers() {
+  document.getElementById("btn-goal-mic").addEventListener("click", (e) => {
+    startSingleFieldVoice(e.currentTarget, (text) => {
+      document.getElementById("new-goal-title").value = text;
+    });
+  });
+
+  document.getElementById("btn-routine-mic").addEventListener("click", (e) => {
+    startSingleFieldVoice(e.currentTarget, (text) => {
+      const parsed = parseSpokenRoutine(text);
+      document.getElementById("new-routine-title").value = parsed.title;
+      if (parsed.start_time) document.getElementById("new-routine-start").value = parsed.start_time;
+      if (parsed.end_time) document.getElementById("new-routine-end").value = parsed.end_time;
+    });
+  });
+
+  document.getElementById("btn-free-mic").addEventListener("click", (e) => {
+    startSingleFieldVoice(e.currentTarget, (text) => {
+      document.getElementById("new-free-title").value = text;
+    });
+  });
+
   document.getElementById("btn-add-goal-row").addEventListener("click", () => {
     const title = document.getElementById("new-goal-title").value.trim();
     if (!title) return;
@@ -448,8 +546,7 @@ window.acceptFreeSuggestion = async (title, start_time, end_time, priority) => {
 
 function setupTimelineHandlers() {
   const dateInput = document.getElementById("timeline-date");
-  dateInput.value = state.selectedDate;
-  updateTodayButtonVisibility();
+  setTimelineDateToToday(false);
 
   dateInput.addEventListener("change", () => {
     state.selectedDate = dateInput.value || getLocalDateStr();
@@ -458,10 +555,7 @@ function setupTimelineHandlers() {
   });
 
   document.getElementById("btn-today-date").addEventListener("click", () => {
-    state.selectedDate = getLocalDateStr();
-    dateInput.value = state.selectedDate;
-    updateTodayButtonVisibility();
-    loadTimeline();
+    setTimelineDateToToday(true);
   });
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
@@ -554,14 +648,14 @@ window.viewSavedSummary = async (summaryDate) => {
   renderSummaryHistory(history, summaryDate);
 };
 
-/* ==================== UNIFIED QUICK ACTION BAR (VOICE + PLAN + Q&A WITH IMAGE + UPLOAD) ==================== */
-function setPendingQAImage(file) {
+/* ==================== SIMPLIFIED UNIFIED INPUT BAR (MIC + CTRL+V PASTE SAVE + GOOGLE Q&A) ==================== */
+function setPendingPastedImage(file) {
   if (!file) return;
   state.pendingQAImage = file;
   const preview = document.getElementById("qa-image-preview");
   const thumb = document.getElementById("qa-preview-thumb");
   const nameEl = document.getElementById("qa-preview-name");
-  nameEl.textContent = file.name || "Ảnh dán từ Clipboard";
+  nameEl.textContent = file.name || "Ảnh dán từ Clipboard (Ctrl+V)";
   const reader = new FileReader();
   reader.onload = () => {
     thumb.src = String(reader.result || "");
@@ -570,11 +664,86 @@ function setPendingQAImage(file) {
   reader.readAsDataURL(file);
 }
 
-function clearPendingQAImage() {
+function clearPendingPastedImage() {
   state.pendingQAImage = null;
   document.getElementById("qa-image-preview").classList.add("hidden");
   document.getElementById("qa-preview-thumb").src = "";
-  document.getElementById("qa-image-input").value = "";
+}
+
+async function readClipboardImageIfMissing() {
+  if (state.pendingQAImage) return state.pendingQAImage;
+  if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") return null;
+  try {
+    const items = await navigator.clipboard.read();
+    for (const item of items) {
+      const imgType = item.types.find((t) => t.startsWith("image/"));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        const ext = imgType.split("/")[1] || "png";
+        const file = new File([blob], `clipboard.${ext}`, { type: imgType });
+        setPendingPastedImage(file);
+        return file;
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+async function processPastedImageToNotes() {
+  const imgFile = await readClipboardImageIfMissing();
+  if (!imgFile) {
+    showBanner("Hãy sao chép ảnh rồi nhấn Ctrl+V vào ô nhập trước khi lưu thông tin.", true);
+    document.getElementById("quick-command-input").focus();
+    return;
+  }
+
+  switchRightPane("feed");
+  const liveBox = document.getElementById("active-assistant-card");
+  liveBox.classList.remove("hidden", "assistant-diag-box");
+  liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang phân tích ảnh vừa dán &amp; lưu vào Kho ghi chú...</span></div>`;
+
+  const promptText = document.getElementById("quick-command-input").value.trim();
+  const form = new FormData();
+  form.append("file", imgFile, imgFile.name || "pasted.png");
+  form.append("user_prompt", promptText);
+
+  try {
+    const capRes = await api("/api/capture/upload", { method: "POST", body: form });
+    const a = capRes.analysis || {};
+
+    // Automatically persist analyzed information into Notes (unless user explicitly reviews schedule events, or save summary as note)
+    let savedToNotes = false;
+    if (a.category === "note" || a.category === "unclear") {
+      await api(`/api/capture/${capRes.id}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({ action: "save_note" }),
+      });
+      savedToNotes = true;
+    } else if (a.category === "exercise") {
+      const hints = (a.solution_hints || []).join(" • ");
+      await api("/api/capture/notes", {
+        method: "POST",
+        body: JSON.stringify({
+          title: a.headline || "Phân tích bài tập từ ảnh",
+          content: `${a.extracted_text || ""}\n\nGợi ý: ${hints}`.trim(),
+          summary: hints || a.headline || "",
+          tags: "pasted-image,exercise",
+        }),
+      });
+      savedToNotes = true;
+    }
+
+    renderLatestCaptureHero(capRes, savedToNotes);
+    await Promise.all([loadRecentCaptures(), loadNotes()]);
+    clearPendingPastedImage();
+    document.getElementById("quick-command-input").value = "";
+    showBanner(savedToNotes ? "Đã phân tích ảnh & lưu vào Kho ghi chú!" : "Đã phân tích ảnh!");
+  } catch (err) {
+    liveBox.classList.add("hidden");
+    showBanner(err.message, true);
+  }
 }
 
 async function executeQuickQA(questionOverride = null, imageOverride = null, forceMode = null) {
@@ -585,8 +754,7 @@ async function executeQuickQA(questionOverride = null, imageOverride = null, for
   state.lastQAAttempt = { question, imageFile: imgFile };
   switchRightPane("feed");
   const liveBox = document.getElementById("active-assistant-card");
-  liveBox.classList.remove("hidden");
-  liveBox.classList.remove("assistant-diag-box");
+  liveBox.classList.remove("hidden", "assistant-diag-box");
   liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang tra cứu Google &amp; phân tích bản chất lĩnh vực...</span></div>`;
 
   try {
@@ -613,7 +781,7 @@ async function executeQuickQA(questionOverride = null, imageOverride = null, for
     await loadQACategories();
     if (questionOverride === null) {
       input.value = "";
-      clearPendingQAImage();
+      clearPendingPastedImage();
     }
   } catch (err) {
     renderQADiagnosticsInFeed({
@@ -637,7 +805,7 @@ function setupQuickActionBar() {
   const micBtn = document.getElementById("btn-mic-toggle");
   const micStatus = document.getElementById("mic-status");
 
-  const runQuickPlan = async () => {
+  const runVoicePlan = async () => {
     const text = input.value.trim();
     if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
     switchRightPane("feed");
@@ -653,25 +821,19 @@ function setupQuickActionBar() {
     }
   };
 
-  document.getElementById("btn-run-quick-input").addEventListener("click", runQuickPlan);
+  document.getElementById("btn-paste-save-image").addEventListener("click", processPastedImageToNotes);
   document.getElementById("btn-run-qa").addEventListener("click", () => executeQuickQA());
+  document.getElementById("btn-clear-qa-image").addEventListener("click", clearPendingPastedImage);
 
-  // Attach Q&A image via file picker or Ctrl+V paste
-  const qaImgInput = document.getElementById("qa-image-input");
-  document.getElementById("btn-qa-attach-img").addEventListener("click", () => qaImgInput.click());
-  qaImgInput.addEventListener("change", () => {
-    if (qaImgInput.files.length) setPendingQAImage(qaImgInput.files[0]);
-  });
-  document.getElementById("btn-clear-qa-image").addEventListener("click", clearPendingQAImage);
-
+  // Ctrl+V clipboard image paste anywhere inside unified input bar
   input.addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
     for (const item of items) {
       if (item.type && item.type.startsWith("image/")) {
         const blob = item.getAsFile();
         if (blob) {
-          setPendingQAImage(blob);
-          showBanner("Đã dán ảnh từ clipboard cho câu hỏi!");
+          setPendingPastedImage(blob);
+          showBanner("Đã nhận ảnh Ctrl+V! Bấm 'Chèn ảnh (Lưu thông tin)' hoặc 'Hỏi nhanh'.");
         }
         break;
       }
@@ -682,19 +844,20 @@ function setupQuickActionBar() {
     if (e.key === "Enter") {
       e.preventDefault();
       const val = input.value.trim();
-      if (state.pendingQAImage || val.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai |ở đâu|khi nào)/i.test(val)) {
-        executeQuickQA();
+      const looksLikeSchedule = !val.endsWith("?") && /\b(hôm nay|ngày mai|trước|lúc|từ|giờ|họp|nộp|làm)\b/i.test(val);
+      if (looksLikeSchedule && !state.pendingQAImage) {
+        runVoicePlan();
       } else {
-        runQuickPlan();
+        executeQuickQA();
       }
     }
   });
 
-  // Web Speech API (vi-VN)
+  // Web Speech API (vi-VN) for unified Mic button
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   micBtn.addEventListener("click", () => {
     if (!SpeechRec) {
-      showBanner("Môi trường hiện tại chưa hỗ trợ SpeechRecognition; hãy gõ trực tiếp vào ô nhập.", true);
+      showBanner("Môi trường hiện tại chưa hỗ trợ SpeechRecognition; hãy nhập tay vào ô bên trái.", true);
       input.focus();
       return;
     }
@@ -726,38 +889,15 @@ function setupQuickActionBar() {
       micStatus.textContent = "";
       const spoken = input.value.trim();
       if (spoken) {
-        if (spoken.endsWith("?")) executeQuickQA();
-        else runQuickPlan();
+        if (spoken.endsWith("?") || /^(là gì|tại sao|như thế nào|cách |bao nhiêu|ai )/i.test(spoken)) {
+          executeQuickQA();
+        } else {
+          runVoicePlan();
+        }
       }
     };
     state.recognition = rec;
     rec.start();
-  });
-
-  // Region Capture + File Upload / Drag & Drop
-  document.getElementById("btn-quick-capture").addEventListener("click", async () => {
-    try {
-      await api("/api/capture/trigger-region", { method: "POST" });
-      showBanner("Kéo chọn vùng màn hình (ESC / Chuột phải / Alt+Tab để thoát).");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
-
-  const fileInput = document.getElementById("capture-file-input");
-  const dropZone = document.getElementById("drop-zone");
-  document.getElementById("btn-upload-trigger").addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", async () => {
-    if (fileInput.files.length) await uploadCaptureFile(fileInput.files[0]);
-    fileInput.value = "";
-  });
-
-  dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
-  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
-  dropZone.addEventListener("drop", async (e) => {
-    e.preventDefault();
-    dropZone.classList.remove("dragover");
-    if (e.dataTransfer.files.length) await uploadCaptureFile(e.dataTransfer.files[0]);
   });
 
   document.getElementById("btn-refresh-captures").addEventListener("click", loadRecentCaptures);
@@ -881,28 +1021,13 @@ window.applyVoiceProposal = async () => {
   await loadTimeline();
 };
 
-async function uploadCaptureFile(file) {
-  switchRightPane("feed");
-  const form = new FormData();
-  form.append("file", file);
-  form.append("user_prompt", document.getElementById("quick-command-input").value.trim());
-  try {
-    const res = await api("/api/capture/upload", { method: "POST", body: form });
-    showBanner(`Đã phân tích ${file.name}`);
-    renderLatestCaptureHero(res);
-    await loadRecentCaptures();
-  } catch (err) {
-    showBanner(err.message, true);
-  }
-}
-
-function renderLatestCaptureHero(c) {
+function renderLatestCaptureHero(c, autoSaved = false) {
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
-  liveBox.innerHTML = buildCaptureCardHtml(c, true);
+  liveBox.innerHTML = buildCaptureCardHtml(c, true, autoSaved);
 }
 
-function buildCaptureCardHtml(c, isHero = false) {
+function buildCaptureCardHtml(c, isHero = false, autoSaved = false) {
   const a = c.analysis || {};
   const cat = a.category || "unclear";
   let details = "";
@@ -914,13 +1039,16 @@ function buildCaptureCardHtml(c, isHero = false) {
       )
       .join("");
     if (c.status !== "confirmed") {
-      details += `<div class="row-actions"><button class="btn btn-sm btn-primary btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">${svgIcon("check", true)} <span>Lưu vào lịch</span></button></div>`;
+      details += `<div class="row-actions">
+        <button class="btn btn-sm btn-primary btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_schedule')">${svgIcon("check", true)} <span>Lưu vào lịch</span></button>
+        <button class="btn btn-sm btn-secondary btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_note')">${svgIcon("note", true)} <span>Lưu ghi chú</span></button>
+      </div>`;
     }
   } else if (cat === "exercise") {
     details = (a.solution_hints || []).map((h) => `<div class="muted icon-heading">${svgIcon("bulb", true)} <span>${esc(h)}</span></div>`).join("");
   } else if (cat === "note") {
     details = `<div class="muted">${esc(a.summary || "")}</div>`;
-    if (c.status !== "confirmed") {
+    if (c.status !== "confirmed" && !autoSaved) {
       details += `<div class="row-actions"><button class="btn btn-sm btn-success btn-ico" onclick="confirmCaptureAction(${c.id}, 'save_note')">${svgIcon("note", true)} <span>Lưu ghi chú</span></button></div>`;
     }
   } else {
@@ -933,8 +1061,9 @@ function buildCaptureCardHtml(c, isHero = false) {
         <div class="row-actions" style="margin-top:0;">
           <span class="badge badge-${esc(cat)}">${esc(a.category_label || cat)}</span>
           ${a.engine_used ? `<span class="badge badge-info">${esc(a.engine_used)}</span>` : ""}
+          ${autoSaved ? `<span class="badge badge-note">Đã lưu vào Ghi chú</span>` : ""}
         </div>
-        <span class="muted-xs">${c.status === "confirmed" ? "Đã lưu" : esc(c.created_at)}</span>
+        <span class="muted-xs">${c.status === "confirmed" || autoSaved ? "Đã lưu" : esc(c.created_at)}</span>
       </div>
       <strong>${esc(a.headline || "")}</strong>
       ${a.fallback_notice ? `<div class="error-text">${esc(a.fallback_notice)}</div>` : ""}
@@ -947,7 +1076,7 @@ async function loadRecentCaptures() {
   const list = await api("/api/capture/recent?limit=6");
   const container = document.getElementById("capture-results-list");
   if (!list.length) {
-    container.innerHTML = `<div class="empty-state">Chưa có ảnh chụp hay tệp nào. Dùng <strong>Ctrl+Shift+S</strong> hoặc kéo-thả tệp vào thanh nhập bên trên.</div>`;
+    container.innerHTML = `<div class="empty-state">Chưa có phân tích nào. Nhập câu hỏi, nói kế hoạch hoặc nhấn <strong>Ctrl+V</strong> dán ảnh vào thanh trên.</div>`;
     return;
   }
   container.innerHTML = list.map((c) => buildCaptureCardHtml(c, false)).join("");
@@ -1198,6 +1327,7 @@ function setupNotesHandlers() {
 
 /* ==================== BOOTSTRAP ==================== */
 async function loadAllInitialData() {
+  syncDateIfMidnightPassed();
   await loadGoalsContext();
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadQACategories(), loadNotes(), loadGeminiConfig()]);
 }
@@ -1217,11 +1347,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!document.hidden) syncDateIfMidnightPassed();
   });
 
-  // Sync desktop Ctrl+Shift+S captures and local day rollover automatically
   setInterval(() => {
     syncDateIfMidnightPassed();
-    if (document.getElementById("pin-lock-screen").classList.contains("hidden")) {
-      loadRecentCaptures().catch(() => {});
-    }
   }, 6000);
 });

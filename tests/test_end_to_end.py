@@ -358,17 +358,29 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert index_res.status_code == 200
     html = index_res.text
 
-    # Single-screen 3-region layout elements
+    # Simplified single-screen 3-region layout elements
     assert "btn-open-goals" in html
-    assert "btn-quick-capture" in html
     assert "btn-open-settings" in html
+    assert "unified-input-frame" in html
     assert "quick-command-input" in html
     assert "btn-mic-toggle" in html
-    assert "btn-upload-trigger" in html
+    assert "btn-paste-save-image" in html
+    assert "btn-run-qa" in html
     assert "next-action-card" in html
     assert "timeline-list" in html
     assert "capture-results-list" in html
     assert "gemini-api-key" in html
+
+    # Removed redundant Region Capture, Portal, and local file-upload controls
+    assert "btn-quick-capture" not in html
+    assert "btn-upload-trigger" not in html
+    assert "capture-file-input" not in html
+    assert "qa-image-input" not in html
+
+    # Voice input inside Goals modal
+    assert "btn-goal-mic" in html
+    assert "btn-routine-mic" in html
+    assert "btn-free-mic" in html
 
     # Old 5-tab navigation removed
     assert 'class="tabs"' not in html
@@ -376,13 +388,14 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     # Static assets served locally
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
-    assert "btn-run-qa" in html
     assert "qa-categories-list" in html
     assert "/assets/icon.svg" in html
 
-    # Verify local date fix (no UTC toISOString().slice(0, 10) date bug)
+    # Verify local date fix & spoken routine parser
     app_js = client.get("/static/app.js").text
     assert "getLocalDateStr" in app_js
+    assert "parseSpokenRoutine" in app_js
+    assert "processPastedImageToNotes" in app_js
     assert "toISOString().slice(0, 10)" not in app_js
 
     # Verify futuristic icon assets exist and are served
@@ -605,7 +618,7 @@ def test_clean_lucide_svg_icons_and_no_raw_emojis(client_and_ctx):
     js = client.get("/static/app.js").text
 
     assert "btn-daily-summary" in html
-    assert "btn-qa-attach-img" in html
+    assert "btn-paste-save-image" in html
     assert "qa-image-preview" in html
     assert "summary-modal" in html
     assert '<svg class="ico"' in html
@@ -615,6 +628,28 @@ def test_clean_lucide_svg_icons_and_no_raw_emojis(client_and_ctx):
     for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
         assert raw_emoji not in html
         assert raw_emoji not in js
+
+
+def test_pasted_image_analyze_and_save_to_notes_flow(client_and_ctx):
+    client, _ctx, tmp = client_and_ctx
+    img_path = create_mock_capture_image(
+        tmp / "pasted_note.png",
+        [
+            "STUDY SUMMARY NOTES",
+            "Important formula: derivative of sin(x) is cos(x) and integral of cos(x) is sin(x).",
+        ],
+    )
+    with img_path.open("rb") as f:
+        cap = client.post(
+            "/api/capture/upload",
+            files={"file": ("pasted.png", f, "image/png")},
+            data={"user_prompt": "Tóm tắt và lưu ghi chú"},
+        ).json()
+    assert cap["inferred_category"] == "note"
+    save_res = client.post(f"/api/capture/{cap['id']}/confirm", json={"action": "save_note"}).json()
+    assert save_res["ok"] is True
+    notes = client.get("/api/capture/notes").json()
+    assert len(notes) == 1
 
 
 def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
@@ -659,8 +694,11 @@ def test_gemini_404_model_auto_fallback_and_window_icon(client_and_ctx):
     assert test_res.json()["model"] == "gemini-3.5-flash-lite"
     assert store.load()["model"] == "gemini-3.5-flash-lite"
 
-    # 3. Verify main.py configures Windows AppUserModelID and passes icon=icon_arg to pywebview.start
-    main_src = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
-    assert "SetCurrentProcessExplicitAppUserModelID" in main_src
+    # 3. Verify main.py configures Windows AppUserModelID("hoang.local.assistant.v2"), disables region hotkey, and passes icon
+    root_dir = Path(__file__).resolve().parent.parent
+    main_src = (root_dir / "main.py").read_text(encoding="utf-8")
+    assert 'SetCurrentProcessExplicitAppUserModelID("hoang.local.assistant.v2")' in main_src
+    assert "enable_desktop_hotkey=False" in main_src
     assert "webview.start(func=_apply_windows_icon, icon=icon_arg)" in main_src
-    assert (Path(__file__).resolve().parent.parent / "assets" / "icon.ico").exists()
+    assert (root_dir / "assets" / "icon.ico").exists()
+    assert (root_dir / "TroLyLichTrinh.lnk").exists()

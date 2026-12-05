@@ -26,7 +26,7 @@
     </div>
   </div>
 
-  <!-- Goals & Onboarding Modal -->
+  <!-- Goals & Onboarding Modal (with Manual + Voice Input) -->
   <div id="goals-modal" class="overlay hidden">
     <div class="modal-card modal-lg">
       <div class="modal-header">
@@ -35,7 +35,7 @@
             <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
             <span>Mục tiêu hiện tại</span>
           </h3>
-          <p class="muted">Mọi tối ưu khoảng trống & lịch trình chỉ đối chiếu từ cấu hình hiện tại này.</p>
+          <p class="muted">Nhập tay hoặc bấm biểu tượng Mic để nói mục tiêu &amp; lịch cố định bằng tiếng Việt.</p>
         </div>
         <button type="button" class="btn-icon" id="close-goals-modal" aria-label="Đóng">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -47,6 +47,9 @@
           <h4>Mục tiêu ưu tiên</h4>
           <div class="inline-adder">
             <input type="text" id="new-goal-title" placeholder="VD: Ôn thi Giải tích..." />
+            <button type="button" id="btn-goal-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói mục tiêu tiếng Việt">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            </button>
             <select id="new-goal-prio">
               <option value="5">P5</option>
               <option value="4" selected>P4</option>
@@ -63,7 +66,10 @@
         <div class="subcard">
           <h4>Khung giờ cố định</h4>
           <div class="inline-adder">
-            <input type="text" id="new-routine-title" placeholder="VD: Ngủ, Ăn trưa..." />
+            <input type="text" id="new-routine-title" placeholder="VD: Ngủ trưa từ 12h đến 13h..." />
+            <button type="button" id="btn-routine-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói lịch cố định (VD: Tập thể dục từ 17h30 đến 18h30)">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            </button>
             <input type="time" id="new-routine-start" value="12:00" />
             <input type="time" id="new-routine-end" value="13:00" />
             <select id="new-routine-days">
@@ -80,6 +86,9 @@
           <h4>Việc muốn làm khi có thời gian rảnh</h4>
           <div class="inline-adder">
             <input type="text" id="new-free-title" placeholder="VD: Giải 5 bài tập trọng tâm..." />
+            <button type="button" id="btn-free-mic" class="btn btn-secondary btn-sm btn-ico" title="Nói việc muốn làm khi rảnh">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            </button>
             <input type="number" id="new-free-mins" value="30" min="5" max="240" title="Số phút" />
             <select id="new-free-prio">
               <option value="5">P5</option>
@@ -95,8 +104,8 @@
       </div>
 
       <div class="modal-footer">
-        <span id="goals-save-status" class="muted"></span>
-        <button id="btn-save-onboarding" class="btn btn-primary">Lưu & Áp dụng</button>
+        <span id="goals-mic-status" class="muted"></span>
+        <button id="btn-save-onboarding" class="btn btn-primary">Lưu &amp; Áp dụng</button>
       </div>
     </div>
   </div>
@@ -147,7 +156,7 @@
         <div class="section-row">
           <h4 class="icon-heading">
             <svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
-            <span>Gemini API (Đọc ảnh &amp; Tra cứu Google)</span>
+            <span>Gemini API (Đọc ảnh &amp; Google Search)</span>
           </h4>
           <span id="gemini-status-pill" class="pill">OCR cục bộ</span>
         </div>
@@ -228,10 +237,6 @@
           <span>Mục tiêu</span>
           <span id="onboarding-pill" class="pill-warn hidden">!</span>
         </button>
-        <button id="btn-quick-capture" class="btn btn-accent btn-ico">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>
-          <span>Quét vùng (Ctrl+Shift+S)</span>
-        </button>
         <button id="btn-open-settings" class="btn btn-ghost btn-ico">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
           <span>Cài đặt</span>
@@ -239,43 +244,35 @@
       </div>
     </header>
 
-    <!-- 2. Unified Quick Action Bar -->
+    <!-- 2. Simplified Unified Framed Input Bar -->
     <section class="action-bar-wrap">
-      <div class="action-bar" id="drop-zone">
-        <input type="file" id="capture-file-input" accept=".png,.jpg,.jpeg,.bmp,.webp,.html,.htm,.txt,.md,.csv" hidden />
-        <input type="file" id="qa-image-input" accept=".png,.jpg,.jpeg,.bmp,.webp" hidden />
-        <button id="btn-mic-toggle" class="btn-icon-pill" title="Thu âm giọng nói tiếng Việt">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-        </button>
+      <div class="action-bar-framed" id="unified-input-frame">
         <input
           type="text"
           id="quick-command-input"
           class="action-input"
-          placeholder="Nhập kế hoạch, câu hỏi tra cứu (Ctrl+V dán ảnh), hoặc kéo-thả tệp Portal..."
+          placeholder="Nhập kế hoạch, câu hỏi tra cứu Google, hoặc nhấn Ctrl+V dán ảnh..."
           autocomplete="off"
         />
-        <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
-        <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
-        <button id="btn-run-quick-input" class="btn btn-primary btn-ico">
-          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-          <span>Lên lịch</span>
-        </button>
-        <button id="btn-qa-attach-img" class="btn btn-secondary btn-ico" title="Chèn ảnh vào câu hỏi (hoặc Ctrl+V)">
-          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
-          <span>+ Chèn ảnh</span>
-        </button>
-        <button id="btn-run-qa" class="btn btn-accent btn-ico" title="Tra Google/Web và tự phân loại theo bản chất">
-          <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <span>Hỏi nhanh</span>
-        </button>
-        <button id="btn-upload-trigger" class="btn btn-secondary btn-ico" title="Tải ảnh hoặc file HTML/Text từ Portal">
-          <svg class="ico" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-          <span>Portal</span>
-        </button>
+        <div class="action-btn-group">
+          <button id="btn-mic-toggle" class="btn btn-secondary btn-ico" title="Thu âm giọng nói tiếng Việt">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <span>Mic</span>
+          </button>
+          <button id="btn-paste-save-image" class="btn btn-accent btn-ico" title="Phân tích ảnh vừa dán Ctrl+V và lưu vào Kho ghi chú">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+            <span>Chèn ảnh (Lưu thông tin)</span>
+          </button>
+          <button id="btn-run-qa" class="btn btn-primary btn-ico" title="Tra cứu Google Search Grounding & tự phân loại theo bản chất">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Hỏi nhanh</span>
+          </button>
+        </div>
       </div>
-      <!-- Attached Q&A Image Preview Pill -->
+
+      <!-- Attached Clipboard Image Preview Pill (Ctrl+V) -->
       <div id="qa-image-preview" class="qa-image-preview hidden">
-        <img id="qa-preview-thumb" src="" alt="Ảnh đính kèm" />
+        <img id="qa-preview-thumb" src="" alt="Ảnh đã dán Ctrl+V" />
         <span id="qa-preview-name" class="muted-xs"></span>
         <button type="button" id="btn-clear-qa-image" class="btn-icon" title="Gỡ ảnh">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -312,17 +309,20 @@
               <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
             </div>
             <div class="panel-head-right">
-              <div class="legend">
-                <span><i class="dot dot-fixed"></i>Cố định</span>
-                <span><i class="dot dot-deadline"></i>Deadline</span>
-                <span><i class="dot dot-task"></i>Việc</span>
-                <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
-              </div>
+              <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+              <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
               <button id="btn-daily-summary" class="btn btn-secondary btn-sm btn-ico" title="Tổng kết tiến trình và lưu lịch sử cuối ngày">
                 <svg class="ico" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
                 <span>Tổng kết ngày</span>
               </button>
             </div>
+          </div>
+
+          <div class="legend">
+            <span><i class="dot dot-fixed"></i>Cố định</span>
+            <span><i class="dot dot-deadline"></i>Deadline</span>
+            <span><i class="dot dot-task"></i>Việc</span>
+            <span><i class="dot dot-free"></i>Rảnh tối ưu</span>
           </div>
 
           <div id="timeline-list" class="timeline-list"></div>
@@ -369,7 +369,7 @@
             <span id="mic-status" class="muted-xs"></span>
           </div>
 
-          <!-- Pane 1: Assistant Feed (Voice Plan, Quick Q&A live answer/diagnostics & Smart Capture) -->
+          <!-- Pane 1: Assistant Feed (Voice Plan, Quick Q&A Google Grounding & Pasted Image Info) -->
           <div id="pane-feed" class="right-pane active">
             <div id="active-assistant-card" class="assistant-live-box hidden"></div>
             <div class="feed-subhead">
