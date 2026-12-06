@@ -1101,7 +1101,7 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert "type_percentages" in summary["details"]
     assert "time_analytics" in summary["details"]
 
-    # 7. Periodic cleanup preserves SQLite DB & Gemini key, purges >3d temp/log and >1d superseded files
+    # 7. Auto-deletion is strictly disabled: run_periodic_cleanup preserves ALL files, DB, logs, and Gemini key
     import os
     import time
     from core.cleanup import run_periodic_cleanup
@@ -1109,18 +1109,22 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     tmp_cfg = ctx.config
     tmp_cfg.gemini_secret_path.write_text('{"api_key":"KEEP_ME"}', encoding="utf-8")
     old_log = tmp_cfg.db_path.parent / "old_debug.log"
-    old_log.write_text("stale log", encoding="utf-8")
+    old_log.write_text("keep log", encoding="utf-8")
     old_ts = time.time() - (4 * 86400)
     os.utime(old_log, (old_ts, old_ts))
 
     old_bak = tmp_cfg.db_path.parent / "legacy.bak"
-    old_bak.write_text("old backup", encoding="utf-8")
+    old_bak.write_text("keep backup", encoding="utf-8")
     bak_ts = time.time() - (2 * 86400)
     os.utime(old_bak, (bak_ts, bak_ts))
 
     clean_res = run_periodic_cleanup(tmp_cfg, db=ctx.db)
-    assert "old_debug.log" in clean_res["removed_temp_files"]
-    assert "legacy.bak" in clean_res["removed_superseded_files"]
+    assert clean_res["auto_delete_disabled"] is True
+    assert clean_res["removed_temp_files"] == []
+    assert clean_res["removed_superseded_files"] == []
+    assert clean_res["purged_capture_rows"] == 0
+    assert old_log.exists()
+    assert old_bak.exists()
     assert tmp_cfg.db_path.exists()
     assert tmp_cfg.gemini_secret_path.exists()
 
@@ -1896,3 +1900,96 @@ def test_gui_startup_path_executes_without_config_or_icon_errors(tmp_path: Path,
     assert started["window_title"] == "Thư ký của Hoàng"
     assert started["icon"] and started["icon"].endswith("icon.ico")
     assert started["hooked_shown"] is True
+
+
+def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_ruler(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    from datetime import date as _date, timedelta as _td
+
+    today_iso = _date.today().isoformat()
+    tomorrow_iso = (_date.today() + _td(days=1)).isoformat()
+
+    # 1. Seed a recurring fixed routine "Ăn trưa" (12:00 - 13:00 daily)
+    client.post(
+        "/api/goals/onboarding",
+        json={
+            "goals": [{"title": "Ôn tập hệ thống", "priority": 3, "scope": "week"}],
+            "fixed_routines": [
+                {"title": "Ăn trưa", "start_time": "12:00", "end_time": "13:00", "days_of_week": "daily", "category": "meal"}
+            ],
+            "free_time_activities": [],
+            "replace_existing": True,
+        },
+    )
+
+    # 2. Inserting a task at 12:00-12:45 without allow_routine_override returns 409 with can_override=True
+    conflict_resp = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Họp nhóm đột xuất",
+            "target_date": today_iso,
+            "start_time": "12:00",
+            "end_time": "12:45",
+            "item_type": "task",
+            "priority": 3,
+        },
+    )
+    assert conflict_resp.status_code == 409
+    assert conflict_resp.json()["detail"]["can_override"] is True
+
+    # 3. Retrying with allow_routine_override=True inserts task AND shifts today's routine to 12:45-13:45 ONLY
+    ok_resp = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Họp nhóm đột xuất",
+            "target_date": today_iso,
+            "start_time": "12:00",
+            "end_time": "12:45",
+            "item_type": "task",
+            "priority": 3,
+            "allow_routine_override": True,
+        },
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert len(body["shifted_routines"]) == 1
+    assert body["shifted_routines"][0]["new_start"] == "12:45"
+    assert body["shifted_routines"][0]["new_end"] == "13:45"
+
+    # Today's timeline + analytics reflect the shifted routine; tomorrow remains untouched (12:00-13:00)!
+    tl_today = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["timeline"]
+    lunch_today = next(b for b in tl_today if b["title"] == "Ăn trưa")
+    assert lunch_today["start_time"] == "12:45" and lunch_today["end_time"] == "13:45"
+
+    tl_tomorrow = client.get(f"/api/scheduler/timeline?target_date={tomorrow_iso}").json()["timeline"]
+    lunch_tmr = next(b for b in tl_tomorrow if b["title"] == "Ăn trưa")
+    assert lunch_tmr["start_time"] == "12:00" and lunch_tmr["end_time"] == "13:00"
+
+    # 4. Analytics 24h ruler_blocks exposes both task & shifted routine for 2-way drag/edit, plus Ctrl+Z override revert
+    analytics_today = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert any(rb["kind"] == "task" and rb["title"] == "Họp nhóm đột xuất" for rb in analytics_today["ruler_blocks"])
+    assert any(rb["kind"] == "routine" and rb["start_time"] == "12:45" for rb in analytics_today["ruler_blocks"])
+
+    rk = lunch_today["routine_key"]
+    del_ov = client.delete(f"/api/scheduler/routine-override?override_date={today_iso}&routine_key={rk}")
+    assert del_ov.status_code == 200 and del_ov.json()["ok"] is True
+
+    # 5. Rules & Frontend checks: zero auto-delete rule, inline time edit, simplified violet weekly card, flexible modal
+    root_dir = Path(__file__).resolve().parent.parent
+    rules_md = (root_dir / ".agent" / "rules" / "project-rules.md").read_text(encoding="utf-8")
+    server_py = (root_dir / "core" / "server.py").read_text(encoding="utf-8")
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert "LUẬT CỨNG KHÔNG TỰ ĐỘNG XÓA DỮ LIỆU" in rules_md
+    assert "run_periodic_cleanup" not in server_py
+    assert 'id="conflict-confirm-modal"' in index_html
+    assert 'id="conflict-confirm-modal" class="overlay hidden"' in index_html
+    assert 'id="cmd-palette-modal" class="overlay hidden"' in index_html
+    assert "Khung giờ này trùng với lịch cố định. Bạn có muốn thay đổi một phần kế hoạch hôm nay không?" in index_html
+    assert 'id="wg-count"' not in index_html
+    assert "rgba(139, 92, 246, 0.15)" in styles_css
+    assert ".tl-time-btn" in styles_css and ".ruler-block-hit" in styles_css
+    assert "openInlineTimeEdit" in app_js and "saveInlineTimeEdit" in app_js
+    assert "confirmFlexibleRoutineOverride" in app_js and "applyRoutineTimeOverride" in app_js

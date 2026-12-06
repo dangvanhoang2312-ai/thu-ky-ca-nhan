@@ -412,19 +412,17 @@
             <div id="na-actions"></div>
           </div>
 
-          <!-- Weekly Goals Hero Card (Right 50%, synchronized 1:1 with Next Action) -->
+          <!-- Weekly Goals Hero Card (Right 50%, matching Next Action structure in distinct violet tone) -->
           <div class="weekly-goals-card" id="weekly-goals-card">
-            <div class="wg-main">
+            <div class="na-content">
               <div class="na-eyebrow icon-heading">
                 <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
                 <span>MỤC TIÊU TRONG TUẦN</span>
               </div>
-              <h2 id="wg-hero-title">Danh sách mục tiêu tuần</h2>
-              <div id="weekly-goals-card-list" class="wg-list"></div>
-              <div class="na-meta">
-                <span id="wg-count" class="badge badge-info">0 mục tiêu</span>
-              </div>
+              <h2 id="wg-hero-title">Chưa có mục tiêu tuần</h2>
+              <div id="weekly-goals-card-list" class="wg-sublist"></div>
             </div>
+            <div id="wg-actions"></div>
           </div>
         </div>
 
@@ -572,8 +570,30 @@
     </main>
   </div>
 
+  <!-- Flexible Schedule Conflict Confirmation Modal -->
+  <div id="conflict-confirm-modal" class="overlay hidden" role="dialog" aria-label="Xác nhận điều chỉnh lịch cố định">
+    <div class="modal-card conflict-modal-card">
+      <div class="section-row">
+        <strong class="icon-heading" style="color:#fbbf24;">
+          <svg class="ico" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          <span>Trùng khung giờ cố định</span>
+        </strong>
+        <button type="button" id="btn-conflict-close" class="btn-icon" title="Đóng">×</button>
+      </div>
+      <div id="conflict-modal-question" class="conflict-modal-question">
+        Khung giờ này trùng với lịch cố định. Bạn có muốn thay đổi một phần kế hoạch hôm nay không?
+      </div>
+      <div id="conflict-modal-detail" class="muted"></div>
+      <div class="row-actions" style="justify-content:flex-end;">
+        <button type="button" id="btn-conflict-cancel" class="btn btn-ghost btn-sm">Không</button>
+        <button type="button" id="btn-conflict-use-free" class="btn btn-secondary btn-sm hidden">Dùng khung trống</button>
+        <button type="button" id="btn-conflict-allow-override" class="btn btn-primary btn-sm">Có / Đồng ý</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Command Palette Overlay (Ctrl+K) -->
-  <div id="cmd-palette-modal" class="modal-backdrop hidden" role="dialog" aria-label="Bảng lệnh nhanh">
+  <div id="cmd-palette-modal" class="overlay hidden" role="dialog" aria-label="Bảng lệnh nhanh">
     <div class="modal-card cmd-palette-card">
       <div class="cmd-palette-search-row">
         <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>

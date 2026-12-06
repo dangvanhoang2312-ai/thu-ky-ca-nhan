@@ -982,39 +982,22 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
   gap: 14px;
   padding: 15px 18px;
   border-radius: var(--radius);
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(45, 212, 191, 0.06));
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.15), rgba(168, 85, 247, 0.06));
+  border: 1px solid rgba(167, 139, 250, 0.34);
   min-width: 0;
 }
-.wg-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
+.weekly-goals-card .na-eyebrow { color: #c4b5fd; }
 .weekly-goals-card h2 {
-  margin: 4px 0 4px;
+  margin: 4px 0 2px;
   font-size: 1.15rem;
   font-weight: 650;
 }
-.wg-list {
+.wg-sublist {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  max-height: 74px;
+  gap: 2px;
+  max-height: 54px;
   overflow-y: auto;
-}
-.wg-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 0.84rem;
-  font-weight: 550;
-  padding: 4px 8px;
-  background: rgba(11, 15, 23, 0.35);
-  border-radius: 7px;
-  border: 1px solid rgba(56, 189, 248, 0.16);
 }
 .wg-row-title {
   flex: 1;
@@ -1140,6 +1123,58 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
 .tl-title { font-weight: 550; font-size: 0.86rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tl-sub { font-size: 0.72rem; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tl-est-time { color: #7dd3fc; font-weight: 500; display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.tl-time-btn {
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 1px 6px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.tl-time-btn:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.18);
+}
+.tl-inline-time-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tl-inline-time-edit input[type="time"] {
+  padding: 2px 5px;
+  font-size: 0.74rem;
+  width: 92px;
+}
+.ruler-block-hit {
+  position: absolute;
+  left: 44px;
+  right: 4px;
+  border-radius: 3px;
+  z-index: 4;
+  cursor: ns-resize;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.ruler-block-hit:hover {
+  border-color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.08);
+}
+.conflict-modal-card {
+  width: min(460px, 92vw);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.conflict-modal-question {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+}
 .tl-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
 .check-btn {

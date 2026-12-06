@@ -6,10 +6,11 @@
   - Âm thanh micro chỉ xử lý thuần trên **RAM** (`/api/voice/transcribe-ram`), giải phóng bộ nhớ ngay sau khi chuyển văn bản; chỉ lưu văn bản đã bóc tách.
   - Ảnh dán (`Ctrl+V`) xử lý trên RAM / xóa file tạm ngay lập tức sau khi trích xuất nội dung; tuyệt đối không giữ file ảnh gốc lâu dài trên đĩa.
 
-## 2. Bảo vệ dữ liệu & Khóa bảo mật
-- **Tuyệt đối không xóa hoặc làm hỏng:**
+## 2. Bảo vệ dữ liệu & Luật cứng không tự động xóa
+- **LUẬT CỨNG KHÔNG TỰ ĐỘNG XÓA DỮ LIỆU:** Giữ nguyên **100%** dữ liệu người dùng và mọi bản ghi SQLite (`schedule_items`, `goals`, `fixed_routines`, `daily_routine_overrides`, `free_time_activities`, `notes`, `captures`, `qa_categories`, `qa_items`, `daily_knowledge_reviews`, `daily_summaries`, `activity_logs`, `time_checkins`, `daily_morning_logs`).
+- **Tuyệt đối không tự ý xóa bất kỳ thứ gì:** Không chạy cron/startup auto-delete, auto-purge, hay xóa file/bản ghi nào nếu người dùng không trực tiếp bấm xóa hoặc yêu cầu thủ công.
+- **Tuyệt đối không làm hỏng hay thay thế:**
   - Cơ sở dữ liệu SQLite cục bộ: `data/assistant.db`
-  - Kho ghi chú cô đặc (`notes`) và nhật ký tiến trình (`activity_logs`, `daily_summaries`)
   - File cấu hình khóa API: `data/gemini_secret.json`
 - Khi chạy kiểm thử hoặc probe server thực tế, luôn dùng DB tạm qua biến môi trường `LPA_DB_PATH` (ví dụ trong `%TEMP%`) để không chạm vào dữ liệu thật của người dùng.
 

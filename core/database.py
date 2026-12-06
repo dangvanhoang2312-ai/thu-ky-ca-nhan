@@ -183,6 +183,20 @@ CREATE TABLE IF NOT EXISTS daily_knowledge_reviews (
     updated_at TEXT NOT NULL,
     is_locked INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS daily_routine_overrides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    override_date TEXT NOT NULL,
+    routine_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'routine',
+    updated_at TEXT NOT NULL,
+    UNIQUE(override_date, routine_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_routine_overrides_date ON daily_routine_overrides(override_date);
 """
 
 

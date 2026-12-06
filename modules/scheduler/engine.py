@@ -115,12 +115,73 @@ class SchedulerService:
         if self.ctx:
             self.ctx.emit_event("schedule_updated", None)
 
-    def _protected_intervals_for_date(self, target_date: str, exclude_item_id: int | None = None) -> list[tuple[int, int, str]]:
-        """Return fixed routines, fixed classes, and sleep intervals that regular tasks must not overlap."""
+    def _get_routine_overrides(self, target_date: str) -> dict[str, dict[str, Any]]:
+        """Load per-date shifted/edited fixed routine intervals without altering recurring templates."""
+        with self.db.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM daily_routine_overrides WHERE override_date = ?",
+                (target_date,),
+            ).fetchall()
+        return {str(r["routine_key"]): dict(r) for r in rows}
+
+    def save_routine_override(
+        self,
+        override_date: str,
+        routine_key: str,
+        title: str,
+        start_time: str,
+        end_time: str,
+        category: str = "routine",
+    ) -> dict[str, Any]:
+        """Store or update a single-date adjustment to a fixed routine (leaves all other dates untouched)."""
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            prev = conn.execute(
+                "SELECT * FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
+                (override_date, routine_key),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO daily_routine_overrides(override_date, routine_key, title, start_time, end_time, category, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(override_date, routine_key) DO UPDATE SET
+                    title = excluded.title,
+                    start_time = excluded.start_time,
+                    end_time = excluded.end_time,
+                    category = excluded.category,
+                    updated_at = excluded.updated_at
+                """,
+                (override_date, routine_key, title.strip() or "Lịch cố định", start_time, end_time, category, now),
+            )
+            saved = conn.execute(
+                "SELECT * FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
+                (override_date, routine_key),
+            ).fetchone()
+        self._emit_updated()
+        out = dict(saved)
+        out["previous_override"] = dict(prev) if prev else None
+        return out
+
+    def delete_routine_override(self, override_date: str, routine_key: str) -> bool:
+        """Revert a single-date routine adjustment back to the recurring template (used by Ctrl+Z Undo)."""
+        with self.db.session() as conn:
+            cur = conn.execute(
+                "DELETE FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
+                (override_date, routine_key),
+            )
+            changed = cur.rowcount > 0
+        self._emit_updated()
+        return changed
+
+    def _protected_intervals_detailed(
+        self, target_date: str, exclude_item_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return active routine & sleep intervals for target_date (respecting single-date overrides)."""
         target_d = date.fromisoformat(target_date)
         goals_ctx = self._get_goals_context()
         routines = goals_ctx.get("fixed_routines", [])
-        protected: list[tuple[int, int, str]] = []
+        overrides = self._get_routine_overrides(target_date)
+        protected: list[dict[str, Any]] = []
         has_sleep_routine = False
 
         for r in routines:
@@ -129,8 +190,16 @@ class SchedulerService:
             low_t = (r.get("title") or "").lower()
             if "ngủ" in low_t or "sleep" in low_t or r.get("category") == "sleep":
                 has_sleep_routine = True
-            for b in self._expand_routines_for_date(target_d, [r]):
-                protected.append((b["start_min"], b["end_min"], b["title"]))
+            for b in self._expand_routines_for_date(target_d, [r], overrides=overrides):
+                protected.append(
+                    {
+                        "start_min": b["start_min"],
+                        "end_min": b["end_min"],
+                        "title": b["title"],
+                        "routine_key": b["id"],
+                        "category": b.get("category", "routine"),
+                    }
+                )
 
         with self.db.session() as conn:
             morning = conn.execute(
@@ -138,19 +207,82 @@ class SchedulerService:
                 (target_date,),
             ).fetchone()
 
-        if morning and morning["sleep_time"] and morning["wake_time"] and int(morning["sleep_minutes"] or 0) > 0:
+        sleep_ov = overrides.get("sleep-default")
+        if sleep_ov is not None:
+            s_m = time_to_minutes(sleep_ov["start_time"])
+            e_m = time_to_minutes(sleep_ov["end_time"])
+            if e_m > s_m:
+                protected.append(
+                    {
+                        "start_min": s_m,
+                        "end_min": e_m,
+                        "title": sleep_ov["title"],
+                        "routine_key": "sleep-default",
+                        "category": "sleep",
+                    }
+                )
+        elif morning and morning["sleep_time"] and morning["wake_time"] and int(morning["sleep_minutes"] or 0) > 0:
             ms = time_to_minutes(morning["sleep_time"])
             me = time_to_minutes(morning["wake_time"])
             if me > ms:
-                protected.append((ms, me, "Giờ ngủ cố định"))
+                protected.append({"start_min": ms, "end_min": me, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
             elif me < ms:
-                protected.append((0, me, "Giờ ngủ cố định"))
-                protected.append((ms, 1440, "Giờ ngủ cố định"))
+                protected.append({"start_min": 0, "end_min": me, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
+                protected.append({"start_min": ms, "end_min": 1440, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
         elif not has_sleep_routine and morning is None:
             # Default 8-8-8 sleep protection (00:00 - 08:00)
-            protected.append((0, 480, "Giờ ngủ cố định (00:00 – 08:00)"))
+            protected.append({"start_min": 0, "end_min": 480, "title": "Giờ ngủ cố định (00:00 – 08:00)", "routine_key": "sleep-default", "category": "sleep"})
 
         return protected
+
+    def _protected_intervals_for_date(self, target_date: str, exclude_item_id: int | None = None) -> list[tuple[int, int, str]]:
+        """Return fixed routines, fixed classes, and sleep intervals that regular tasks overlap."""
+        return [
+            (p["start_min"], p["end_min"], p["title"])
+            for p in self._protected_intervals_detailed(target_date, exclude_item_id=exclude_item_id)
+        ]
+
+    def _shift_conflicting_routines_for_date(
+        self,
+        target_date: str,
+        task_start_min: int,
+        task_end_min: int,
+    ) -> list[dict[str, Any]]:
+        """Flexibly shift conflicting fixed routine/sleep blocks on target_date immediately after [task_start_min, task_end_min)."""
+        detailed = self._protected_intervals_detailed(target_date)
+        existing_overrides = self._get_routine_overrides(target_date)
+        shifted: list[dict[str, Any]] = []
+        cursor_end = task_end_min
+        for p in sorted(detailed, key=lambda x: (x["start_min"], x["end_min"])):
+            ps, pe = p["start_min"], p["end_min"]
+            if max(task_start_min, ps) < min(cursor_end, pe):
+                dur = max(15, pe - ps)
+                new_rs = min(1440, cursor_end)
+                new_re = min(1440, new_rs + dur)
+                prior_ov = existing_overrides.get(p["routine_key"])
+                self.save_routine_override(
+                    override_date=target_date,
+                    routine_key=p["routine_key"],
+                    title=p["title"],
+                    start_time=minutes_to_time(new_rs),
+                    end_time=minutes_to_time(new_re),
+                    category=p.get("category", "routine"),
+                )
+                shifted.append(
+                    {
+                        "routine_key": p["routine_key"],
+                        "title": p["title"],
+                        "override_date": target_date,
+                        "old_start": minutes_to_time(ps),
+                        "old_end": minutes_to_time(pe),
+                        "new_start": minutes_to_time(new_rs),
+                        "new_end": minutes_to_time(new_re),
+                        "had_prior_override": prior_ov is not None,
+                        "prior_override": prior_ov,
+                    }
+                )
+                cursor_end = max(cursor_end, new_re)
+        return shifted
 
     def suggest_valid_free_slot(self, target_date: str, duration_minutes: int, exclude_item_id: int | None = None) -> dict[str, str] | None:
         """Find the nearest valid non-overlapping free window on target_date."""
@@ -218,8 +350,9 @@ class SchedulerService:
         notes: str = "",
         skip_if_duplicate: bool = True,
         enforce_fixed_conflict: bool = True,
+        allow_routine_override: bool = False,
     ) -> dict[str, Any]:
-        """Insert a schedule item, guarding against duplicates and fixed/sleep overlaps."""
+        """Insert a schedule item, checking duplicates and optionally shifting today's fixed routine if confirmed."""
         now = utc_now_iso()
         if start_time and not end_time:
             end_min = min(1440, time_to_minutes(start_time) + max(5, duration_minutes))
@@ -227,6 +360,7 @@ class SchedulerService:
         elif start_time and end_time:
             duration_minutes = max(5, time_to_minutes(end_time) - time_to_minutes(start_time))
 
+        shifted_routines: list[dict[str, Any]] = []
         if enforce_fixed_conflict and start_time:
             c_info = self.check_fixed_conflict(
                 target_date=target_date,
@@ -236,7 +370,12 @@ class SchedulerService:
                 item_type=item_type,
             )
             if c_info:
-                raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
+                if allow_routine_override:
+                    s_m = time_to_minutes(start_time)
+                    e_m = time_to_minutes(end_time) if end_time else min(1440, s_m + duration_minutes)
+                    shifted_routines = self._shift_conflicting_routines_for_date(target_date, s_m, e_m)
+                else:
+                    raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
         fp = make_fingerprint(title, target_date, start_time)
 
@@ -252,41 +391,67 @@ class SchedulerService:
                     return item
                 raise ValueError(f"Sự kiện '{title}' vào {target_date} {start_time or ''} đã tồn tại.")
 
-            # If a cancelled row previously had this fingerprint, refresh its fingerprint or update it
+            # Reactivate a previously cancelled row in place (never DELETE schedule_items automatically)
             cancelled = conn.execute("SELECT id FROM schedule_items WHERE fingerprint = ?", (fp,)).fetchone()
             if cancelled:
-                conn.execute("DELETE FROM schedule_items WHERE id = ?", (cancelled["id"],))
-
-            cur = conn.execute(
-                """
-                INSERT INTO schedule_items(
-                    title, item_type, target_date, start_time, end_time, duration_minutes,
-                    priority, status, source, goal_id, location, notes, fingerprint, created_at, updated_at
+                conn.execute(
+                    """
+                    UPDATE schedule_items
+                    SET title = ?, item_type = ?, target_date = ?, start_time = ?, end_time = ?,
+                        duration_minutes = ?, priority = ?, status = 'pending', source = ?,
+                        goal_id = ?, location = ?, notes = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        title.strip(),
+                        item_type,
+                        target_date,
+                        start_time,
+                        end_time,
+                        duration_minutes,
+                        priority,
+                        source,
+                        goal_id,
+                        location.strip(),
+                        notes.strip(),
+                        now,
+                        cancelled["id"],
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    title.strip(),
-                    item_type,
-                    target_date,
-                    start_time,
-                    end_time,
-                    duration_minutes,
-                    priority,
-                    source,
-                    goal_id,
-                    location.strip(),
-                    notes.strip(),
-                    fp,
-                    now,
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (cur.lastrowid,)).fetchone()
+                row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (cancelled["id"],)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO schedule_items(
+                        title, item_type, target_date, start_time, end_time, duration_minutes,
+                        priority, status, source, goal_id, location, notes, fingerprint, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        title.strip(),
+                        item_type,
+                        target_date,
+                        start_time,
+                        end_time,
+                        duration_minutes,
+                        priority,
+                        source,
+                        goal_id,
+                        location.strip(),
+                        notes.strip(),
+                        fp,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (cur.lastrowid,)).fetchone()
 
         self._emit_updated()
         result = dict(row)
         result["duplicate_skipped"] = False
+        if shifted_routines:
+            result["shifted_routines"] = shifted_routines
         if self.ctx:
             urg = classify_task_urgency(result["target_date"], result.get("item_type", "task"))
             self.ctx.emit_event(
@@ -379,7 +544,12 @@ class SchedulerService:
             it.update(classify_task_urgency(it["target_date"], it.get("item_type", "task"), reference_date=ref_d))
         return out
 
-    def update_item(self, item_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+    def update_item(
+        self,
+        item_id: int,
+        updates: dict[str, Any],
+        allow_routine_override: bool = False,
+    ) -> dict[str, Any] | None:
         allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
         if not fields:
@@ -393,10 +563,13 @@ class SchedulerService:
                 return None
             existing_d = dict(existing_row)
 
+        shifted_routines: list[dict[str, Any]] = []
         if any(k in fields for k in ("start_time", "end_time", "target_date")):
             eff_date = str(fields.get("target_date") or existing_d["target_date"])
             eff_start = fields.get("start_time", existing_d.get("start_time"))
             eff_end = fields.get("end_time", existing_d.get("end_time"))
+            if eff_start and eff_end and "duration_minutes" not in fields:
+                fields["duration_minutes"] = max(5, time_to_minutes(eff_end) - time_to_minutes(eff_start))
             eff_dur = int(fields.get("duration_minutes") or existing_d.get("duration_minutes") or 60)
             eff_type = str(fields.get("item_type") or existing_d.get("item_type") or "task")
             if eff_start:
@@ -409,7 +582,12 @@ class SchedulerService:
                     exclude_item_id=item_id,
                 )
                 if c_info:
-                    raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
+                    if allow_routine_override:
+                        s_m = time_to_minutes(eff_start)
+                        e_m = time_to_minutes(eff_end) if eff_end else min(1440, s_m + eff_dur)
+                        shifted_routines = self._shift_conflicting_routines_for_date(eff_date, s_m, e_m)
+                    else:
+                        raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
         fields["updated_at"] = utc_now_iso()
         set_clause = ", ".join(f"{k} = ?" for k in fields)
@@ -423,6 +601,8 @@ class SchedulerService:
 
         self._emit_updated()
         res = dict(row)
+        if shifted_routines:
+            res["shifted_routines"] = shifted_routines
         if self.ctx:
             ev_type = "task_completed" if fields.get("status") == "done" else "task_updated"
             urg = classify_task_urgency(res["target_date"], res.get("item_type", "task"))
@@ -444,70 +624,64 @@ class SchedulerService:
         self._emit_updated()
         return changed
 
-    def _expand_routines_for_date(self, target_d: date, routines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _expand_routines_for_date(
+        self,
+        target_d: date,
+        routines: list[dict[str, Any]],
+        overrides: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        ov_map = overrides if overrides is not None else {}
         blocks: list[dict[str, Any]] = []
+
+        def _make_block(
+            block_id: str,
+            r: dict[str, Any],
+            def_start: str,
+            def_end: str,
+        ) -> dict[str, Any] | None:
+            ov = ov_map.get(block_id)
+            st = ov["start_time"] if ov else def_start
+            et = ov["end_time"] if ov else def_end
+            s_m = time_to_minutes(st)
+            e_m = time_to_minutes(et)
+            if e_m <= s_m:
+                return None
+            return {
+                "id": block_id,
+                "routine_id": r["id"],
+                "routine_key": block_id,
+                "title": ov["title"] if ov else r["title"],
+                "start_time": st,
+                "end_time": et,
+                "start_min": s_m,
+                "end_min": e_m,
+                "item_type": "fixed_routine",
+                "color_group": "fixed",
+                "urgency_label": "Hàng ngày",
+                "urgency_level": 0,
+                "priority": 5,
+                "status": "fixed",
+                "category": ov.get("category", r.get("category", "routine")) if ov else r.get("category", "routine"),
+                "is_overridden": ov is not None,
+            }
+
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
                 continue
             s_min = time_to_minutes(r["start_time"])
             e_min = time_to_minutes(r["end_time"])
             if e_min > s_min:
-                blocks.append(
-                    {
-                        "id": f"routine-{r['id']}",
-                        "routine_id": r["id"],
-                        "title": r["title"],
-                        "start_time": r["start_time"],
-                        "end_time": r["end_time"],
-                        "start_min": s_min,
-                        "end_min": e_min,
-                        "item_type": "fixed_routine",
-                        "color_group": "fixed",
-                        "urgency_label": "Hàng ngày",
-                        "urgency_level": 0,
-                        "priority": 5,
-                        "status": "fixed",
-                        "category": r.get("category", "routine"),
-                    }
-                )
+                blk = _make_block(f"routine-{r['id']}", r, r["start_time"], r["end_time"])
+                if blk:
+                    blocks.append(blk)
             elif e_min < s_min:
                 # Overnight routine (e.g., Sleep 23:00 -> 06:30)
-                blocks.append(
-                    {
-                        "id": f"routine-{r['id']}-am",
-                        "routine_id": r["id"],
-                        "title": r["title"],
-                        "start_time": "00:00",
-                        "end_time": r["end_time"],
-                        "start_min": 0,
-                        "end_min": e_min,
-                        "item_type": "fixed_routine",
-                        "color_group": "fixed",
-                        "urgency_label": "Hàng ngày",
-                        "urgency_level": 0,
-                        "priority": 5,
-                        "status": "fixed",
-                        "category": r.get("category", "routine"),
-                    }
-                )
-                blocks.append(
-                    {
-                        "id": f"routine-{r['id']}-pm",
-                        "routine_id": r["id"],
-                        "title": r["title"],
-                        "start_time": r["start_time"],
-                        "end_time": "24:00",
-                        "start_min": s_min,
-                        "end_min": 1440,
-                        "item_type": "fixed_routine",
-                        "color_group": "fixed",
-                        "urgency_label": "Hàng ngày",
-                        "urgency_level": 0,
-                        "priority": 5,
-                        "status": "fixed",
-                        "category": r.get("category", "routine"),
-                    }
-                )
+                blk_am = _make_block(f"routine-{r['id']}-am", r, "00:00", r["end_time"])
+                if blk_am:
+                    blocks.append(blk_am)
+                blk_pm = _make_block(f"routine-{r['id']}-pm", r, r["start_time"], "24:00")
+                if blk_pm:
+                    blocks.append(blk_pm)
         return blocks
 
     @staticmethod
@@ -617,7 +791,33 @@ class SchedulerService:
         target_d = date.fromisoformat(target_date_str)
         goals_ctx = self._get_goals_context()
 
-        routines_blocks = self._expand_routines_for_date(target_d, goals_ctx.get("fixed_routines", []))
+        overrides = self._get_routine_overrides(target_date_str)
+        routines_blocks = self._expand_routines_for_date(target_d, goals_ctx.get("fixed_routines", []), overrides=overrides)
+        sleep_ov = overrides.get("sleep-default")
+        if sleep_ov is not None:
+            s_m = time_to_minutes(sleep_ov["start_time"])
+            e_m = time_to_minutes(sleep_ov["end_time"])
+            if e_m > s_m:
+                routines_blocks.append(
+                    {
+                        "id": "sleep-default",
+                        "routine_id": None,
+                        "routine_key": "sleep-default",
+                        "title": sleep_ov["title"],
+                        "start_time": sleep_ov["start_time"],
+                        "end_time": sleep_ov["end_time"],
+                        "start_min": s_m,
+                        "end_min": e_m,
+                        "item_type": "fixed_routine",
+                        "color_group": "fixed",
+                        "urgency_label": "Hàng ngày",
+                        "urgency_level": 0,
+                        "priority": 5,
+                        "status": "fixed",
+                        "category": "sleep",
+                        "is_overridden": True,
+                    }
+                )
         db_items = self.list_items(target_date=target_date_str, include_done=True)
 
         timed_blocks: list[dict[str, Any]] = list(routines_blocks)

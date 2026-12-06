@@ -222,6 +222,16 @@ erDiagram
         TEXT updated_at
         INTEGER is_locked
     }
+    daily_routine_overrides {
+        INTEGER id PK
+        TEXT override_date
+        TEXT routine_key
+        TEXT title
+        TEXT start_time
+        TEXT end_time
+        TEXT category
+        TEXT updated_at
+    }
 
     goals ||--o{ free_time_activities : "links"
     goals ||--o{ schedule_items : "aligns_with"
@@ -259,14 +269,14 @@ class BaseModule(ABC):
 
 - `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/lock`, `POST /api/auth/disable`: Bảo mật mã PIN cục bộ (`boot_nonce` xoay vòng mỗi lần khởi động app; cấp session qua `HttpOnly` cookie lẫn `X-Session-Token` RAM cho WebView2; ẩn `#app-shell` cho tới khi mở khóa).
 - `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** (`request.body()` -> xóa bộ nhớ ngay sau khi chuyển văn bản, tuyệt đối không lưu file audio xuống ổ cứng), đối chiếu ngày giờ hệ thống hiện tại (sáng/trưa/chiều/tối hôm nay) để tự động xếp đúng 1 đầu việc duy nhất mỗi lượt nói.
-- `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`, `POST/PATCH /api/scheduler/items`: Trả lịch trình thực tế trong ngày sắp xếp tăng dần liên tục từ `00:00` (không chèn gợi ý sáo rỗng *"Dành 45 phút cho mục tiêu..."*); tự động phân loại độ gấp 4 mức theo số ngày còn lại (`Cứ từ từ` > 15d, `Chuẩn bị dần đi` 8–15d, `Sắp tới rồi, sắp tới rồi` 4–7d, `Em nhắc anh` ≤ 3d) và tách riêng 2 nhóm chủ động (`Deadline`, `Hàng ngày`); kiểm tra trùng giờ (`FixedConflictError` / `HTTP 409`) chống đè lên lịch cố định và giờ ngủ kèm gợi ý khung giờ trống.
+- `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`, `POST/PATCH /api/scheduler/items`, `POST/DELETE /api/scheduler/routine-override`: Trả lịch trình thực tế trong ngày sắp xếp tăng dần liên tục từ `00:00`, hỗ trợ click sửa trực tiếp giờ ngay trên thẻ việc (kèm `Ctrl+Z`); tự động phân loại độ gấp 4 mức và 2 nhóm (`Deadline`, `Hàng ngày`); khi trùng khung giờ cố định sẽ mở hộp thoại xác nhận linh hoạt (*"Khung giờ này trùng với lịch cố định. Bạn có muốn thay đổi một phần kế hoạch hôm nay không?"*) — khi đồng ý sẽ chèn trực tiếp việc mới và tự động dịch lịch cố định **riêng ngày hôm nay** nối tiếp ngay sau trong `daily_routine_overrides` (giữ nguyên mẫu mặc định của các ngày khác). Hệ thống tuyệt đối **không tự ý xóa** bất kỳ dữ liệu hay tệp nào (`core/cleanup.py` vô hiệu hóa xóa tự động).
 - `POST/PATCH /api/goals/items`: Lưu danh sách mục tiêu (bao gồm `Mục tiêu trong tuần`).
 - `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`, `POST /api/journal/time-allocation`, `GET /api/journal/analytics-history`: Cập nhật cân đối tự động 24h cho cả 3 nhóm (**Cố định / Ngủ**, **Học tập & Làm việc**, **Sinh hoạt & Rảnh**), đồng bộ thời gian thực lên biểu đồ tròn, `Trục 00:00 – 24:00` và cột `Lịch sử hiệu suất các ngày` (liên kết 2 chiều trực tiếp với tab `Lịch trình`), hỗ trợ `Ctrl + Z` hoàn tác toàn diện.
 - `GET /api/journal/knowledge-review`, `GET /api/journal/knowledge-reviews`, `POST/PATCH/DELETE /api/journal/knowledge-review*`, `POST /api/journal/knowledge-review/restore`: Hỗ trợ Mic RAM (đổ chữ vào ô nhập để kiểm tra chính tả trước khi lưu) + Gemini chắt lọc 3 ý (`Ý cốt lõi`, `Ứng dụng vào đâu`, `Điểm cần xem lại`) lưu SQLite `daily_knowledge_reviews`; cho phép **Sửa** và **Xóa** (kèm `Ctrl+Z` hoàn tác) trong vòng 3 ngày, **tự khóa vĩnh viễn sau 3 ngày** (`is_locked=1`, HTTP `403`).
 - `POST /api/capture/upload` & `POST /api/qa/ask-with-image`: Hỗ trợ dán/gửi **nhiều ảnh (`Ctrl+V` nối tiếp)** qua `files` đồng thời xử lý thuần RAM / xóa tệp tạm tức thì.
 - **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`, bật `user-select: text` cho phép copy-paste, bổ sung Command Palette `Ctrl+K`, bộ đếm Tập trung 25p kèm thanh hairline tiến độ, ước tính giờ xong `Xong ~HH:MM`, nút `Xong → cuối`, status ring & signal bars trên thẻ việc, phím tắt `1`/`2`/`3`/`T`):**
-  1. `Lịch trình` (mặc định): Khung trên cùng cưa đôi 50/50 đồng bộ hoàn toàn giao diện giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần**; bộ chọn lịch & giờ dark-theme với icon đồng hồ/lịch màu trắng sáng, ẩn `--:-- --` trên ô trống, bỏ dropdown chọn loại việc rườm rà; bên dưới chỉ hiện công việc thực tế kèm chấm màu và nhãn tự động.
-  2. `Hiệu suất`: Bên trái là Biểu đồ tròn 24h + bộ chọn số giờ cân đối cho cả 3 nhóm (`Cố định / Ngủ`, `Học tập & Làm việc`, `Sinh hoạt & Rảnh`); ở giữa là `Trục 00:00 – 24:00` (`Học/Làm | Đặt lịch | Ngủ`); bên phải chia đôi 50/50 giữa **Sơ đồ lộ trình Ziczac dạng ô vuông thu gọn (`68×68px` Drag & Drop)** và **Lịch sử hiệu suất các ngày** (click chọn ngày để đồng bộ 2 chiều ngay lập tức với `Lịch trình`).
+  1. `Lịch trình` (mặc định): Khung trên cùng cưa đôi 50/50 đồng bộ kiểu dáng giữa **Việc cần làm ngay bây giờ** (tông xanh dương) và **Mục tiêu trong tuần** (tông tím tối giản, bỏ nhãn đếm lặp thừa); bộ chọn lịch & giờ dark-theme với icon trắng sáng, click trực tiếp khung giờ trên từng thẻ việc để sửa nhanh kèm `Ctrl+Z`.
+  2. `Hiệu suất`: Bên trái là Biểu đồ tròn 24h + bộ chọn số giờ cân đối cho cả 3 nhóm (`Cố định / Ngủ`, `Học tập & Làm việc`, `Sinh hoạt & Rảnh`); ở giữa là `Trục 00:00 – 24:00` hỗ trợ **kéo/chỉnh trực tiếp cả việc thường lẫn lịch cố định trong ngày** đồng bộ 2 chiều tức thì với `Lịch trình`; bên phải chia đôi 50/50 giữa **Sơ đồ lộ trình Ziczac (`68×68px` Drag & Drop)** và **Lịch sử hiệu suất các ngày**.
   3. `Phản hồi AI`: Chia đôi 50/50 giữa **Phản hồi AI** (không lặp lại nguyên văn lời nói thô trên thanh tab/đầu khung, sửa nút `Làm mới`, dán nhiều ảnh inline ngay trong thanh chat) và **Review kiến thức trong ngày** (sửa/xóa + khóa vĩnh viễn sau 3 ngày). Sinh nhật Thư ký lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.

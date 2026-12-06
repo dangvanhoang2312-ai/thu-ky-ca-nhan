@@ -399,6 +399,13 @@ class JournalService:
                     (resolved_date,),
                 ).fetchall()
             )
+            routine_ov_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM daily_routine_overrides WHERE override_date = ?",
+                    (resolved_date,),
+                ).fetchall()
+            )
+        routine_overrides = {str(r["routine_key"]): r for r in routine_ov_rows}
 
         def _fill_range(s_m: int, e_m: int, cat: str) -> None:
             for m in range(max(0, s_m), min(1440, e_m)):
@@ -412,7 +419,26 @@ class JournalService:
             if morning and "work_offset_minutes" in morning.keys() and morning["work_offset_minutes"] is not None
             else 0
         )
-        if morning and morning["sleep_time"] and morning["wake_time"] and (
+        sleep_ov = routine_overrides.get("sleep-default")
+        ruler_blocks: list[dict[str, Any]] = []
+        if sleep_ov is not None:
+            ms = time_to_minutes(sleep_ov["start_time"])
+            me = time_to_minutes(sleep_ov["end_time"])
+            if me > ms:
+                _fill_range(ms, me, "hygiene")
+                ruler_blocks.append(
+                    {
+                        "kind": "routine",
+                        "routine_key": "sleep-default",
+                        "title": sleep_ov["title"],
+                        "start_time": sleep_ov["start_time"],
+                        "end_time": sleep_ov["end_time"],
+                        "start_min": ms,
+                        "end_min": me,
+                        "category": "sleep",
+                    }
+                )
+        elif morning and morning["sleep_time"] and morning["wake_time"] and (
             morning["sleep_time"] != "23:00" or morning["wake_time"] != "07:00"
         ):
             ms = time_to_minutes(morning["sleep_time"])
@@ -431,10 +457,48 @@ class JournalService:
             s_m = time_to_minutes(r["start_time"])
             e_m = time_to_minutes(r["end_time"])
             if e_m > s_m:
-                _fill_range(s_m, e_m, "hygiene")
+                rk = f"routine-{r['id']}"
+                ov = routine_overrides.get(rk)
+                rs_m = time_to_minutes(ov["start_time"]) if ov else s_m
+                re_m = time_to_minutes(ov["end_time"]) if ov else e_m
+                if re_m > rs_m:
+                    _fill_range(rs_m, re_m, "hygiene")
+                    ruler_blocks.append(
+                        {
+                            "kind": "routine",
+                            "routine_key": rk,
+                            "title": ov["title"] if ov else r["title"],
+                            "start_time": ov["start_time"] if ov else r["start_time"],
+                            "end_time": ov["end_time"] if ov else r["end_time"],
+                            "start_min": rs_m,
+                            "end_min": re_m,
+                            "category": r.get("category", "routine"),
+                        }
+                    )
             elif e_m < s_m:
-                _fill_range(0, e_m, "hygiene")
-                _fill_range(s_m, 1440, "hygiene")
+                for rk, def_s, def_e in (
+                    (f"routine-{r['id']}-am", "00:00", r["end_time"]),
+                    (f"routine-{r['id']}-pm", r["start_time"], "24:00"),
+                ):
+                    ov = routine_overrides.get(rk)
+                    st = ov["start_time"] if ov else def_s
+                    et = ov["end_time"] if ov else def_e
+                    rs_m = time_to_minutes(st)
+                    re_m = time_to_minutes(et)
+                    if re_m > rs_m:
+                        _fill_range(rs_m, re_m, "hygiene")
+                        ruler_blocks.append(
+                            {
+                                "kind": "routine",
+                                "routine_key": rk,
+                                "title": ov["title"] if ov else r["title"],
+                                "start_time": st,
+                                "end_time": et,
+                                "start_min": rs_m,
+                                "end_min": re_m,
+                                "category": r.get("category", "routine"),
+                            }
+                        )
 
         # 8-8-8 Work: completed scheduled tasks + quick work check-ins + manual stepper offset
         completed_task_minutes = 0
@@ -446,6 +510,18 @@ class JournalService:
                 s_m = time_to_minutes(it["start_time"])
                 e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
                 _fill_range(s_m, e_m, "free" if it.get("source") == "free_optimized" else "work")
+                ruler_blocks.append(
+                    {
+                        "kind": "task",
+                        "item_id": it["id"],
+                        "title": it["title"],
+                        "start_time": it["start_time"],
+                        "end_time": it.get("end_time") or f"{e_m // 60:02d}:{e_m % 60:02d}",
+                        "start_min": s_m,
+                        "end_min": e_m,
+                        "category": "free" if it.get("source") == "free_optimized" else "work",
+                    }
+                )
 
         quick_work_minutes = 0
         for ck in checkin_rows:
@@ -528,6 +604,7 @@ class JournalService:
                 "leisure_tasks": round(free_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
             },
             "ruler_segments": ruler_segments,
+            "ruler_blocks": sorted(ruler_blocks, key=lambda b: (b["start_min"], b["end_min"])),
         }
 
     def record_event(

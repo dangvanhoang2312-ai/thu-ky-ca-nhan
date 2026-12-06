@@ -69,6 +69,8 @@ const state = {
   quickEditTarget: null,
   lastAnalytics: null,
   rulerEditingItemId: null,
+  rulerEditingRoutine: null,
+  inlineTimeEditId: null,
   customZigzagOrderByDate: {},
   zigzagDragIdx: null,
   pendingConflictRetry: null,
@@ -197,13 +199,67 @@ async function undoLastAction() {
     } else if (rec.kind === "schedule_patch") {
       await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
-        body: JSON.stringify(rec.patch),
+        body: JSON.stringify({ ...rec.patch, allow_routine_override: true }),
       });
+      if (Array.isArray(rec.shifted_routines)) {
+        for (const sr of rec.shifted_routines) {
+          if (sr.had_prior_override && sr.prior_override) {
+            await api("/api/scheduler/routine-override", {
+              method: "POST",
+              body: JSON.stringify({
+                override_date: sr.override_date,
+                routine_key: sr.routine_key,
+                title: sr.prior_override.title,
+                start_time: sr.prior_override.start_time,
+                end_time: sr.prior_override.end_time,
+                category: sr.prior_override.category || "routine",
+              }),
+            });
+          } else {
+            await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(sr.override_date)}&routine_key=${encodeURIComponent(sr.routine_key)}`, {
+              method: "DELETE",
+            });
+          }
+        }
+      }
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "schedule_created") {
       const ids = Array.isArray(rec.ids) ? rec.ids : [rec.id];
       for (const itemId of ids) {
         await api(`/api/scheduler/items/${itemId}`, { method: "DELETE" }).catch(() => {});
+      }
+      if (Array.isArray(rec.shifted_routines)) {
+        for (const sr of rec.shifted_routines) {
+          if (sr.had_prior_override && sr.prior_override) {
+            await api("/api/scheduler/routine-override", {
+              method: "POST",
+              body: JSON.stringify({
+                override_date: sr.override_date,
+                routine_key: sr.routine_key,
+                title: sr.prior_override.title,
+                start_time: sr.prior_override.start_time,
+                end_time: sr.prior_override.end_time,
+                category: sr.prior_override.category || "routine",
+              }),
+            });
+          } else {
+            await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(sr.override_date)}&routine_key=${encodeURIComponent(sr.routine_key)}`, {
+              method: "DELETE",
+            });
+          }
+        }
+      }
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "routine_override") {
+      if (rec.prior_override) {
+        await api("/api/scheduler/routine-override", {
+          method: "POST",
+          body: JSON.stringify(rec.prior_override),
+        });
+      } else {
+        await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(rec.override_date)}&routine_key=${encodeURIComponent(rec.routine_key)}`, {
+          method: "DELETE",
+        });
       }
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "goal_patch") {
@@ -380,13 +436,36 @@ async function api(path, options = {}) {
   return data;
 }
 
+function closeConflictModal() {
+  document.getElementById("conflict-confirm-modal")?.classList.add("hidden");
+  state.pendingConflictRetry = null;
+}
+
 function showConflictWarning(message, suggestedSlot = null, retryConfig = null) {
+  const modal = document.getElementById("conflict-confirm-modal");
+  const detailEl = document.getElementById("conflict-modal-detail");
+  const freeBtn = document.getElementById("btn-conflict-use-free");
+  state.pendingConflictRetry = retryConfig ? { ...retryConfig, suggestedSlot } : null;
+
+  if (modal && retryConfig) {
+    if (detailEl) detailEl.textContent = message || "";
+    if (freeBtn) {
+      if (suggestedSlot?.start_time) {
+        freeBtn.textContent = `Dùng khung trống ${suggestedSlot.start_time}–${suggestedSlot.end_time}`;
+        freeBtn.classList.remove("hidden");
+      } else {
+        freeBtn.classList.add("hidden");
+      }
+    }
+    modal.classList.remove("hidden");
+    return;
+  }
+
   const box = document.getElementById("conflicts-box");
   if (!box) {
     showBanner(message, true);
     return;
   }
-  state.pendingConflictRetry = retryConfig && suggestedSlot ? { ...retryConfig, suggestedSlot } : null;
   const btnHtml = suggestedSlot
     ? ` <button type="button" class="btn btn-secondary btn-sm" onclick="applySuggestedFreeSlot()">Đặt vào khung trống ${esc(suggestedSlot.start_time)}–${esc(suggestedSlot.end_time)}</button>`
     : "";
@@ -394,6 +473,72 @@ function showConflictWarning(message, suggestedSlot = null, retryConfig = null) 
   box.innerHTML = `<span class="icon-heading">${svgIcon("alert", true)} <strong>Trùng khung giờ:</strong></span> ${esc(message)}${btnHtml}`;
   showBanner(message, true);
 }
+
+function clearQuickTaskInputs() {
+  const qtTitle = document.getElementById("qt-title");
+  const qtStartEl = document.getElementById("qt-start");
+  const qtEndEl = document.getElementById("qt-end");
+  if (qtTitle) qtTitle.value = "";
+  if (qtStartEl) {
+    qtStartEl.value = "";
+    syncCleanTimeInput(qtStartEl);
+  }
+  if (qtEndEl) {
+    qtEndEl.value = "";
+    syncCleanTimeInput(qtEndEl);
+  }
+}
+
+window.confirmFlexibleRoutineOverride = async () => {
+  const ctx = state.pendingConflictRetry;
+  if (!ctx) return closeConflictModal();
+  try {
+    let res;
+    if (ctx.method === "PATCH" && ctx.itemId) {
+      res = await api(`/api/scheduler/items/${ctx.itemId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...ctx.payload, allow_routine_override: true }),
+      });
+      if (ctx.undoPrev) {
+        pushUndoRecord({
+          kind: "schedule_patch",
+          id: ctx.itemId,
+          patch: ctx.undoPrev,
+          shifted_routines: res?.shifted_routines || [],
+          label: `Chèn & dời lịch cố định "${res?.title || ""}"`,
+        });
+      }
+    } else {
+      res = await api("/api/scheduler/items", {
+        method: "POST",
+        body: JSON.stringify({ ...ctx.payload, allow_routine_override: true }),
+      });
+      if (res?.id) {
+        pushUndoRecord({
+          kind: "schedule_created",
+          id: res.id,
+          shifted_routines: res?.shifted_routines || [],
+          label: `Chèn & dời lịch cố định "${res.title || ""}"`,
+        });
+      }
+    }
+    if (ctx.clearQuickAdd) clearQuickTaskInputs();
+    state.inlineTimeEditId = null;
+    state.rulerEditingItemId = null;
+    document.getElementById("ruler-editor-box")?.classList.add("hidden");
+    document.getElementById("conflicts-box")?.classList.add("hidden");
+    closeConflictModal();
+    await reloadCurrentScheduleScope();
+    const shiftedCount = (res?.shifted_routines || []).length;
+    showBanner(
+      shiftedCount
+        ? `Đã chèn việc mới & tự dịch ${shiftedCount} lịch cố định hôm nay nối tiếp ngay sau!`
+        : "Đã lưu vào lịch hôm nay!"
+    );
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
 
 window.applySuggestedFreeSlot = async () => {
   const ctx = state.pendingConflictRetry;
@@ -413,7 +558,9 @@ window.applySuggestedFreeSlot = async () => {
       });
       if (res?.id) pushUndoRecord({ kind: "schedule_created", id: res.id, label: res.title });
     }
-    state.pendingConflictRetry = null;
+    if (ctx.clearQuickAdd) clearQuickTaskInputs();
+    state.inlineTimeEditId = null;
+    closeConflictModal();
     document.getElementById("conflicts-box")?.classList.add("hidden");
     await reloadCurrentScheduleScope();
     showBanner(`Đã xếp vào khung trống ${s.start_time}–${s.end_time}!`);
@@ -688,27 +835,21 @@ async function loadGoalsContext() {
 function renderWeeklyGoalsCard() {
   const listEl = document.getElementById("weekly-goals-card-list");
   const titleEl = document.getElementById("wg-hero-title");
-  const countEl = document.getElementById("wg-count");
   if (!listEl) return;
   const weekGoals = state.goalsByScope?.week || [];
-  if (countEl) countEl.textContent = `${weekGoals.length} mục tiêu`;
   if (!weekGoals.length) {
     if (titleEl) titleEl.textContent = "Chưa có mục tiêu tuần";
-    listEl.innerHTML = `<div class="muted">Thêm mục tiêu tuần trong mục "Mục tiêu" hoặc tab "Tuần này".</div>`;
+    listEl.innerHTML = `<p class="muted">Thêm trong nút Mục tiêu hoặc tab Tuần này.</p>`;
     return;
   }
   if (titleEl) {
     titleEl.textContent = weekGoals[0].title;
+    titleEl.dataset.ctxType = "goal";
+    titleEl.dataset.ctxId = String(weekGoals[0].id);
   }
-  listEl.innerHTML = weekGoals
-    .map((g) => {
-      const est = Number(g.est_minutes || 60);
-      return `
-        <div class="wg-row" data-ctx-type="goal" data-ctx-id="${g.id}" title="${esc(g.title)}">
-          <span class="wg-row-title">${esc(g.title)}</span>
-          <span class="badge badge-info">${est}p</span>
-        </div>`;
-    })
+  const rest = weekGoals.slice(1);
+  listEl.innerHTML = rest
+    .map((g) => `<div class="muted" data-ctx-type="goal" data-ctx-id="${g.id}">• ${esc(g.title)}</div>`)
     .join("");
 }
 
@@ -1286,14 +1427,23 @@ function renderTimeAnalytics(data) {
       .join("");
   }
 
-  // 24h ruler (00:00 - 24:00) with 30-min ticks + live minute callout
+  // 24h ruler (00:00 - 24:00) with clickable/draggable 2-way task & routine blocks
   const ruler = document.getElementById("day-ruler-track");
   if (ruler) {
+    state.lastRulerBlocks = data.ruler_blocks || [];
     const segsHtml = (data.ruler_segments || [])
       .map((seg) => {
         const topPct = (seg.start_min / 1440) * 100;
         const hPct = Math.max(0.6, ((seg.end_min - seg.start_min) / 1440) * 100);
         return `<div class="ruler-seg cat-${esc(seg.category)}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;"></div>`;
+      })
+      .join("");
+
+    const hitsHtml = (data.ruler_blocks || [])
+      .map((blk, idx) => {
+        const topPct = (blk.start_min / 1440) * 100;
+        const hPct = Math.max(1.8, ((blk.end_min - blk.start_min) / 1440) * 100);
+        return `<div class="ruler-block-hit" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Click sửa hoặc kéo dời giờ"></div>`;
       })
       .join("");
 
@@ -1313,7 +1463,7 @@ function renderTimeAnalytics(data) {
         <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
       </div>
     `;
-    ruler.innerHTML = segsHtml + ticksHtml + nowBoxHtml;
+    ruler.innerHTML = segsHtml + ticksHtml + hitsHtml + nowBoxHtml;
   }
 }
 
@@ -1427,6 +1577,9 @@ function setupInteractiveRuler() {
   if (!ruler || !editorBox) return;
 
   let dragging = false;
+  let dragMode = "range"; // "range" | "move"
+  let dragBlock = null;
+  let dragOffsetMin = 0;
   let startMin = 0;
   let endMin = 0;
 
@@ -1447,6 +1600,15 @@ function setupInteractiveRuler() {
       prev.className = "ruler-drag-preview";
       ruler.appendChild(prev);
     }
+    if (dragMode === "move" && dragBlock) {
+      const dur = Math.max(30, dragBlock.end_min - dragBlock.start_min);
+      const ns = Math.max(0, Math.min(1440 - dur, endMin - dragOffsetMin));
+      const ne = Math.min(1440, ns + dur);
+      prev.style.top = `${(ns / 1440) * 100}%`;
+      prev.style.height = `${Math.max(2.2, ((ne - ns) / 1440) * 100)}%`;
+      prev.textContent = `${minToHHMM(ns)} – ${ne >= 1440 ? "24:00" : minToHHMM(ne)}`;
+      return;
+    }
     const lo = Math.min(startMin, endMin);
     const hi = Math.max(lo + 30, Math.max(startMin, endMin));
     prev.style.top = `${(lo / 1440) * 100}%`;
@@ -1454,13 +1616,26 @@ function setupInteractiveRuler() {
     prev.textContent = `${minToHHMM(lo)} – ${hi >= 1440 ? "23:59" : minToHHMM(hi)}`;
   };
 
-  const openEditor = (lo, hi) => {
+  const openEditor = (lo, hi, clickedBlock = null) => {
     const loClamped = Math.max(0, Math.min(1410, lo));
     const hiClamped = Math.max(loClamped + 30, Math.min(1439, hi >= 1440 ? 1439 : hi));
-    // Check if user clicked on an existing timed task to edit it directly
-    const existing = Object.values(state.scheduleById || {}).find(
-      (it) => it.start_time && it.start_min <= lo && lo < (it.end_min || it.start_min + 60)
-    );
+    state.rulerEditingItemId = null;
+    state.rulerEditingRoutine = null;
+
+    if (clickedBlock?.kind === "routine" && clickedBlock.routine_key) {
+      state.rulerEditingRoutine = { ...clickedBlock };
+      document.getElementById("ruler-edit-start").value = clickedBlock.start_time;
+      document.getElementById("ruler-edit-end").value = clickedBlock.end_time === "24:00" ? "23:59" : clickedBlock.end_time;
+      document.getElementById("ruler-edit-title").value = clickedBlock.title || "";
+      editorBox.classList.remove("hidden");
+      return;
+    }
+
+    const existing = clickedBlock?.item_id
+      ? (state.scheduleById[clickedBlock.item_id] || clickedBlock)
+      : Object.values(state.scheduleById || {}).find(
+          (it) => it.start_time && it.start_min <= lo && lo < (it.end_min || it.start_min + 60)
+        );
     state.rulerEditingItemId = existing ? (existing.item_id || existing.id) : null;
     document.getElementById("ruler-edit-start").value = existing ? existing.start_time : minToHHMM(loClamped);
     document.getElementById("ruler-edit-end").value = existing ? (existing.end_time || minToHHMM(hiClamped)) : minToHHMM(hiClamped);
@@ -1468,11 +1643,51 @@ function setupInteractiveRuler() {
     editorBox.classList.remove("hidden");
   };
 
+  const applyRoutineTimeOverride = async (routineBlk, startVal, endVal, titleVal) => {
+    const targetDate = state.selectedDate || getLocalDateStr();
+    const res = await api("/api/scheduler/routine-override", {
+      method: "POST",
+      body: JSON.stringify({
+        override_date: targetDate,
+        routine_key: routineBlk.routine_key,
+        title: titleVal || routineBlk.title,
+        start_time: startVal,
+        end_time: endVal,
+        category: routineBlk.category || "routine",
+      }),
+    });
+    pushUndoRecord({
+      kind: "routine_override",
+      override_date: targetDate,
+      routine_key: routineBlk.routine_key,
+      prior_override: res?.previous_override || null,
+      label: `Dời "${titleVal || routineBlk.title}" (${startVal}–${endVal})`,
+    });
+    editorBox.classList.add("hidden");
+    state.rulerEditingRoutine = null;
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã điều chỉnh lịch cố định ngày ${formatDayMonth(targetDate)}: ${startVal}–${endVal} (Ctrl+Z để hoàn tác)`);
+  };
+
   ruler.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
+    const hitEl = e.target.closest?.(".ruler-block-hit");
     dragging = true;
     startMin = snapFromY(e.clientY);
     endMin = startMin;
+    if (hitEl) {
+      const idx = Number(hitEl.dataset.ridx);
+      const blk = (state.lastRulerBlocks || [])[idx];
+      if (blk) {
+        dragMode = "move";
+        dragBlock = blk;
+        dragOffsetMin = Math.max(0, startMin - blk.start_min);
+        updatePreview();
+        return;
+      }
+    }
+    dragMode = "range";
+    dragBlock = null;
     updatePreview();
   });
 
@@ -1482,10 +1697,46 @@ function setupInteractiveRuler() {
     updatePreview();
   });
 
-  window.addEventListener("mouseup", () => {
+  window.addEventListener("mouseup", async () => {
     if (!dragging) return;
     dragging = false;
+    const modeUsed = dragMode;
+    const blkUsed = dragBlock;
     updatePreview();
+
+    if (modeUsed === "move" && blkUsed) {
+      const movedDelta = endMin - startMin;
+      if (Math.abs(movedDelta) >= 30) {
+        const dur = Math.max(30, blkUsed.end_min - blkUsed.start_min);
+        const ns = Math.max(0, Math.min(1440 - dur, endMin - dragOffsetMin));
+        const ne = Math.min(1440, ns + dur);
+        const newStart = minToHHMM(ns);
+        const newEnd = ne >= 1440 ? "23:59" : minToHHMM(ne);
+        if (blkUsed.kind === "routine" && blkUsed.routine_key) {
+          await applyRoutineTimeOverride(blkUsed, newStart, newEnd, blkUsed.title);
+        } else if (blkUsed.item_id) {
+          const prev = state.scheduleById[blkUsed.item_id] || blkUsed;
+          const undoPrev = { start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || dur };
+          const patch = { start_time: newStart, end_time: newEnd, duration_minutes: dur };
+          try {
+            await api(`/api/scheduler/items/${blkUsed.item_id}`, { method: "PATCH", body: JSON.stringify(patch) });
+            pushUndoRecord({ kind: "schedule_patch", id: blkUsed.item_id, patch: undoPrev, label: `Kéo giờ "${blkUsed.title}"` });
+            await reloadCurrentScheduleScope();
+            showBanner(`Đã dời "${blkUsed.title}" sang ${newStart}–${newEnd} (Ctrl+Z để hoàn tác)`);
+          } catch (err) {
+            if (err.status === 409 && err.conflictDetail) {
+              showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "PATCH", itemId: blkUsed.item_id, payload: patch, undoPrev });
+            } else {
+              showBanner(err.message, true);
+            }
+          }
+        }
+        return;
+      }
+      openEditor(blkUsed.start_min, blkUsed.end_min, blkUsed);
+      return;
+    }
+
     const lo = Math.min(startMin, endMin);
     const hi = Math.max(startMin, endMin);
     if (hi - lo < 30) {
@@ -1498,6 +1749,7 @@ function setupInteractiveRuler() {
   document.getElementById("btn-ruler-close")?.addEventListener("click", () => {
     editorBox.classList.add("hidden");
     state.rulerEditingItemId = null;
+    state.rulerEditingRoutine = null;
   });
 
   const saveRulerSchedule = async (markDone) => {
@@ -1509,30 +1761,45 @@ function setupInteractiveRuler() {
     const dur = eMin > sMin ? eMin - sMin : Math.max(30, 1440 - sMin + eMin);
     const targetDate = state.selectedDate || getLocalDateStr();
     try {
+      if (state.rulerEditingRoutine) {
+        await applyRoutineTimeOverride(state.rulerEditingRoutine, startVal, endVal, titleVal);
+        return;
+      }
       if (state.rulerEditingItemId && state.scheduleById[state.rulerEditingItemId]) {
         const prev = { ...state.scheduleById[state.rulerEditingItemId] };
+        const undoPrev = { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || 60, status: prev.status };
         const patch = { title: titleVal, start_time: startVal, end_time: endVal, duration_minutes: dur };
         if (markDone) patch.status = "done";
-        await api(`/api/scheduler/items/${state.rulerEditingItemId}`, { method: "PATCH", body: JSON.stringify(patch) });
-        pushUndoRecord({
-          kind: "schedule_patch",
-          id: state.rulerEditingItemId,
-          patch: { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || 60, status: prev.status },
-          label: `Sửa trục "${titleVal}"`,
-        });
+        try {
+          await api(`/api/scheduler/items/${state.rulerEditingItemId}`, { method: "PATCH", body: JSON.stringify(patch) });
+          pushUndoRecord({ kind: "schedule_patch", id: state.rulerEditingItemId, patch: undoPrev, label: `Sửa trục "${titleVal}"` });
+        } catch (err) {
+          if (err.status === 409 && err.conflictDetail) {
+            showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "PATCH", itemId: state.rulerEditingItemId, payload: patch, undoPrev });
+            return;
+          }
+          throw err;
+        }
       } else {
-        const created = await api("/api/scheduler/items", {
-          method: "POST",
-          body: JSON.stringify({
-            title: titleVal,
-            target_date: targetDate,
-            start_time: startVal,
-            end_time: endVal,
-            duration_minutes: dur,
-            item_type: "task",
-            priority: 3,
-          }),
-        });
+        const payload = {
+          title: titleVal,
+          target_date: targetDate,
+          start_time: startVal,
+          end_time: endVal,
+          duration_minutes: dur,
+          item_type: "task",
+          priority: 3,
+        };
+        let created;
+        try {
+          created = await api("/api/scheduler/items", { method: "POST", body: JSON.stringify(payload) });
+        } catch (err) {
+          if (err.status === 409 && err.conflictDetail) {
+            showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "POST", payload });
+            return;
+          }
+          throw err;
+        }
         if (markDone && created?.id) {
           await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
         }
@@ -2060,9 +2327,22 @@ function renderTimeline(blocks) {
       const isItem = Boolean(b.item_id);
       const isNowActive = isToday && !isDone && curWallMin >= (Number(b.start_min) || 0) && curWallMin < (Number(b.end_min) || 0);
       const urg = classifyUrgency(state.selectedDate, b.item_type);
+      const isInlineEdit = isItem && state.inlineTimeEditId === b.item_id;
+
+      const timeNode = isItem
+        ? (isInlineEdit
+            ? `<div class="tl-inline-time-edit" onclick="event.stopPropagation()">
+                 <input type="time" id="tl-edit-start-${b.item_id}" value="${esc(b.start_time || "09:00")}" />
+                 <span>–</span>
+                 <input type="time" id="tl-edit-end-${b.item_id}" value="${esc(b.end_time || "10:00")}" />
+                 <button type="button" class="btn btn-primary btn-sm" onclick="saveInlineTimeEdit(${b.item_id})">Lưu</button>
+                 <button type="button" class="btn btn-ghost btn-sm" onclick="cancelInlineTimeEdit()">Hủy</button>
+               </div>`
+            : `<button type="button" class="tl-est-time tl-time-btn" onclick="openInlineTimeEdit(${b.item_id}, event)" title="Click để sửa nhanh khung giờ">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</button>`)
+        : `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`;
 
       const subParts = [
-        `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`,
+        timeNode,
         `<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span>`,
       ];
 
@@ -2091,6 +2371,56 @@ function renderTimeline(blocks) {
     })
     .join("");
 }
+
+window.openInlineTimeEdit = (itemId, e) => {
+  e?.stopPropagation();
+  state.inlineTimeEditId = itemId;
+  renderTimeline(state.lastTimelineBlocks || []);
+  setTimeout(() => document.getElementById(`tl-edit-start-${itemId}`)?.focus(), 20);
+};
+
+window.cancelInlineTimeEdit = () => {
+  state.inlineTimeEditId = null;
+  renderTimeline(state.lastTimelineBlocks || []);
+};
+
+window.saveInlineTimeEdit = async (itemId) => {
+  const sEl = document.getElementById(`tl-edit-start-${itemId}`);
+  const eEl = document.getElementById(`tl-edit-end-${itemId}`);
+  if (!sEl || !eEl) return;
+  const startVal = sEl.value || "09:00";
+  const endVal = eEl.value || "10:00";
+  const sMin = hhmmToMin(startVal);
+  const eMin = hhmmToMin(endVal);
+  const dur = eMin > sMin ? eMin - sMin : Math.max(15, 1440 - sMin + eMin);
+
+  const prev = state.scheduleById[itemId];
+  const undoPrev = prev
+    ? { start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || 60 }
+    : null;
+  const patch = { start_time: startVal, end_time: endVal, duration_minutes: dur, target_date: state.selectedDate };
+
+  try {
+    await api(`/api/scheduler/items/${itemId}`, { method: "PATCH", body: JSON.stringify(patch) });
+    if (undoPrev) {
+      pushUndoRecord({ kind: "schedule_patch", id: itemId, patch: undoPrev, label: `Sửa giờ "${prev.title || ""}"` });
+    }
+    state.inlineTimeEditId = null;
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã cập nhật giờ: ${startVal} – ${endVal} (Ctrl+Z để hoàn tác)`);
+  } catch (err) {
+    if (err.status === 409 && err.conflictDetail) {
+      showConflictWarning(err.message, err.conflictDetail.suggested_slot, {
+        method: "PATCH",
+        itemId,
+        payload: patch,
+        undoPrev,
+      });
+    } else {
+      showBanner(err.message, true);
+    }
+  }
+};
 
 function renderUntimed(items) {
   const sec = document.getElementById("untimed-section");
@@ -2346,7 +2676,7 @@ function setupTimelineHandlers() {
       });
     } catch (err) {
       if (err.status === 409 && err.conflictDetail) {
-        showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "POST", payload });
+        showConflictWarning(err.message, err.conflictDetail.suggested_slot, { method: "POST", payload, clearQuickAdd: true });
         return;
       }
       showBanner(err.message, true);
@@ -2355,17 +2685,7 @@ function setupTimelineHandlers() {
     if (saved?.id) {
       pushUndoRecord({ kind: "schedule_created", id: saved.id, label: title });
     }
-    document.getElementById("qt-title").value = "";
-    const qtStartEl = document.getElementById("qt-start");
-    const qtEndEl = document.getElementById("qt-end");
-    if (qtStartEl) {
-      qtStartEl.value = "";
-      syncCleanTimeInput(qtStartEl);
-    }
-    if (qtEndEl) {
-      qtEndEl.value = "";
-      syncCleanTimeInput(qtEndEl);
-    }
+    clearQuickTaskInputs();
     await loadTimeline();
     if (!qtStart || !qtEnd) {
       const q = !qtStart && !qtEnd
@@ -3009,7 +3329,15 @@ function setupQuickActionBar() {
           const bc = applyRes.blocked_conflicts[0];
           showConflictWarning(bc.message, bc.suggested_slot, {
             method: "POST",
-            payload: { title: bc.title, target_date: bc.target_date, item_type: bc.item_type, priority: bc.priority, duration_minutes: bc.duration_minutes },
+            payload: {
+              title: bc.title,
+              target_date: bc.target_date,
+              start_time: bc.start_time,
+              end_time: bc.end_time,
+              item_type: bc.item_type,
+              priority: bc.priority,
+              duration_minutes: bc.duration_minutes,
+            },
           });
         } else {
           showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
@@ -4075,6 +4403,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupRightClickContextMenu();
   setupPhase2Enhancements();
 
+  document.getElementById("btn-conflict-allow-override")?.addEventListener("click", window.confirmFlexibleRoutineOverride);
+  document.getElementById("btn-conflict-use-free")?.addEventListener("click", window.applySuggestedFreeSlot);
+  document.getElementById("btn-conflict-cancel")?.addEventListener("click", closeConflictModal);
+  document.getElementById("btn-conflict-close")?.addEventListener("click", closeConflictModal);
+  const conflictBackdrop = document.getElementById("conflict-confirm-modal");
+  conflictBackdrop?.addEventListener("click", (e) => {
+    if (e.target === conflictBackdrop) closeConflictModal();
+  });
+
   document.getElementById("btn-confirm-delete-yes").addEventListener("click", async () => {
     const fn = state.pendingDeleteFn;
     closeDeletePopover();
@@ -4100,6 +4437,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeContextMenu();
       closeQuickEditModal();
       closeCommandPalette();
+      closeConflictModal();
       document.getElementById("custom-cal-popover")?.classList.add("hidden");
       return;
     }

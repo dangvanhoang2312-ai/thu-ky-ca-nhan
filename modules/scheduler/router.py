@@ -22,6 +22,7 @@ class ScheduleCreatePayload(BaseModel):
     goal_id: int | None = None
     location: str = ""
     notes: str = ""
+    allow_routine_override: bool = False
 
 
 class ScheduleUpdatePayload(BaseModel):
@@ -36,6 +37,16 @@ class ScheduleUpdatePayload(BaseModel):
     location: str | None = None
     notes: str | None = None
     goal_id: int | None = None
+    allow_routine_override: bool = False
+
+
+class RoutineOverridePayload(BaseModel):
+    override_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    routine_key: str = Field(..., min_length=1, max_length=64)
+    title: str = Field(..., min_length=1, max_length=160)
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    end_time: str = Field(..., pattern=r"^(?:[01]\d:\d{2}|2[0-3]:\d{2}|24:00)$")
+    category: str = "routine"
 
 
 def create_scheduler_router(service: SchedulerService) -> APIRouter:
@@ -59,25 +70,40 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
     @router.post("/items")
     def create_item(payload: ScheduleCreatePayload) -> dict[str, Any]:
         try:
-            return service.add_item(**payload.model_dump(), skip_if_duplicate=False)
+            data = payload.model_dump()
+            allow_override = bool(data.pop("allow_routine_override", False))
+            return service.add_item(**data, skip_if_duplicate=False, allow_routine_override=allow_override)
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
-                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot},
+                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot, "can_override": True},
             ) from exc
 
     @router.patch("/items/{item_id}")
     def update_item(item_id: int, payload: ScheduleUpdatePayload) -> dict[str, Any]:
         try:
-            updated = service.update_item(item_id, payload.model_dump(exclude_none=True))
+            data = payload.model_dump(exclude_none=True)
+            allow_override = bool(data.pop("allow_routine_override", False))
+            updated = service.update_item(item_id, data, allow_routine_override=allow_override)
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
-                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot},
+                detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot, "can_override": True},
             ) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Không tìm thấy mục lịch trình.")
         return updated
+
+    @router.post("/routine-override")
+    def upsert_routine_override(payload: RoutineOverridePayload) -> dict[str, Any]:
+        return service.save_routine_override(**payload.model_dump())
+
+    @router.delete("/routine-override")
+    def remove_routine_override(
+        override_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        routine_key: str = Query(..., min_length=1, max_length=64),
+    ) -> dict[str, Any]:
+        return {"ok": service.delete_routine_override(override_date=override_date, routine_key=routine_key)}
 
     @router.delete("/items/{item_id}")
     def delete_item(item_id: int) -> dict[str, Any]:
