@@ -233,6 +233,21 @@ class SchedulerService:
             # Default 8-8-8 sleep protection (00:00 - 08:00)
             protected.append({"start_min": 0, "end_min": 480, "title": "Giờ ngủ cố định (00:00 – 08:00)", "routine_key": "sleep-default", "category": "sleep"})
 
+        for split_rk, split_ov in sorted(overrides.items()):
+            if split_rk.startswith("sleep-default::"):
+                sm = time_to_minutes(split_ov["start_time"])
+                em = time_to_minutes(split_ov["end_time"])
+                if em > sm:
+                    protected.append(
+                        {
+                            "start_min": sm,
+                            "end_min": em,
+                            "title": split_ov["title"],
+                            "routine_key": split_rk,
+                            "category": split_ov.get("category", "sleep"),
+                        }
+                    )
+
         return protected
 
     def _protected_intervals_for_date(self, target_date: str, exclude_item_id: int | None = None) -> list[tuple[int, int, str]]:
@@ -242,47 +257,129 @@ class SchedulerService:
             for p in self._protected_intervals_detailed(target_date, exclude_item_id=exclude_item_id)
         ]
 
+    @staticmethod
+    def _next_split_override_key(base_key: str, existing: dict[str, dict[str, Any]]) -> str:
+        root = base_key.split("::", 1)[0]
+        candidate = f"{root}::tail"
+        if candidate not in existing:
+            return candidate
+        idx = 2
+        while f"{root}::tail{idx}" in existing:
+            idx += 1
+        return f"{root}::tail{idx}"
+
+    def _carve_conflicting_routines_for_date(
+        self,
+        target_date: str,
+        task_start_min: int,
+        task_end_min: int,
+    ) -> list[dict[str, Any]]:
+        """Automatically carve ONLY the overlapping slice out of any fixed routine/sleep on target_date."""
+        detailed = self._protected_intervals_detailed(target_date)
+        existing_overrides = self._get_routine_overrides(target_date)
+        carved: list[dict[str, Any]] = []
+        ts = max(0, min(1440, int(task_start_min)))
+        te = max(0, min(1440, int(task_end_min)))
+        if te <= ts:
+            return carved
+
+        for p in sorted(detailed, key=lambda x: (x["start_min"], x["end_min"])):
+            ps, pe = p["start_min"], p["end_min"]
+            if max(ts, ps) >= min(te, pe):
+                continue
+
+            rk = p["routine_key"]
+            prior_ov = existing_overrides.get(rk)
+            remainders: list[tuple[int, int]] = []
+            if ps < ts:
+                remainders.append((ps, ts))
+            if te < pe:
+                remainders.append((te, pe))
+
+            if not remainders:
+                saved_empty = self.save_routine_override(
+                    override_date=target_date,
+                    routine_key=rk,
+                    title=p["title"],
+                    start_time="00:00",
+                    end_time="00:00",
+                    category=p.get("category", "routine"),
+                )
+                existing_overrides[rk] = saved_empty
+                carved.append(
+                    {
+                        "routine_key": rk,
+                        "title": p["title"],
+                        "override_date": target_date,
+                        "old_start": minutes_to_time(ps),
+                        "old_end": minutes_to_time(pe),
+                        "new_start": "00:00",
+                        "new_end": "00:00",
+                        "had_prior_override": prior_ov is not None,
+                        "prior_override": prior_ov,
+                    }
+                )
+            else:
+                first_s, first_e = remainders[0]
+                ns_str, ne_str = minutes_to_time(first_s), minutes_to_time(first_e)
+                saved_primary = self.save_routine_override(
+                    override_date=target_date,
+                    routine_key=rk,
+                    title=p["title"],
+                    start_time=ns_str,
+                    end_time=ne_str,
+                    category=p.get("category", "routine"),
+                )
+                existing_overrides[rk] = saved_primary
+                carved.append(
+                    {
+                        "routine_key": rk,
+                        "title": p["title"],
+                        "override_date": target_date,
+                        "old_start": minutes_to_time(ps),
+                        "old_end": minutes_to_time(pe),
+                        "new_start": ns_str,
+                        "new_end": ne_str,
+                        "had_prior_override": prior_ov is not None,
+                        "prior_override": prior_ov,
+                    }
+                )
+                if len(remainders) > 1:
+                    tail_s, tail_e = remainders[1]
+                    tail_rk = self._next_split_override_key(rk, existing_overrides)
+                    ts_str, te_str = minutes_to_time(tail_s), minutes_to_time(tail_e)
+                    saved_tail = self.save_routine_override(
+                        override_date=target_date,
+                        routine_key=tail_rk,
+                        title=p["title"],
+                        start_time=ts_str,
+                        end_time=te_str,
+                        category=p.get("category", "routine"),
+                    )
+                    existing_overrides[tail_rk] = saved_tail
+                    carved.append(
+                        {
+                            "routine_key": tail_rk,
+                            "title": p["title"],
+                            "override_date": target_date,
+                            "old_start": minutes_to_time(ps),
+                            "old_end": minutes_to_time(pe),
+                            "new_start": ts_str,
+                            "new_end": te_str,
+                            "had_prior_override": False,
+                            "prior_override": None,
+                        }
+                    )
+        return carved
+
     def _shift_conflicting_routines_for_date(
         self,
         target_date: str,
         task_start_min: int,
         task_end_min: int,
     ) -> list[dict[str, Any]]:
-        """Flexibly shift conflicting fixed routine/sleep blocks on target_date immediately after [task_start_min, task_end_min)."""
-        detailed = self._protected_intervals_detailed(target_date)
-        existing_overrides = self._get_routine_overrides(target_date)
-        shifted: list[dict[str, Any]] = []
-        cursor_end = task_end_min
-        for p in sorted(detailed, key=lambda x: (x["start_min"], x["end_min"])):
-            ps, pe = p["start_min"], p["end_min"]
-            if max(task_start_min, ps) < min(cursor_end, pe):
-                dur = max(15, pe - ps)
-                new_rs = min(1440, cursor_end)
-                new_re = min(1440, new_rs + dur)
-                prior_ov = existing_overrides.get(p["routine_key"])
-                self.save_routine_override(
-                    override_date=target_date,
-                    routine_key=p["routine_key"],
-                    title=p["title"],
-                    start_time=minutes_to_time(new_rs),
-                    end_time=minutes_to_time(new_re),
-                    category=p.get("category", "routine"),
-                )
-                shifted.append(
-                    {
-                        "routine_key": p["routine_key"],
-                        "title": p["title"],
-                        "override_date": target_date,
-                        "old_start": minutes_to_time(ps),
-                        "old_end": minutes_to_time(pe),
-                        "new_start": minutes_to_time(new_rs),
-                        "new_end": minutes_to_time(new_re),
-                        "had_prior_override": prior_ov is not None,
-                        "prior_override": prior_ov,
-                    }
-                )
-                cursor_end = max(cursor_end, new_re)
-        return shifted
+        """Backward-compatible alias that now carves only the overlapped routine slice."""
+        return self._carve_conflicting_routines_for_date(target_date, task_start_min, task_end_min)
 
     def suggest_valid_free_slot(self, target_date: str, duration_minutes: int, exclude_item_id: int | None = None) -> dict[str, str] | None:
         """Find the nearest valid non-overlapping free window on target_date."""
@@ -350,9 +447,9 @@ class SchedulerService:
         notes: str = "",
         skip_if_duplicate: bool = True,
         enforce_fixed_conflict: bool = True,
-        allow_routine_override: bool = False,
+        allow_routine_override: bool = True,
     ) -> dict[str, Any]:
-        """Insert a schedule item, checking duplicates and optionally shifting today's fixed routine if confirmed."""
+        """Insert a schedule item, checking duplicates and auto-carving overlapping routine slices on target_date."""
         now = utc_now_iso()
         if start_time and not end_time:
             end_min = min(1440, time_to_minutes(start_time) + max(5, duration_minutes))
@@ -373,7 +470,7 @@ class SchedulerService:
                 if allow_routine_override:
                     s_m = time_to_minutes(start_time)
                     e_m = time_to_minutes(end_time) if end_time else min(1440, s_m + duration_minutes)
-                    shifted_routines = self._shift_conflicting_routines_for_date(target_date, s_m, e_m)
+                    shifted_routines = self._carve_conflicting_routines_for_date(target_date, s_m, e_m)
                 else:
                     raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
@@ -548,7 +645,7 @@ class SchedulerService:
         self,
         item_id: int,
         updates: dict[str, Any],
-        allow_routine_override: bool = False,
+        allow_routine_override: bool = True,
     ) -> dict[str, Any] | None:
         allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
@@ -585,7 +682,7 @@ class SchedulerService:
                     if allow_routine_override:
                         s_m = time_to_minutes(eff_start)
                         e_m = time_to_minutes(eff_end) if eff_end else min(1440, s_m + eff_dur)
-                        shifted_routines = self._shift_conflicting_routines_for_date(eff_date, s_m, e_m)
+                        shifted_routines = self._carve_conflicting_routines_for_date(eff_date, s_m, e_m)
                     else:
                         raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
 
@@ -682,6 +779,13 @@ class SchedulerService:
                 blk_pm = _make_block(f"routine-{r['id']}-pm", r, r["start_time"], "24:00")
                 if blk_pm:
                     blocks.append(blk_pm)
+            prefixes = (f"routine-{r['id']}::", f"routine-{r['id']}-am::", f"routine-{r['id']}-pm::")
+            for split_rk in sorted(ov_map.keys()):
+                if split_rk.startswith(prefixes):
+                    ov = ov_map[split_rk]
+                    blk_split = _make_block(split_rk, r, ov["start_time"], ov["end_time"])
+                    if blk_split:
+                        blocks.append(blk_split)
         return blocks
 
     @staticmethod
@@ -818,6 +922,31 @@ class SchedulerService:
                         "is_overridden": True,
                     }
                 )
+        for split_rk, split_ov in sorted(overrides.items()):
+            if split_rk.startswith("sleep-default::"):
+                s_m = time_to_minutes(split_ov["start_time"])
+                e_m = time_to_minutes(split_ov["end_time"])
+                if e_m > s_m:
+                    routines_blocks.append(
+                        {
+                            "id": split_rk,
+                            "routine_id": None,
+                            "routine_key": split_rk,
+                            "title": split_ov["title"],
+                            "start_time": split_ov["start_time"],
+                            "end_time": split_ov["end_time"],
+                            "start_min": s_m,
+                            "end_min": e_m,
+                            "item_type": "fixed_routine",
+                            "color_group": "fixed",
+                            "urgency_label": "Hàng ngày",
+                            "urgency_level": 0,
+                            "priority": 5,
+                            "status": "fixed",
+                            "category": split_ov.get("category", "sleep"),
+                            "is_overridden": True,
+                        }
+                    )
         db_items = self.list_items(target_date=target_date_str, include_done=True)
 
         timed_blocks: list[dict[str, Any]] = list(routines_blocks)

@@ -419,12 +419,20 @@ class JournalService:
             if morning and "work_offset_minutes" in morning.keys() and morning["work_offset_minutes"] is not None
             else 0
         )
+        has_sleep_routine = any(
+            routine_applies_to_date(r.get("days_of_week", "daily"), target_d)
+            and ("ngủ" in (r.get("title") or "").lower() or "sleep" in (r.get("title") or "").lower() or r.get("category") == "sleep")
+            for r in routines
+        )
         sleep_ov = routine_overrides.get("sleep-default")
         ruler_blocks: list[dict[str, Any]] = []
+        ov_sleep_mins = 0
+        has_sleep_override = sleep_ov is not None or any(k.startswith("sleep-default::") for k in routine_overrides)
         if sleep_ov is not None:
             ms = time_to_minutes(sleep_ov["start_time"])
             me = time_to_minutes(sleep_ov["end_time"])
             if me > ms:
+                ov_sleep_mins += me - ms
                 _fill_range(ms, me, "hygiene")
                 ruler_blocks.append(
                     {
@@ -445,11 +453,73 @@ class JournalService:
             me = time_to_minutes(morning["wake_time"])
             if me > ms:
                 _fill_range(ms, me, "hygiene")
+                ruler_blocks.append(
+                    {
+                        "kind": "routine",
+                        "routine_key": "sleep-default",
+                        "title": "Giờ ngủ cố định",
+                        "start_time": morning["sleep_time"],
+                        "end_time": morning["wake_time"],
+                        "start_min": ms,
+                        "end_min": me,
+                        "category": "sleep",
+                    }
+                )
             elif me < ms:
                 _fill_range(0, me, "hygiene")
                 _fill_range(ms, 1440, "hygiene")
+                if me > 0:
+                    ruler_blocks.append(
+                        {
+                            "kind": "routine",
+                            "routine_key": "sleep-default",
+                            "title": "Giờ ngủ cố định",
+                            "start_time": "00:00",
+                            "end_time": morning["wake_time"],
+                            "start_min": 0,
+                            "end_min": me,
+                            "category": "sleep",
+                        }
+                    )
         else:
-            _fill_range(0, min(1440, sleep_minutes), "hygiene")
+            def_sleep_end = min(1440, sleep_minutes)
+            _fill_range(0, def_sleep_end, "hygiene")
+            if not has_sleep_routine and def_sleep_end > 0 and not has_sleep_override:
+                end_hhmm = "24:00" if def_sleep_end == 1440 else f"{def_sleep_end // 60:02d}:{def_sleep_end % 60:02d}"
+                ruler_blocks.append(
+                    {
+                        "kind": "routine",
+                        "routine_key": "sleep-default",
+                        "title": "Giờ ngủ cố định",
+                        "start_time": "00:00",
+                        "end_time": end_hhmm,
+                        "start_min": 0,
+                        "end_min": def_sleep_end,
+                        "category": "sleep",
+                    }
+                )
+
+        for split_rk, split_ov in sorted(routine_overrides.items()):
+            if split_rk.startswith("sleep-default::"):
+                ms = time_to_minutes(split_ov["start_time"])
+                me = time_to_minutes(split_ov["end_time"])
+                if me > ms:
+                    ov_sleep_mins += me - ms
+                    _fill_range(ms, me, "hygiene")
+                    ruler_blocks.append(
+                        {
+                            "kind": "routine",
+                            "routine_key": split_rk,
+                            "title": split_ov["title"],
+                            "start_time": split_ov["start_time"],
+                            "end_time": split_ov["end_time"],
+                            "start_min": ms,
+                            "end_min": me,
+                            "category": split_ov.get("category", "sleep"),
+                        }
+                    )
+        if has_sleep_override:
+            sleep_minutes = max(0, min(1440, ov_sleep_mins))
 
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
@@ -497,6 +567,26 @@ class JournalService:
                                 "start_min": rs_m,
                                 "end_min": re_m,
                                 "category": r.get("category", "routine"),
+                            }
+                        )
+            prefixes = (f"routine-{r['id']}::", f"routine-{r['id']}-am::", f"routine-{r['id']}-pm::")
+            for split_rk in sorted(routine_overrides.keys()):
+                if split_rk.startswith(prefixes):
+                    ov = routine_overrides[split_rk]
+                    rs_m = time_to_minutes(ov["start_time"])
+                    re_m = time_to_minutes(ov["end_time"])
+                    if re_m > rs_m:
+                        _fill_range(rs_m, re_m, "hygiene")
+                        ruler_blocks.append(
+                            {
+                                "kind": "routine",
+                                "routine_key": split_rk,
+                                "title": ov["title"],
+                                "start_time": ov["start_time"],
+                                "end_time": ov["end_time"],
+                                "start_min": rs_m,
+                                "end_min": re_m,
+                                "category": ov.get("category", r.get("category", "routine")),
                             }
                         )
 

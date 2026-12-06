@@ -1421,7 +1421,8 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     assert 'id="knowledge-review-panel"' in index_html
     assert "Review kiến thức trong ngày" in index_html
 
-    assert ".zigzag-row.reverse" in styles_css
+    assert ".zigzag-row" in styles_css
+    assert ".zigzag-turn.left" in styles_css
     assert ".ai-split-grid" in styles_css
     assert ".progress-table" in styles_css
 
@@ -1435,28 +1436,42 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     client, ctx, _tmp = client_and_ctx
     journal_svc = ctx.get_service("journal")
 
-    # 1. Fixed/Sleep conflict guard: default sleep 00:00-08:00 blocks task at 02:00-03:00 with HTTP 409 + suggested slot
+    # 1. Explicit allow_routine_override=False still guards fixed/sleep windows with HTTP 409 + suggested slot,
+    # while default calls (quick add / voice apply) auto-carve ONLY the overlapping slice without popups!
     blocked = client.post(
         "/api/scheduler/items",
-        json={"title": "Làm bài lúc nửa đêm", "target_date": "2026-12-06", "start_time": "02:00", "end_time": "03:00", "item_type": "task"},
+        json={
+            "title": "Làm bài lúc nửa đêm",
+            "target_date": "2026-12-06",
+            "start_time": "02:00",
+            "end_time": "03:00",
+            "item_type": "task",
+            "allow_routine_override": False,
+        },
     )
     assert blocked.status_code == 409
     detail = blocked.json()["detail"]
     assert "trùng" in detail["message"].lower()
     assert detail["suggested_slot"] and detail["suggested_slot"]["start_time"] >= "08:00"
 
-    # Voice apply also blocks overlapping fixed routine & suggests free slot cleanly
-    client.post(
+    # Voice apply auto-carves overlapping routine slice cleanly without blocking
+    r_sleep = client.post(
         "/api/goals/routines",
         json={"title": "Ngủ cố định", "start_time": "00:00", "end_time": "08:00", "days_of_week": "daily"},
     )
-    voice_blocked = client.post(
+    assert r_sleep.status_code == 200
+    voice_ok = client.post(
         "/api/voice/apply",
         json={"items": [{"title": "Đọc sách khuya", "target_date": "2026-12-06", "start_time": "01:00", "end_time": "02:00", "duration_minutes": 60}]},
     ).json()
-    assert voice_blocked["saved_count"] == 0
-    assert len(voice_blocked["blocked_conflicts"]) == 1
-    assert voice_blocked["blocked_conflicts"][0]["suggested_slot"] is not None
+    assert voice_ok["saved_count"] == 1
+    assert len(voice_ok["blocked_conflicts"]) == 0
+    sleep_blocks = [
+        b for b in client.get("/api/scheduler/timeline?target_date=2026-12-06").json()["timeline"]
+        if b["title"] == "Ngủ cố định"
+    ]
+    assert any(b["start_time"] == "00:00" and b["end_time"] == "01:00" for b in sleep_blocks)
+    assert any(b["start_time"] == "02:00" and b["end_time"] == "08:00" for b in sleep_blocks)
 
     # 2. Purple toggle ("fixed_class") + zero synthetic "Dành 45 phút cho mục tiêu" filler in daily timeline
     wg = client.post(
@@ -1505,7 +1520,7 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     assert 'id="weekly-goals-card"' in index_html
     assert 'id="weekly-goal-form"' not in index_html
     assert 'id="btn-kr-mic"' in index_html
-    assert "width: 68px;\n  height: 68px;" in styles_css
+    assert "width: 64px;\n  height: 64px;" in styles_css
     assert ".purple-mark-btn" not in index_html
     assert "onZigzagDrop" in app_js
     assert "MỤC TIÊU TRONG TUẦN" in index_html
@@ -1922,7 +1937,7 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
         },
     )
 
-    # 2. Inserting a task at 12:00-12:45 without allow_routine_override returns 409 with can_override=True
+    # 2. Explicit allow_routine_override=False still returns 409 with can_override=True when requested
     conflict_resp = client.post(
         "/api/scheduler/items",
         json={
@@ -1932,12 +1947,13 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
             "end_time": "12:45",
             "item_type": "task",
             "priority": 3,
+            "allow_routine_override": False,
         },
     )
     assert conflict_resp.status_code == 409
     assert conflict_resp.json()["detail"]["can_override"] is True
 
-    # 3. Retrying with allow_routine_override=True inserts task AND shifts today's routine to 12:45-13:45 ONLY
+    # 3. Default insert (allow_routine_override=True) succeeds silently AND auto-carves ONLY overlapped 12:00-12:45 slice on today_iso!
     ok_resp = client.post(
         "/api/scheduler/items",
         json={
@@ -1947,34 +1963,55 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
             "end_time": "12:45",
             "item_type": "task",
             "priority": 3,
-            "allow_routine_override": True,
         },
     )
     assert ok_resp.status_code == 200
     body = ok_resp.json()
     assert len(body["shifted_routines"]) == 1
     assert body["shifted_routines"][0]["new_start"] == "12:45"
-    assert body["shifted_routines"][0]["new_end"] == "13:45"
+    assert body["shifted_routines"][0]["new_end"] == "13:00"
 
-    # Today's timeline + analytics reflect the shifted routine; tomorrow remains untouched (12:00-13:00)!
+    # Today's timeline + analytics reflect the carved remainder 12:45-13:00; tomorrow remains untouched (12:00-13:00)!
     tl_today = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["timeline"]
     lunch_today = next(b for b in tl_today if b["title"] == "Ăn trưa")
-    assert lunch_today["start_time"] == "12:45" and lunch_today["end_time"] == "13:45"
+    assert lunch_today["start_time"] == "12:45" and lunch_today["end_time"] == "13:00"
 
     tl_tomorrow = client.get(f"/api/scheduler/timeline?target_date={tomorrow_iso}").json()["timeline"]
     lunch_tmr = next(b for b in tl_tomorrow if b["title"] == "Ăn trưa")
     assert lunch_tmr["start_time"] == "12:00" and lunch_tmr["end_time"] == "13:00"
 
-    # 4. Analytics 24h ruler_blocks exposes both task & shifted routine for 2-way drag/edit, plus Ctrl+Z override revert
+    # 3b. Auto-carve also splits default sleep 00:00-08:00 into 00:00-06:00 and 07:00-08:00 when adding 06:00-07:00
+    early_resp = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Chạy bộ sáng",
+            "target_date": today_iso,
+            "start_time": "06:00",
+            "end_time": "07:00",
+            "item_type": "task",
+            "priority": 3,
+        },
+    )
+    assert early_resp.status_code == 200
+    sleep_parts = [
+        b for b in client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["timeline"]
+        if b.get("routine_key", "").startswith("sleep-default")
+    ]
+    assert any(p["start_time"] == "00:00" and p["end_time"] == "06:00" for p in sleep_parts)
+    assert any(p["start_time"] == "07:00" and p["end_time"] == "08:00" for p in sleep_parts)
+
+    # 4. Analytics 24h ruler_blocks exposes task, carved routine, and carved sleep fragments + Ctrl+Z override revert
     analytics_today = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert analytics_today["sleep_hours"] == 7.0
     assert any(rb["kind"] == "task" and rb["title"] == "Họp nhóm đột xuất" for rb in analytics_today["ruler_blocks"])
-    assert any(rb["kind"] == "routine" and rb["start_time"] == "12:45" for rb in analytics_today["ruler_blocks"])
+    assert any(rb["kind"] == "routine" and rb["start_time"] == "12:45" and rb["end_time"] == "13:00" for rb in analytics_today["ruler_blocks"])
+    assert any(rb.get("routine_key") == "sleep-default::tail" and rb["start_time"] == "07:00" for rb in analytics_today["ruler_blocks"])
 
     rk = lunch_today["routine_key"]
     del_ov = client.delete(f"/api/scheduler/routine-override?override_date={today_iso}&routine_key={rk}")
     assert del_ov.status_code == 200 and del_ov.json()["ok"] is True
 
-    # 5. Rules & Frontend checks: zero auto-delete rule, inline time edit, simplified violet weekly card, flexible modal
+    # 5. Rules & Frontend checks: zero auto-delete rule, 2/3-1/3 top split, 7-track Zigzag grid, ruler edge resize handles
     root_dir = Path(__file__).resolve().parent.parent
     rules_md = (root_dir / ".agent" / "rules" / "project-rules.md").read_text(encoding="utf-8")
     server_py = (root_dir / "core" / "server.py").read_text(encoding="utf-8")
@@ -1984,12 +2021,12 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
 
     assert "LUẬT CỨNG KHÔNG TỰ ĐỘNG XÓA DỮ LIỆU" in rules_md
     assert "run_periodic_cleanup" not in server_py
-    assert 'id="conflict-confirm-modal"' in index_html
-    assert 'id="conflict-confirm-modal" class="overlay hidden"' in index_html
     assert 'id="cmd-palette-modal" class="overlay hidden"' in index_html
-    assert "Khung giờ này trùng với lịch cố định. Bạn có muốn thay đổi một phần kế hoạch hôm nay không?" in index_html
     assert 'id="wg-count"' not in index_html
-    assert "rgba(139, 92, 246, 0.15)" in styles_css
+    assert "minmax(0, 2fr) minmax(0, 1fr)" in styles_css
+    assert "grid-template-columns: repeat(3, 64px 20px) 64px" in styles_css
+    assert ".ruler-resize-handle" in styles_css
     assert ".tl-time-btn" in styles_css and ".ruler-block-hit" in styles_css
     assert "openInlineTimeEdit" in app_js and "saveInlineTimeEdit" in app_js
-    assert "confirmFlexibleRoutineOverride" in app_js and "applyRoutineTimeOverride" in app_js
+    assert "resize-top" in app_js and "resize-bottom" in app_js and "ruler-resize-handle" in app_js
+    assert "arrowSvg" in app_js and "applyRoutineTimeOverride" in app_js

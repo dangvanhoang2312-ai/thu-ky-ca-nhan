@@ -631,6 +631,7 @@ class VoicePlannerService:
                     notes=item.get("notes", ""),
                     skip_if_duplicate=True,
                     enforce_fixed_conflict=True,
+                    allow_routine_override=True,
                 )
             except FixedConflictError as exc:
                 blocked_conflicts.append(
