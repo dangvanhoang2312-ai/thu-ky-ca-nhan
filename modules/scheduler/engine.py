@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -19,6 +20,66 @@ DAY_ALIASES = {
     5: {"sat", "t7", "saturday", "thu 7"},
     6: {"sun", "cn", "sunday", "chu nhat"},
 }
+
+
+_STALE_TIME_RANGE_RE = re.compile(
+    r"\s*\(\s*\d{1,2}:\d{2}\s*[–\-]\s*\d{1,2}:\d{2}\s*\)\s*$"
+)
+
+_SLEEP_FIXED_KWS = (
+    "ngủ", "sleep", "nghỉ trưa", "chợp mắt", "ăn sáng", "ăn trưa", "ăn tối", "ăn cơm", "bữa ",
+    "di chuyển cố định", "xe bus", "xe buýt", "đi làm về", "cố định",
+)
+_FREE_LEISURE_KWS = (
+    "thể dục", "tập gym", "gym", "chạy bộ", "yoga", "bơi", "đá bóng", "cầu lông", "thể thao",
+    "giải trí", "xem phim", "chơi game", "game", "nghe nhạc", "đọc truyện", "lướt web", "youtube",
+    "vệ sinh", "tắm", "đánh răng", "giặt", "dọn phòng", "dọn nhà", "nấu ăn", "rửa bát",
+    "thư giãn", "nghỉ ngơi", "cà phê", "cafe", "đi chơi", "mua sắm", "việc vặt", "rảnh", "sinh hoạt",
+)
+_WORK_STUDY_KWS = (
+    "học", "ôn tập", "ôn thi", "ôn bài", "làm việc", "họp", "standup", "code", "lập trình",
+    "báo cáo", "bài tập", "làm bài", "đồ án", "nghiên cứu", "đọc tài liệu", "tài liệu", "viết",
+    "thiết kế", "kiểm tra", "thi ", "deadline", "nộp", "dự án", "thực hành", "khóa học", "check mail",
+    "đọc sách", "mục tiêu",
+)
+
+
+def strip_stale_time_range(title: str) -> str:
+    """Remove hardcoded trailing '(HH:MM – HH:MM)' from recurring titles so time moves never leave stale hours."""
+    cleaned = _STALE_TIME_RANGE_RE.sub("", (title or "").strip()).strip()
+    return cleaned or (title or "").strip()
+
+
+def classify_time_group(
+    title: str = "",
+    item_type: str = "task",
+    explicit_category: str = "",
+    goal_id: Any = None,
+    source: str = "",
+) -> str:
+    """Auto-classify any task/routine into one of 3 24h groups: 'sleep' (Cố định/Ngủ), 'work' (Học/Làm), or 'free' (Sinh hoạt/Rảnh)."""
+    cat = (explicit_category or "").strip().lower()
+    if cat in ("sleep", "fixed", "hygiene", "meal", "commute"):
+        return "sleep"
+    if cat in ("work", "study"):
+        return "work"
+    if cat in ("free", "leisure", "health"):
+        return "free"
+
+    low = (title or "").strip().lower()
+    if source == "free_optimized":
+        return "free"
+    if any(kw in low for kw in _SLEEP_FIXED_KWS):
+        return "sleep"
+    if any(kw in low for kw in _WORK_STUDY_KWS):
+        return "work"
+    if any(kw in low for kw in _FREE_LEISURE_KWS):
+        return "free"
+    if item_type in ("deadline", "exam", "fixed_class") or goal_id:
+        return "work"
+    if item_type == "fixed_routine":
+        return "sleep"
+    return "work"
 
 
 def time_to_minutes(hhmm: str) -> int:
@@ -153,6 +214,10 @@ class SchedulerService:
     ) -> dict[str, Any]:
         """Store or update a single-date adjustment to a fixed routine (leaves all other dates untouched)."""
         now = utc_now_iso()
+        clean_title = strip_stale_time_range(title) or "Lịch cố định"
+        resolved_cat = category.strip().lower() if category else ""
+        if resolved_cat in ("", "auto", "routine"):
+            resolved_cat = classify_time_group(clean_title, item_type="fixed_routine")
         with self.db.session() as conn:
             prev = conn.execute(
                 "SELECT * FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
@@ -169,7 +234,7 @@ class SchedulerService:
                     category = excluded.category,
                     updated_at = excluded.updated_at
                 """,
-                (override_date, routine_key, title.strip() or "Lịch cố định", start_time, end_time, category, now),
+                (override_date, routine_key, clean_title, start_time, end_time, resolved_cat, now),
             )
             saved = conn.execute(
                 "SELECT * FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
@@ -715,7 +780,9 @@ class SchedulerService:
         protected = self._protected_intervals_detailed(target_date, exclude_item_id=exclude_item_id)
         for p in protected:
             # Sleep is NEVER hard-locked (flexible recurring block that auto-adjusts cleanly)
-            if p.get("category") == "sleep":
+            p_rk = str(p.get("routine_key") or "")
+            p_title_low = (p.get("title") or "").lower()
+            if p_rk.startswith("sleep-default") or p.get("category") == "sleep" or "ngủ" in p_title_low or "sleep" in p_title_low:
                 continue
             ps, pe, ptitle = p["start_min"], p["end_min"], p["title"]
             if max(s_min, ps) < min(e_min, pe):
@@ -742,6 +809,7 @@ class SchedulerService:
         goal_id: int | None = None,
         location: str = "",
         notes: str = "",
+        time_category: str = "",
         skip_if_duplicate: bool = True,
         enforce_fixed_conflict: bool = True,
         allow_routine_override: bool = True,
@@ -749,6 +817,13 @@ class SchedulerService:
     ) -> dict[str, Any]:
         """Insert a schedule item, checking duplicates and auto-resolving any routine or task overlap on target_date."""
         now = utc_now_iso()
+        resolved_time_cat = classify_time_group(
+            title=title,
+            item_type=item_type,
+            explicit_category=time_category,
+            goal_id=goal_id,
+            source=source,
+        )
         if start_time and not end_time:
             end_min = min(1440, time_to_minutes(start_time) + max(5, duration_minutes))
             end_time = minutes_to_time(end_min)
@@ -804,7 +879,7 @@ class SchedulerService:
                     UPDATE schedule_items
                     SET title = ?, item_type = ?, target_date = ?, start_time = ?, end_time = ?,
                         duration_minutes = ?, priority = ?, status = 'pending', source = ?,
-                        goal_id = ?, location = ?, notes = ?, updated_at = ?
+                        goal_id = ?, location = ?, notes = ?, time_category = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -819,6 +894,7 @@ class SchedulerService:
                         goal_id,
                         location.strip(),
                         notes.strip(),
+                        resolved_time_cat,
                         now,
                         cancelled["id"],
                     ),
@@ -829,9 +905,9 @@ class SchedulerService:
                     """
                     INSERT INTO schedule_items(
                         title, item_type, target_date, start_time, end_time, duration_minutes,
-                        priority, status, source, goal_id, location, notes, fingerprint, created_at, updated_at
+                        priority, status, source, goal_id, location, notes, time_category, fingerprint, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         title.strip(),
@@ -845,6 +921,7 @@ class SchedulerService:
                         goal_id,
                         location.strip(),
                         notes.strip(),
+                        resolved_time_cat,
                         fp,
                         now,
                         now,
@@ -958,7 +1035,7 @@ class SchedulerService:
         allow_routine_override: bool = True,
         auto_resolve_conflicts: bool = True,
     ) -> dict[str, Any] | None:
-        allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id"}
+        allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id", "time_category"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
         if not fields:
             with self.db.session() as conn:
@@ -970,6 +1047,32 @@ class SchedulerService:
             if not existing_row:
                 return None
             existing_d = dict(existing_row)
+
+        # Auto-reclassify 3-group category when title/item_type/goal changes unless manually overridden
+        if "time_category" in fields:
+            raw_tc = str(fields["time_category"]).strip().lower()
+            if raw_tc in ("", "auto"):
+                fields["time_category"] = classify_time_group(
+                    title=str(fields.get("title") or existing_d.get("title") or ""),
+                    item_type=str(fields.get("item_type") or existing_d.get("item_type") or "task"),
+                    goal_id=fields.get("goal_id", existing_d.get("goal_id")),
+                    source=str(existing_d.get("source") or ""),
+                )
+            else:
+                fields["time_category"] = classify_time_group(
+                    title=str(fields.get("title") or existing_d.get("title") or ""),
+                    item_type=str(fields.get("item_type") or existing_d.get("item_type") or "task"),
+                    explicit_category=raw_tc,
+                    goal_id=fields.get("goal_id", existing_d.get("goal_id")),
+                    source=str(existing_d.get("source") or ""),
+                )
+        elif any(k in fields for k in ("title", "item_type", "goal_id")):
+            fields["time_category"] = classify_time_group(
+                title=str(fields.get("title") or existing_d.get("title") or ""),
+                item_type=str(fields.get("item_type") or existing_d.get("item_type") or "task"),
+                goal_id=fields.get("goal_id", existing_d.get("goal_id")),
+                source=str(existing_d.get("source") or ""),
+            )
 
         shifted_routines: list[dict[str, Any]] = []
         resolved_changes: dict[str, Any] = {"policy": "carve", "routines": [], "updated_items": [], "created_items": [], "summary": ""}
@@ -1058,11 +1161,13 @@ class SchedulerService:
             e_m = time_to_minutes(et)
             if e_m <= s_m:
                 return None
+            clean_title = strip_stale_time_range(ov["title"] if ov else r["title"])
+            raw_cat = (ov.get("category") if ov else r.get("category")) or "routine"
             return {
                 "id": block_id,
                 "routine_id": r["id"],
                 "routine_key": block_id,
-                "title": ov["title"] if ov else r["title"],
+                "title": clean_title,
                 "start_time": st,
                 "end_time": et,
                 "start_min": s_m,
@@ -1073,7 +1178,12 @@ class SchedulerService:
                 "urgency_level": 0,
                 "priority": 5,
                 "status": "fixed",
-                "category": ov.get("category", r.get("category", "routine")) if ov else r.get("category", "routine"),
+                "category": raw_cat,
+                "time_category": classify_time_group(
+                    clean_title,
+                    item_type="fixed_routine",
+                    explicit_category=raw_cat,
+                ),
                 "is_overridden": ov is not None,
             }
 
@@ -1223,12 +1333,18 @@ class SchedulerService:
             s_m = time_to_minutes(sleep_ov["start_time"])
             e_m = time_to_minutes(sleep_ov["end_time"])
             if e_m > s_m:
+                clean_sleep_title = strip_stale_time_range(sleep_ov["title"]) or "Giờ ngủ"
+                sleep_cat = classify_time_group(
+                    clean_sleep_title,
+                    "fixed_routine",
+                    explicit_category=sleep_ov.get("category", ""),
+                )
                 routines_blocks.append(
                     {
                         "id": "sleep-default",
                         "routine_id": None,
                         "routine_key": "sleep-default",
-                        "title": sleep_ov["title"],
+                        "title": clean_sleep_title,
                         "start_time": sleep_ov["start_time"],
                         "end_time": sleep_ov["end_time"],
                         "start_min": s_m,
@@ -1239,7 +1355,8 @@ class SchedulerService:
                         "urgency_level": 0,
                         "priority": 5,
                         "status": "fixed",
-                        "category": "sleep",
+                        "category": sleep_cat,
+                        "time_category": sleep_cat,
                         "is_overridden": True,
                         "is_unlocked_sleep": True,
                     }
@@ -1264,12 +1381,18 @@ class SchedulerService:
                 et_s = ov_s["end_time"] if ov_s else minutes_to_time(em_s)
                 sm_eff, em_eff = time_to_minutes(st_s), time_to_minutes(et_s)
                 if em_eff > sm_eff:
+                    clean_seg_title = strip_stale_time_range(ov_s["title"]) if ov_s else "Giờ ngủ"
+                    seg_cat = classify_time_group(
+                        clean_seg_title,
+                        "fixed_routine",
+                        explicit_category=ov_s.get("category", "") if ov_s else "sleep",
+                    )
                     routines_blocks.append(
                         {
                             "id": rk_s,
                             "routine_id": None,
                             "routine_key": rk_s,
-                            "title": ov_s["title"] if ov_s else "Giờ ngủ",
+                            "title": clean_seg_title or "Giờ ngủ",
                             "start_time": st_s,
                             "end_time": et_s,
                             "start_min": sm_eff,
@@ -1280,7 +1403,8 @@ class SchedulerService:
                             "urgency_level": 0,
                             "priority": 5,
                             "status": "fixed",
-                            "category": "sleep",
+                            "category": seg_cat,
+                            "time_category": seg_cat,
                             "is_overridden": ov_s is not None,
                             "is_unlocked_sleep": True,
                         }
@@ -1290,23 +1414,30 @@ class SchedulerService:
                 s_m = time_to_minutes(split_ov["start_time"])
                 e_m = time_to_minutes(split_ov["end_time"])
                 if e_m > s_m:
+                    clean_split_title = strip_stale_time_range(split_ov["title"]) or "Giờ ngủ"
+                    split_cat = classify_time_group(
+                        clean_split_title,
+                        "fixed_routine",
+                        explicit_category=split_ov.get("category", ""),
+                    )
                     routines_blocks.append(
                         {
                             "id": split_rk,
                             "routine_id": None,
                             "routine_key": split_rk,
-                            "title": split_ov["title"],
+                            "title": clean_split_title,
                             "start_time": split_ov["start_time"],
                             "end_time": split_ov["end_time"],
                             "start_min": s_m,
                             "end_min": e_m,
                             "item_type": "fixed_routine",
                             "color_group": "fixed",
-                            "urgency_label": "Hàng ngày",
+                            "urgency_label": fixed_lbl,
                             "urgency_level": 0,
                             "priority": 5,
                             "status": "fixed",
-                            "category": split_ov.get("category", "sleep"),
+                            "category": split_cat,
+                            "time_category": split_cat,
                             "is_overridden": True,
                         }
                     )
@@ -1336,6 +1467,13 @@ class SchedulerService:
                         "start_min": s_min,
                         "end_min": e_min,
                         "item_type": item["item_type"],
+                        "time_category": classify_time_group(
+                            item["title"],
+                            item["item_type"],
+                            explicit_category=item.get("time_category", ""),
+                            goal_id=item.get("goal_id"),
+                            source=item.get("source", ""),
+                        ),
                         "color_group": urg["color_group"],
                         "urgency_label": urg["urgency_label"],
                         "urgency_level": urg["urgency_level"],

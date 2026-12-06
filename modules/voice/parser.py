@@ -712,6 +712,8 @@ class VoicePlannerService:
                     }
                 )
 
+            from modules.scheduler.engine import classify_time_group
+
             proposed_items.append(
                 {
                     "temp_id": idx + 1,
@@ -721,6 +723,7 @@ class VoicePlannerService:
                     "end_time": assigned_end,
                     "duration_minutes": duration,
                     "item_type": item_type,
+                    "time_category": classify_time_group(title, item_type=item_type, goal_id=matched_goal["id"] if matched_goal else None),
                     "priority": min(4, max(1, priority)),
                     "goal_id": matched_goal["id"] if matched_goal else None,
                     "goal_title": matched_goal["title"] if matched_goal else None,
@@ -811,6 +814,7 @@ class VoicePlannerService:
                     source="voice",
                     goal_id=item.get("goal_id"),
                     notes=item.get("notes", ""),
+                    time_category=item.get("time_category", ""),
                     skip_if_duplicate=True,
                     enforce_fixed_conflict=True,
                     allow_routine_override=True,

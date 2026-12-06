@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS schedule_items (
     goal_id INTEGER REFERENCES goals(id) ON DELETE SET NULL,
     location TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
+    time_category TEXT NOT NULL DEFAULT '',
     fingerprint TEXT UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -266,6 +267,9 @@ class DatabaseManager:
             morning_cols = {r["name"] for r in conn.execute("PRAGMA table_info(daily_morning_logs)").fetchall()}
             if "work_offset_minutes" not in morning_cols:
                 conn.execute("ALTER TABLE daily_morning_logs ADD COLUMN work_offset_minutes INTEGER NOT NULL DEFAULT 0")
+            sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedule_items)").fetchall()}
+            if "time_category" not in sched_cols:
+                conn.execute("ALTER TABLE schedule_items ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Fetch a single setting value by key."""

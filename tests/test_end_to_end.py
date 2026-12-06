@@ -1980,7 +1980,11 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
 
     # 4. Analytics 24h ruler_blocks exposes task, carved routine, and carved sleep fragments + Ctrl+Z override revert
     analytics_today = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
-    assert analytics_today["sleep_hours"] == 7.0
+    # 7.0h carved sleep (00:00-06:00 + 07:00-08:00) + 0.25h carved "Ăn trưa" (12:45-13:00) = 7.25h Cố định/Ngủ
+    assert analytics_today["sleep_hours"] == 7.25
+    assert analytics_today["work_hours"] == 0.75
+    assert analytics_today["free_hours"] == 16.0
+    assert round(analytics_today["sleep_hours"] + analytics_today["work_hours"] + analytics_today["free_hours"], 2) == 24.0
     assert any(rb["kind"] == "task" and rb["title"] == "Họp nhóm đột xuất" for rb in analytics_today["ruler_blocks"])
     assert any(rb["kind"] == "routine" and rb["start_time"] == "12:45" and rb["end_time"] == "13:00" for rb in analytics_today["ruler_blocks"])
     assert any(rb.get("routine_key") == "sleep-default::tail" and rb["start_time"] == "07:00" for rb in analytics_today["ruler_blocks"])
@@ -2255,3 +2259,143 @@ def test_v213_marquee_shortcuts_unlocked_sleep_multitask_voice_approval_and_goal
     assert "redoLastAction" in app_js and "rulerCopySelection" in app_js and "rulerPasteAtSelection" in app_js
     assert "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?" in app_js
     assert ">Ôkê</button>" in app_js and ">Vứt</button>" in app_js
+
+
+def test_v214_inline_text_edit_3group_auto_classify_and_realtime_24h_aggregation(client_and_ctx):
+    client, _ctx, _tmp = client_and_ctx
+    from datetime import date as _date
+
+    today_iso = _date.today().isoformat()
+
+    # 1. Strip stale hardcoded time suffixes on recurring/sleep routines & sync cleanly on rename/move
+    ov_res = client.post(
+        "/api/scheduler/routine-override",
+        json={
+            "override_date": today_iso,
+            "routine_key": "sleep-default",
+            "title": "Giờ ngủ cố định (00:00 – 08:00)",
+            "start_time": "01:30",
+            "end_time": "08:00",
+            "category": "",
+        },
+    )
+    assert ov_res.status_code == 200
+    ov_body = ov_res.json()
+    assert ov_body["title"] == "Giờ ngủ cố định"
+    assert "(00:00" not in ov_body["title"]
+    assert ov_body["category"] == "sleep"
+
+    an0 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    # Sleep moved from 00:00-08:00 (8h) to 01:30-08:00 (6.5h) -> real-time Donut updates immediately!
+    assert an0["sleep_hours"] == 6.5
+    assert an0["work_hours"] == 0.0
+    assert an0["free_hours"] == 17.5
+    assert round(an0["sleep_hours"] + an0["work_hours"] + an0["free_hours"], 2) == 24.0
+    sleep_blk = next(b for b in an0["ruler_blocks"] if b.get("routine_key") == "sleep-default")
+    assert sleep_blk["title"] == "Giờ ngủ cố định"
+    assert sleep_blk["category"] == "sleep"
+
+    # 2. Automatic 3-group classification on create (sleep / work / free) + real-time 15-min (0.25h) 24h aggregation
+    t_work = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Code tính năng API",
+            "target_date": today_iso,
+            "start_time": "09:00",
+            "end_time": "10:15",  # 75m = 1.25h
+            "item_type": "task",
+            "priority": 3,
+        },
+    ).json()
+    assert t_work["time_category"] == "work"
+
+    t_nap = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Ngủ trưa phục hồi",
+            "target_date": today_iso,
+            "start_time": "12:30",
+            "end_time": "13:00",  # 30m = 0.5h -> group sleep
+            "item_type": "task",
+            "priority": 2,
+        },
+    ).json()
+    assert t_nap["time_category"] == "sleep"
+
+    t_gym = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Chạy bộ công viên",
+            "target_date": today_iso,
+            "start_time": "17:00",
+            "end_time": "18:00",  # 60m = 1.0h -> group free
+            "item_type": "task",
+            "priority": 2,
+        },
+    ).json()
+    assert t_gym["time_category"] == "free"
+
+    an1 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    # Sleep = 6.5h + 0.5h = 7.0h | Work = 1.25h | Free = 24.0 - 7.0 - 1.25 = 15.75h
+    assert an1["sleep_hours"] == 7.0
+    assert an1["work_hours"] == 1.25
+    assert an1["free_hours"] == 15.75
+    assert round(an1["sleep_hours"] + an1["work_hours"] + an1["free_hours"], 2) == 24.0
+    blk_by_id = {b["item_id"]: b for b in an1["ruler_blocks"] if b.get("item_id")}
+    assert blk_by_id[t_work["id"]]["category"] == "work"
+    assert blk_by_id[t_nap["id"]]["category"] == "sleep"
+    assert blk_by_id[t_gym["id"]]["category"] == "free"
+
+    # 3. Inline text edit auto-reclassifies group when title changes (work -> free) + manual override works
+    renamed = client.patch(
+        f"/api/scheduler/items/{t_work['id']}",
+        json={"title": "Xem phim thư giãn", "time_category": ""},
+    ).json()
+    assert renamed["title"] == "Xem phim thư giãn"
+    assert renamed["time_category"] == "free"
+
+    an2 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert an2["work_hours"] == 0.0
+    assert an2["sleep_hours"] == 7.0
+    assert an2["free_hours"] == 17.0
+
+    # Manual 3-group override (force "Xem phim thư giãn" into "work" e.g. phân tích phim học thuật)
+    forced = client.patch(
+        f"/api/scheduler/items/{t_work['id']}",
+        json={"title": "Xem phim phân tích kịch bản", "time_category": "work"},
+    ).json()
+    assert forced["time_category"] == "work"
+
+    # Resize by 15 minutes (09:00 -> 10:30 = 1.5h) -> real-time Donut & History update immediately!
+    client.patch(
+        f"/api/scheduler/items/{t_work['id']}",
+        json={"start_time": "09:00", "end_time": "10:30", "duration_minutes": 90},
+    )
+    an3 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert an3["work_hours"] == 1.5
+    assert an3["sleep_hours"] == 7.0
+    assert an3["free_hours"] == 15.5
+    assert round(an3["sleep_hours"] + an3["work_hours"] + an3["free_hours"], 2) == 24.0
+
+    hist = client.get("/api/journal/analytics-history?limit=7").json()
+    today_hist = next(h for h in hist if h["date"] == today_iso)
+    assert today_hist["work_hours"] == 1.5
+    assert today_hist["sleep_hours"] == 7.0
+    assert today_hist["free_hours"] == 15.5
+
+    # 4. Frontend checks: inline text edit controls in all 3 places + 3-group selector + colored ruler blocks + zero raw emojis
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="btn-rsel-edit"' in index_html
+    assert 'id="ruler-edit-category"' in index_html
+    assert 'step="0.25"' in index_html
+    assert ".ruler-block-hit.cat-sleep" in styles_css
+    assert ".ruler-block-hit.cat-work" in styles_css
+    assert ".ruler-block-hit.cat-free" in styles_css
+    assert ".zigzag-node-edit" in styles_css and ".tl-inline-text-edit" in styles_css
+    assert "openInlineTextEdit" in app_js and "saveInlineBlockTextEdit" in app_js
+    assert "openZigzagInlineEdit" in app_js and "formatHoursClean" in app_js
+

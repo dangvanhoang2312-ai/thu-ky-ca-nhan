@@ -477,7 +477,7 @@
                   <span class="stepper-lbl"><i class="legend-dot" style="background:#a78bfa;"></i>Cố định / Ngủ</span>
                   <div class="stepper-ctrl">
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('sleep', -0.5)" title="Giảm 0.5h">−</button>
-                    <input type="number" id="alloc-sleep-hours" class="stepper-input" value="8" min="0" max="24" step="0.5" />
+                    <input type="number" id="alloc-sleep-hours" class="stepper-input" value="8" min="0" max="24" step="0.25" />
                     <span class="muted-xs">h</span>
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('sleep', 0.5)" title="Tăng 0.5h">+</button>
                   </div>
@@ -486,7 +486,7 @@
                   <span class="stepper-lbl"><i class="legend-dot" style="background:#38bdf8;"></i>Học tập &amp; Làm</span>
                   <div class="stepper-ctrl">
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('work', -0.5)" title="Giảm 0.5h">−</button>
-                    <input type="number" id="alloc-work-hours" class="stepper-input" value="0" min="0" max="24" step="0.5" />
+                    <input type="number" id="alloc-work-hours" class="stepper-input" value="0" min="0" max="24" step="0.25" />
                     <span class="muted-xs">h</span>
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('work', 0.5)" title="Tăng 0.5h">+</button>
                   </div>
@@ -495,7 +495,7 @@
                   <span class="stepper-lbl"><i class="legend-dot" style="background:#34d399;"></i>Sinh hoạt &amp; Rảnh</span>
                   <div class="stepper-ctrl">
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('free', -0.5)" title="Giảm 0.5h">−</button>
-                    <input type="number" id="alloc-free-hours" class="stepper-input" value="16" min="0" max="24" step="0.5" />
+                    <input type="number" id="alloc-free-hours" class="stepper-input" value="16" min="0" max="24" step="0.25" />
                     <span class="muted-xs">h</span>
                     <button type="button" class="stepper-btn" onclick="stepTimeAllocation('free', 0.5)" title="Tăng 0.5h">+</button>
                   </div>
@@ -522,6 +522,10 @@
               <div id="ruler-selection-toolbar" class="ruler-selection-toolbar hidden" role="toolbar" aria-label="Công cụ vùng chọn trục 24h">
                 <span id="ruler-sel-label" class="ruler-sel-label">09:00–10:00</span>
                 <div class="ruler-sel-btns">
+                  <button type="button" id="btn-rsel-edit" class="btn btn-secondary btn-xs btn-ico" title="Sửa chữ & phân nhóm (Enter lưu, Esc hủy)">
+                    <svg class="ico ico-xs" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+                    <span>Sửa</span>
+                  </button>
                   <button type="button" id="btn-rsel-copy" class="btn btn-ghost btn-xs" title="Sao chép (Ctrl+C)">Chép</button>
                   <button type="button" id="btn-rsel-cut" class="btn btn-ghost btn-xs" title="Cắt (Ctrl+X)">Cắt</button>
                   <button type="button" id="btn-rsel-paste" class="btn btn-ghost btn-xs" title="Dán vào mốc đang chọn (Ctrl+V)">Dán</button>
@@ -542,10 +546,16 @@
                     <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                   </button>
                 </div>
-                <input type="text" id="ruler-edit-title" placeholder="Tên việc (tùy chọn)..." />
+                <input type="text" id="ruler-edit-title" placeholder="Tên công việc (Enter lưu, Esc hủy)..." />
+                <select id="ruler-edit-category" class="ruler-edit-category" title="Phân nhóm biểu đồ 24h (mặc định tự nhận diện theo tên việc)">
+                  <option value="">Tự động phân nhóm theo tên</option>
+                  <option value="sleep">Cố định / Ngủ</option>
+                  <option value="work">Học tập &amp; Làm việc</option>
+                  <option value="free">Sinh hoạt &amp; Rảnh</option>
+                </select>
                 <div class="ruler-editor-actions">
-                  <button type="button" id="btn-ruler-save-work" class="btn btn-primary btn-sm" title="Ghi nhận Học/Làm và cập nhật biểu đồ">Học/Làm</button>
-                  <button type="button" id="btn-ruler-save-plan" class="btn btn-secondary btn-sm" title="Đưa vào lịch trình">Đặt lịch</button>
+                  <button type="button" id="btn-ruler-save-work" class="btn btn-primary btn-sm" title="Lưu & đánh dấu Học/Làm">Học/Làm</button>
+                  <button type="button" id="btn-ruler-save-plan" class="btn btn-secondary btn-sm" title="Lưu vào lịch trình">Lưu lịch</button>
                   <button type="button" id="btn-ruler-save-sleep" class="btn btn-secondary btn-sm" title="Cập nhật khung giờ ngủ">Ngủ</button>
                 </div>
               </div>

@@ -26,6 +26,7 @@ const SVG_PATHS = {
   calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
   lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+  edit: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>',
 };
 
 function svgIcon(name, small = false) {
@@ -78,6 +79,8 @@ const state = {
   overdueExpanded: false,
   redoStack: [],
   inlineRoutineEditKey: null,
+  inlineTextEditKey: null,   // "item:<id>" or "routine:<key>"
+  zigzagInlineEditIdx: null, // index in state.zigzagNodes
   rulerSelection: null,   // { startMin, endMin, blockIndices: [] }
   rulerClipboard: null,   // { baseStartMin, items: [...] }
   pendingVoiceApproval: null, // { target_date, confirmation_prompt, items: [...] }
@@ -201,7 +204,7 @@ async function redoLastAction() {
   try {
     if (rec.kind === "schedule_patch" && rec.redo_patch) {
       const prev = state.scheduleById[rec.id];
-      const invPatch = prev ? { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes, status: prev.status } : rec.patch;
+      const invPatch = prev ? { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes, status: prev.status, time_category: prev.time_category || "" } : rec.patch;
       const patched = await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
         body: JSON.stringify({ ...rec.redo_patch, allow_routine_override: true }),
@@ -298,7 +301,7 @@ async function undoLastAction() {
       loadAnalyticsHistory();
     } else if (rec.kind === "schedule_patch") {
       const curBeforeUndo = state.scheduleById[rec.id];
-      const redoPatch = rec.redo_patch || (curBeforeUndo ? { title: curBeforeUndo.title, start_time: curBeforeUndo.start_time, end_time: curBeforeUndo.end_time, duration_minutes: curBeforeUndo.duration_minutes, status: curBeforeUndo.status } : null);
+      const redoPatch = rec.redo_patch || (curBeforeUndo ? { title: curBeforeUndo.title, start_time: curBeforeUndo.start_time, end_time: curBeforeUndo.end_time, duration_minutes: curBeforeUndo.duration_minutes, status: curBeforeUndo.status, time_category: curBeforeUndo.time_category || "" } : null);
       await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
         body: JSON.stringify({ ...rec.patch, allow_routine_override: true, auto_resolve_conflicts: false }),
@@ -1575,6 +1578,18 @@ window.selectAnalyticsHistoryDate = async (isoDate) => {
   await Promise.all([reloadCurrentScheduleScope(), loadKnowledgeReview()]);
 };
 
+function formatHoursClean(val) {
+  const n = Math.round((Number(val) || 0) * 100) / 100;
+  return `${Number.isInteger(n) ? n : Number(n.toFixed(2))}h`;
+}
+
+function timeGroupLabel(cat) {
+  if (cat === "sleep") return "Cố định / Ngủ";
+  if (cat === "work") return "Học tập & Làm việc";
+  if (cat === "free") return "Sinh hoạt & Rảnh";
+  return "Học tập & Làm việc";
+}
+
 function renderTimeAnalytics(data) {
   if (!data) return;
   state.lastAnalytics = data;
@@ -1590,20 +1605,20 @@ function renderTimeAnalytics(data) {
   if (badge) badge.textContent = data.now_hhmm || "--:--";
   if (dateBadge) dateBadge.textContent = formatDayMonth(data.date || state.selectedDate);
   if (liveClock) liveClock.textContent = data.now_hhmm || "--:--";
-  if (usefulCenter) usefulCenter.textContent = `${data.work_hours ?? 0}h / 8h`;
+  if (usefulCenter) usefulCenter.textContent = `${formatHoursClean(data.work_hours ?? 0)} / ${formatHoursClean(data.target_work_hours ?? 8)}`;
   if (sInp && document.activeElement !== sInp && data.sleep_hours !== undefined) sInp.value = data.sleep_hours;
   if (wInp && document.activeElement !== wInp && data.work_hours !== undefined) wInp.value = data.work_hours;
   if (fInp && document.activeElement !== fInp && data.free_hours !== undefined) fInp.value = data.free_hours;
   if (totEl) {
-    const sumH = Math.round(((Number(data.sleep_hours) || 0) + (Number(data.work_hours) || 0) + (Number(data.free_hours) || 0)) * 10) / 10;
+    const sumH = Math.round(((Number(data.sleep_hours) || 0) + (Number(data.work_hours) || 0) + (Number(data.free_hours) || 0)) * 100) / 100;
     totEl.textContent = `Tổng: ${sumH.toFixed(1)}h`;
   }
 
   // Ordered strictly from 12 o'clock North clockwise: (1) Fixed/Sleep -> (2) Work/Study -> (3) Free/Leisure
   const groups = [
-    { key: "sleep", label: "Cố định / Ngủ", mins: data.sleep_minutes || data.hygiene_minutes || 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
-    { key: "work", label: "Học tập & Làm việc", mins: data.actual_work_minutes || data.work_minutes || 0, pct: pcts.work || 0, color: "#38bdf8" },
-    { key: "free", label: "Sinh hoạt & Rảnh", mins: data.free_minutes || 0, pct: pcts.free || 0, color: "#34d399" },
+    { key: "sleep", label: "Cố định / Ngủ", mins: data.sleep_minutes ?? data.hygiene_minutes ?? 480, pct: pcts.sleep ?? pcts.hygiene ?? 33.3, color: "#a78bfa" },
+    { key: "work", label: "Học tập & Làm việc", mins: data.actual_work_minutes ?? data.work_minutes ?? 0, pct: pcts.work || 0, color: "#38bdf8" },
+    { key: "free", label: "Sinh hoạt & Rảnh", mins: data.free_minutes ?? 0, pct: pcts.free || 0, color: "#34d399" },
   ];
 
   // SVG Donut (r=44, circumference = 2*pi*44 ≈ 276.46)
@@ -1629,7 +1644,7 @@ function renderTimeAnalytics(data) {
         (g) => `
         <div class="legend-row">
           <span class="legend-lbl"><i class="legend-dot" style="background:${g.color};"></i>${esc(g.label)}</span>
-          <span class="muted-xs">${g.pct}% (${Math.round(g.mins / 6) / 10}h)</span>
+          <span class="muted-xs">${g.pct}% (${formatHoursClean(g.mins / 60)})</span>
         </div>`
       )
       .join("");
@@ -1656,9 +1671,10 @@ function renderTimeAnalytics(data) {
         const topPct = (blk.start_min / 1440) * 100;
         const hPct = Math.max(1.04, (durMin / 1440) * 100);
         const shortCls = durMin <= 20 ? "is-short" : "";
+        const catCls = `cat-${esc(blk.category || "work")}`;
         const selCls = (state.rulerSelection?.blockIndices || []).includes(idx) ? "is-selected" : "";
         return `
-          <div class="ruler-block-hit ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Click chọn (Ctrl+C/X/V/Del), kéo viền để co giãn (${stepMin}p), kéo giữa để dời">
+          <div class="ruler-block-hit ${catCls} ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)} • ${esc(timeGroupLabel(blk.category))}) • Click chọn (Sửa/Chép/Cắt/Dán/Xóa), double-click sửa chữ, kéo viền co giãn (${stepMin}p)">
             <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
             <span class="ruler-block-label">${esc(blk.start_time)} ${esc(blk.title)}</span>
             <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>
@@ -1695,21 +1711,21 @@ function renderTimeAnalytics(data) {
 }
 
 function balance24hClientValues(changedField, sRaw, wRaw, fRaw) {
-  let s = Math.max(0, Math.min(24, Math.round(Number(sRaw || 0) * 10) / 10));
-  let w = Math.max(0, Math.min(24, Math.round(Number(wRaw || 0) * 10) / 10));
-  let f = Math.max(0, Math.min(24, Math.round(Number(fRaw || 0) * 10) / 10));
+  let s = Math.max(0, Math.min(24, Math.round(Number(sRaw || 0) * 100) / 100));
+  let w = Math.max(0, Math.min(24, Math.round(Number(wRaw || 0) * 100) / 100));
+  let f = Math.max(0, Math.min(24, Math.round(Number(fRaw || 0) * 100) / 100));
   if (changedField === "sleep") {
-    w = Math.min(w, Math.round((24 - s) * 10) / 10);
-    f = Math.max(0, Math.round((24 - s - w) * 10) / 10);
+    w = Math.min(w, Math.round((24 - s) * 100) / 100);
+    f = Math.max(0, Math.round((24 - s - w) * 100) / 100);
   } else if (changedField === "work") {
-    s = Math.min(s, Math.round((24 - w) * 10) / 10);
-    f = Math.max(0, Math.round((24 - s - w) * 10) / 10);
+    s = Math.min(s, Math.round((24 - w) * 100) / 100);
+    f = Math.max(0, Math.round((24 - s - w) * 100) / 100);
   } else {
     if (s + f > 24) {
-      s = Math.max(0, Math.round((24 - f) * 10) / 10);
+      s = Math.max(0, Math.round((24 - f) * 100) / 100);
       w = 0;
     } else {
-      w = Math.max(0, Math.round((24 - s - f) * 10) / 10);
+      w = Math.max(0, Math.round((24 - s - f) * 100) / 100);
     }
   }
   return { sleep_hours: s, work_hours: w, free_hours: f };
@@ -1759,7 +1775,7 @@ window.stepTimeAllocation = async (field, delta) => {
   const idMap = { sleep: "alloc-sleep-hours", work: "alloc-work-hours", free: "alloc-free-hours" };
   const el = document.getElementById(idMap[field]);
   if (!el) return;
-  const nextVal = Math.max(0, Math.min(24, Math.round((Number(el.value || 0) + Number(delta)) * 10) / 10));
+  const nextVal = Math.max(0, Math.min(24, Math.round((Number(el.value || 0) + Number(delta)) * 100) / 100));
   el.value = nextVal;
   await commitTimeAllocation(field);
 };
@@ -1876,19 +1892,29 @@ function setupInteractiveRuler() {
     prev.textContent = `${minToHHMM(lo)}–${hi >= 1440 ? "23:59" : minToHHMM(hi)} (${formatShortDur(hi - lo)})`;
   };
 
-  const openEditor = (lo, hi, clickedBlock = null) => {
+  const openEditor = (lo, hi, clickedBlock = null, focusTitle = false) => {
     const step = getRulerStep();
     const loClamped = Math.max(0, Math.min(1440 - step, lo));
     const hiClamped = Math.max(loClamped + step, Math.min(1439, hi >= 1440 ? 1439 : hi));
     state.rulerEditingItemId = null;
     state.rulerEditingRoutine = null;
+    const catSel = document.getElementById("ruler-edit-category");
+    const autoOpt = catSel?.querySelector('option[value=""]');
 
     if (clickedBlock?.kind === "routine" && clickedBlock.routine_key) {
       state.rulerEditingRoutine = { ...clickedBlock };
       document.getElementById("ruler-edit-start").value = clickedBlock.start_time;
       document.getElementById("ruler-edit-end").value = clickedBlock.end_time === "24:00" ? "23:59" : clickedBlock.end_time;
       document.getElementById("ruler-edit-title").value = clickedBlock.title || "";
+      if (catSel) {
+        if (autoOpt) autoOpt.textContent = `Tự động (${timeGroupLabel(clickedBlock.category || "sleep")})`;
+        catSel.value = "";
+      }
       editorBox.classList.remove("hidden");
+      if (focusTitle) {
+        const inp = document.getElementById("ruler-edit-title");
+        setTimeout(() => { inp?.focus(); inp?.select(); }, 20);
+      }
       return;
     }
 
@@ -1899,19 +1925,29 @@ function setupInteractiveRuler() {
     document.getElementById("ruler-edit-start").value = existing ? existing.start_time : minToHHMM(loClamped);
     document.getElementById("ruler-edit-end").value = existing ? (existing.end_time || minToHHMM(hiClamped)) : minToHHMM(hiClamped);
     document.getElementById("ruler-edit-title").value = existing ? existing.title : "";
+    if (catSel) {
+      const curCat = clickedBlock?.category || existing?.time_category || "";
+      if (autoOpt) autoOpt.textContent = curCat ? `Tự động (${timeGroupLabel(curCat)})` : "Tự động phân nhóm theo tên";
+      catSel.value = "";
+    }
     editorBox.classList.remove("hidden");
+    if (focusTitle) {
+      const inp = document.getElementById("ruler-edit-title");
+      setTimeout(() => { inp?.focus(); inp?.select(); }, 20);
+    }
   };
   window.__openRulerEditor = openEditor;
 
-  const applyRoutineTimeOverride = async (routineBlk, startVal, endVal, titleVal) => {
+  const applyRoutineTimeOverride = async (routineBlk, startVal, endVal, titleVal, categoryOverride = null) => {
     const targetDate = state.selectedDate || getLocalDateStr();
+    const resolvedCategory = categoryOverride !== null ? categoryOverride : (routineBlk.category || "");
     const payload = {
       override_date: targetDate,
       routine_key: routineBlk.routine_key,
       title: titleVal || routineBlk.title,
       start_time: startVal,
       end_time: endVal,
-      category: routineBlk.category || "routine",
+      category: resolvedCategory,
     };
     const res = await api("/api/scheduler/routine-override", {
       method: "POST",
@@ -1928,7 +1964,7 @@ function setupInteractiveRuler() {
     editorBox.classList.add("hidden");
     state.rulerEditingRoutine = null;
     await reloadCurrentScheduleScope();
-    showBanner(`Đã điều chỉnh "${titleVal || routineBlk.title}" ngày ${formatDayMonth(targetDate)}: ${startVal}–${endVal} (Ctrl+Z / Ctrl+Y)`);
+    showBanner(`Đã cập nhật "${res?.title || titleVal || routineBlk.title}" (${startVal}–${endVal}) • Ctrl+Z / Ctrl+Y`);
   };
 
   let dragStartShift = false;
@@ -2064,7 +2100,7 @@ function setupInteractiveRuler() {
     const hitEl = e.target.closest?.(".ruler-block-hit");
     if (!hitEl) return;
     const blk = (state.lastRulerBlocks || [])[Number(hitEl.dataset.ridx)];
-    if (blk) openEditor(blk.start_min, blk.end_min, blk);
+    if (blk) openEditor(blk.start_min, blk.end_min, blk, true);
   });
 
   if (window.PointerEvent) {
@@ -2078,6 +2114,12 @@ function setupInteractiveRuler() {
     window.addEventListener("mouseup", onDragEnd);
   }
 
+  document.getElementById("btn-rsel-edit")?.addEventListener("click", () => {
+    const sel = state.rulerSelection;
+    if (!sel?.blockIndices?.length) return;
+    const blk = (state.lastRulerBlocks || [])[sel.blockIndices[0]];
+    if (blk) openEditor(blk.start_min, blk.end_min, blk, true);
+  });
   document.getElementById("btn-rsel-copy")?.addEventListener("click", rulerCopySelection);
   document.getElementById("btn-rsel-cut")?.addEventListener("click", rulerCutSelection);
   document.getElementById("btn-rsel-paste")?.addEventListener("click", rulerPasteAtSelection);
@@ -2085,7 +2127,7 @@ function setupInteractiveRuler() {
   document.getElementById("btn-rsel-clear")?.addEventListener("click", clearRulerSelection);
   document.getElementById("btn-rsel-new")?.addEventListener("click", () => {
     const sel = state.rulerSelection;
-    if (sel) openEditor(sel.startMin, sel.endMin);
+    if (sel) openEditor(sel.startMin, sel.endMin, null, true);
   });
 
   document.getElementById("btn-ruler-close")?.addEventListener("click", () => {
@@ -2094,32 +2136,60 @@ function setupInteractiveRuler() {
     state.rulerEditingRoutine = null;
   });
 
+  document.getElementById("ruler-edit-title")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveRulerSchedule(false);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      editorBox.classList.add("hidden");
+      state.rulerEditingItemId = null;
+      state.rulerEditingRoutine = null;
+    }
+  });
+
   const saveRulerSchedule = async (markDone) => {
     const startVal = document.getElementById("ruler-edit-start").value || "09:00";
     const endVal = document.getElementById("ruler-edit-end").value || "10:00";
     const titleVal = document.getElementById("ruler-edit-title").value.trim() || "Học tập / Làm việc";
+    const catVal = document.getElementById("ruler-edit-category")?.value || "";
     const sMin = hhmmToMin(startVal);
     const eMin = hhmmToMin(endVal);
-    const dur = eMin > sMin ? eMin - sMin : Math.max(30, 1440 - sMin + eMin);
+    const dur = eMin > sMin ? eMin - sMin : Math.max(15, 1440 - sMin + eMin);
     const targetDate = state.selectedDate || getLocalDateStr();
     try {
       if (state.rulerEditingRoutine) {
-        await applyRoutineTimeOverride(state.rulerEditingRoutine, startVal, endVal, titleVal);
+        const effCat = catVal || (markDone ? "work" : "");
+        await applyRoutineTimeOverride(state.rulerEditingRoutine, startVal, endVal, titleVal, effCat);
         return;
       }
       if (state.rulerEditingItemId && state.scheduleById[state.rulerEditingItemId]) {
         const prev = { ...state.scheduleById[state.rulerEditingItemId] };
-        const undoPrev = { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes || 60, status: prev.status };
-        const patch = { title: titleVal, start_time: startVal, end_time: endVal, duration_minutes: dur };
+        const undoPrev = {
+          title: prev.title,
+          start_time: prev.start_time,
+          end_time: prev.end_time,
+          duration_minutes: prev.duration_minutes || 60,
+          status: prev.status,
+          time_category: prev.time_category || "",
+        };
+        const patch = {
+          title: titleVal,
+          start_time: startVal,
+          end_time: endVal,
+          duration_minutes: dur,
+          time_category: catVal || (markDone ? "work" : ""),
+        };
         if (markDone) patch.status = "done";
         const patched = await api(`/api/scheduler/items/${state.rulerEditingItemId}`, { method: "PATCH", body: JSON.stringify(patch) });
         pushUndoRecord({
           kind: "schedule_patch",
           id: state.rulerEditingItemId,
           patch: undoPrev,
+          redo_patch: patch,
           shifted_routines: patched?.shifted_routines || [],
           resolved_changes: patched?.resolved_changes || null,
-          label: `Sửa trục "${titleVal}"`,
+          label: `Sửa "${titleVal}"`,
         });
       } else {
         const payload = {
@@ -2130,6 +2200,7 @@ function setupInteractiveRuler() {
           duration_minutes: dur,
           item_type: "task",
           priority: 3,
+          time_category: catVal || (markDone ? "work" : ""),
         };
         const created = await api("/api/scheduler/items", { method: "POST", body: JSON.stringify(payload) });
         if (markDone && created?.id) {
@@ -2148,7 +2219,7 @@ function setupInteractiveRuler() {
       editorBox.classList.add("hidden");
       state.rulerEditingItemId = null;
       await reloadCurrentScheduleScope();
-      showBanner(`${markDone ? "Đã ghi nhận Học/Làm" : "Đã xếp lịch"} ${startVal}–${endVal} (Ctrl+Z để hoàn tác)`);
+      showBanner(`${markDone ? "Đã ghi nhận Học/Làm" : "Đã cập nhật"} "${titleVal}" (${startVal}–${endVal}) • Ctrl+Z / Ctrl+Y`);
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -2514,9 +2585,15 @@ function renderZigzagRoadmap(blocks) {
           const checkCtrl = isItem
             ? `<button type="button" class="check-btn zigzag-node-check ${isDone ? "checked" : ""}" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
             : "";
+          const editCtrl = (isItem || b.routine_key)
+            ? `<button type="button" class="zigzag-node-edit" onclick="event.stopPropagation(); openZigzagInlineEdit(${flatIdx})" title="Sửa chữ & phân nhóm">${svgIcon("edit", true)}</button>`
+            : "";
           const clickAttr = isItem
             ? `onclick="jumpToTimelineItem(${b.item_id})"`
             : `onclick="switchMainTab('schedule')"`;
+          const dblClickAttr = (isItem || b.routine_key)
+            ? `ondblclick="event.stopPropagation(); openZigzagInlineEdit(${flatIdx})"`
+            : "";
           const arrowEl =
             cIdx < rowItems.length - 1
               ? `<span class="zigzag-arrow" style="grid-column:${arrowCol};grid-row:1;">${arrowSvg(dir)}</span>`
@@ -2532,7 +2609,9 @@ function renderZigzagRoadmap(blocks) {
                  ondrop="onZigzagDrop(event, ${flatIdx})"
                  ondragend="onZigzagDragEnd(event)"
                  ${clickAttr}
-                 title="${esc(b.title)} (Kéo-thả để đổi vị trí)">
+                 ${dblClickAttr}
+                 title="${esc(b.title)} (Kéo-thả đổi vị trí • Double-click hoặc bấm bút chì để sửa chữ)">
+              ${editCtrl}
               ${checkCtrl}
               <span class="zigzag-node-title">${esc(b.title)}</span>
             </div>
@@ -2548,7 +2627,132 @@ function renderZigzagRoadmap(blocks) {
       return `<div class="zigzag-row ${isRev ? "reverse" : ""}">${cardsHtml}</div>${turnHtml}`;
     })
     .join("");
+
+  if (state.zigzagInlineEditIdx !== null && nodes[state.zigzagInlineEditIdx]) {
+    const edNode = nodes[state.zigzagInlineEditIdx];
+    const curCat = edNode.time_category || edNode.category || "";
+    const barHtml = `
+      <div id="zigzag-inline-edit-bar" class="zigzag-inline-edit-bar" onclick="event.stopPropagation()">
+        <div class="muted-xs">Sửa ô "${esc(edNode.title)}" (${esc(edNode.start_time || "")}${edNode.end_time ? `–${esc(edNode.end_time)}` : ""})</div>
+        <input type="text" id="zz-edit-title" value="${esc(edNode.title || "")}" placeholder="Nhập tên công việc (Enter lưu, Esc hủy)..." onkeydown="handleZigzagInlineKey(event, ${state.zigzagInlineEditIdx})" />
+        <select id="zz-edit-cat" title="Phân nhóm biểu đồ 24h">
+          <option value="">Tự động (${esc(timeGroupLabel(curCat))})</option>
+          <option value="sleep">Cố định / Ngủ</option>
+          <option value="work">Học tập &amp; Làm việc</option>
+          <option value="free">Sinh hoạt &amp; Rảnh</option>
+        </select>
+        <div class="zigzag-inline-edit-actions">
+          <button type="button" class="btn btn-ghost btn-xs" onclick="cancelZigzagInlineEdit()">Hủy</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="saveZigzagInlineEdit(${state.zigzagInlineEditIdx})">Lưu</button>
+        </div>
+      </div>
+    `;
+    box.insertAdjacentHTML("beforeend", barHtml);
+  }
 }
+
+async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
+  const cleanTitle = String(rawTitle || "").trim();
+  if (!cleanTitle) {
+    showBanner("Tên công việc không được để trống.", true);
+    return false;
+  }
+  const targetDate = state.selectedDate || getLocalDateStr();
+  try {
+    if (block.item_id) {
+      const prev = state.scheduleById[block.item_id] || block;
+      const undoPrev = {
+        title: prev.title,
+        time_category: prev.time_category || "",
+      };
+      const patch = {
+        title: cleanTitle,
+        time_category: rawCategory || "",
+      };
+      const patched = await api(`/api/scheduler/items/${block.item_id}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      pushUndoRecord({
+        kind: "schedule_patch",
+        id: block.item_id,
+        patch: undoPrev,
+        redo_patch: patch,
+        label: `Sửa chữ "${cleanTitle}"`,
+      });
+      state.inlineTextEditKey = null;
+      state.zigzagInlineEditIdx = null;
+      await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+      const grp = timeGroupLabel(patched?.time_category || rawCategory || "work");
+      showBanner(`Đã cập nhật "${patched?.title || cleanTitle}" • Nhóm: ${grp} (Ctrl+Z / Ctrl+Y)`);
+      return true;
+    }
+    if (block.routine_key) {
+      const payload = {
+        override_date: targetDate,
+        routine_key: block.routine_key,
+        title: cleanTitle,
+        start_time: block.start_time || "00:00",
+        end_time: block.end_time || "08:00",
+        category: rawCategory || "",
+      };
+      const res = await api("/api/scheduler/routine-override", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      pushUndoRecord({
+        kind: "routine_override",
+        override_date: targetDate,
+        routine_key: block.routine_key,
+        prior_override: res?.previous_override || null,
+        redo_override: payload,
+        label: `Sửa chữ "${cleanTitle}"`,
+      });
+      state.inlineTextEditKey = null;
+      state.zigzagInlineEditIdx = null;
+      await reloadCurrentScheduleScope();
+      const grp = timeGroupLabel(res?.category || rawCategory || "sleep");
+      showBanner(`Đã cập nhật "${res?.title || cleanTitle}" • Nhóm: ${grp} (Ctrl+Z / Ctrl+Y)`);
+      return true;
+    }
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+  return false;
+}
+
+window.openZigzagInlineEdit = (idx) => {
+  state.zigzagInlineEditIdx = idx;
+  renderZigzagRoadmap(state.lastTimelineBlocks || []);
+  setTimeout(() => {
+    const inp = document.getElementById("zz-edit-title");
+    inp?.focus();
+    inp?.select();
+  }, 20);
+};
+
+window.cancelZigzagInlineEdit = () => {
+  state.zigzagInlineEditIdx = null;
+  renderZigzagRoadmap(state.lastTimelineBlocks || []);
+};
+
+window.handleZigzagInlineKey = (e, idx) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    window.saveZigzagInlineEdit(idx);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    window.cancelZigzagInlineEdit();
+  }
+};
+
+window.saveZigzagInlineEdit = async (idx) => {
+  const node = (state.zigzagNodes || [])[idx];
+  const inp = document.getElementById("zz-edit-title");
+  const catSel = document.getElementById("zz-edit-cat");
+  if (!node || !inp) return;
+  await saveInlineBlockTextEdit(node, inp.value, catSel ? catSel.value : "");
+};
 
 window.onZigzagDragStart = (e, idx) => {
   state.zigzagDragIdx = idx;
@@ -2686,6 +2890,8 @@ function renderTimeline(blocks) {
 
       const isRoutine = !isItem && Boolean(b.routine_key);
       const isInlineRoutineEdit = isRoutine && state.inlineRoutineEditKey === b.routine_key;
+      const textEditKey = isItem ? `item:${b.item_id}` : isRoutine ? `routine:${b.routine_key}` : "";
+      const isInlineTextEdit = Boolean(textEditKey) && state.inlineTextEditKey === textEditKey;
 
       const timeNode = isItem
         ? (isInlineEdit
@@ -2715,21 +2921,42 @@ function renderTimeline(blocks) {
         b.goal_title ? `<span class="tl-goal-chip" title="Mục tiêu: ${esc(b.goal_title)}">${svgIcon("target", true)} ${esc(b.goal_title)}</span>` : "",
       ].filter(Boolean);
 
-      let rightControls = "";
+      const safeEditKey = esc(textEditKey).replace(/'/g, "&#39;");
+      const editBtn = textEditKey
+        ? `<button type="button" class="btn-icon tl-btn-edit-text" onclick="openInlineTextEdit('${safeEditKey}', event)" title="Sửa chữ & phân nhóm">${svgIcon("edit", true)}</button>`
+        : "";
+
+      let rightControls = editBtn;
       if (isItem) {
         const nextStatus = isDone ? "pending" : "done";
         rightControls = `
+          ${editBtn}
           <button class="check-btn ${isDone ? "checked" : ""}" onclick="markItemDone(${b.item_id}, '${nextStatus}')" title="Hoàn thành">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${b.item_id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         `;
       }
+
+      const curCat = b.time_category || b.category || "";
+      const titleNode = isInlineTextEdit
+        ? `<div class="tl-inline-text-edit" onclick="event.stopPropagation()">
+             <input type="text" id="tl-text-edit-input" value="${esc(b.title)}" placeholder="Nhập tên việc (Enter lưu, Esc hủy)..." onkeydown="handleInlineTextKey(event, '${safeEditKey}')" />
+             <select id="tl-text-edit-cat" title="Phân nhóm biểu đồ 24h">
+               <option value="">Tự động (${esc(timeGroupLabel(curCat))})</option>
+               <option value="sleep">Cố định / Ngủ</option>
+               <option value="work">Học tập &amp; Làm việc</option>
+               <option value="free">Sinh hoạt &amp; Rảnh</option>
+             </select>
+             <button type="button" class="btn btn-primary btn-xs" onclick="saveInlineTextEdit('${safeEditKey}')">Lưu</button>
+             <button type="button" class="btn btn-ghost btn-xs" onclick="cancelInlineTextEdit()">Hủy</button>
+           </div>`
+        : `<div class="tl-title ${textEditKey ? "tl-title-editable" : ""}" ${textEditKey ? `ondblclick="openInlineTextEdit('${safeEditKey}', event)" title="Double-click hoặc bấm bút chì để sửa chữ"` : ""}>${esc(b.title)}</div>`;
 
       return `
         <div class="tl-item ${urg.cls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
             <div class="tl-title-row">
               ${renderStatusRingSvg(isDone, isNowActive)}
-              <div class="tl-title">${esc(b.title)}</div>
+              ${titleNode}
               ${renderSignalBarsSvg(urg)}
             </div>
             <div class="tl-sub">${subParts.join("")}</div>
@@ -2740,6 +2967,55 @@ function renderTimeline(blocks) {
     })
     .join("");
 }
+
+window.openInlineTextEdit = (key, e) => {
+  e?.stopPropagation();
+  state.inlineTimeEditId = null;
+  state.inlineRoutineEditKey = null;
+  state.inlineTextEditKey = key;
+  renderTimeline(state.lastTimelineBlocks || []);
+  renderUntimed(state.lastUntimedItems || []);
+  setTimeout(() => {
+    const inp = document.getElementById("tl-text-edit-input");
+    inp?.focus();
+    inp?.select();
+  }, 20);
+};
+
+window.cancelInlineTextEdit = () => {
+  state.inlineTextEditKey = null;
+  renderTimeline(state.lastTimelineBlocks || []);
+  renderUntimed(state.lastUntimedItems || []);
+};
+
+window.handleInlineTextKey = (e, key) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    window.saveInlineTextEdit(key);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    window.cancelInlineTextEdit();
+  }
+};
+
+window.saveInlineTextEdit = async (key) => {
+  const inp = document.getElementById("tl-text-edit-input");
+  const catSel = document.getElementById("tl-text-edit-cat");
+  if (!inp) return;
+  let targetBlock = null;
+  if (key.startsWith("item:")) {
+    const id = Number(key.slice(5));
+    targetBlock = (state.lastTimelineBlocks || []).find((b) => b.item_id === id)
+      || (state.lastUntimedItems || []).find((u) => u.id === id)
+      || state.scheduleById[id];
+    if (targetBlock && !targetBlock.item_id) targetBlock = { ...targetBlock, item_id: targetBlock.id };
+  } else if (key.startsWith("routine:")) {
+    const rk = key.slice(8);
+    targetBlock = (state.lastTimelineBlocks || []).find((b) => b.routine_key === rk);
+  }
+  if (!targetBlock) return;
+  await saveInlineBlockTextEdit(targetBlock, inp.value, catSel ? catSel.value : "");
+};
 
 window.openInlineRoutineTimeEdit = (routineKey, e) => {
   e?.stopPropagation();
@@ -2841,6 +3117,7 @@ window.saveInlineTimeEdit = async (itemId) => {
 };
 
 function renderUntimed(items) {
+  state.lastUntimedItems = items || [];
   const sec = document.getElementById("untimed-section");
   const el = document.getElementById("untimed-list");
   if (!items.length) {
@@ -2851,13 +3128,29 @@ function renderUntimed(items) {
   el.innerHTML = items
     .map((i) => {
       const urg = classifyUrgency(i.target_date || state.selectedDate, i.item_type);
+      const editKey = `item:${i.id}`;
+      const isEditing = state.inlineTextEditKey === editKey;
+      const titleHtml = isEditing
+        ? `<div class="tl-inline-text-edit" onclick="event.stopPropagation()">
+             <input type="text" id="tl-text-edit-input" value="${esc(i.title)}" onkeydown="handleInlineTextKey(event, '${editKey}')" />
+             <select id="tl-text-edit-cat" title="Phân nhóm biểu đồ 24h">
+               <option value="">Tự động (${esc(timeGroupLabel(i.time_category || ""))})</option>
+               <option value="sleep">Cố định / Ngủ</option>
+               <option value="work">Học tập &amp; Làm việc</option>
+               <option value="free">Sinh hoạt &amp; Rảnh</option>
+             </select>
+             <button type="button" class="btn btn-primary btn-xs" onclick="saveInlineTextEdit('${editKey}')">Lưu</button>
+             <button type="button" class="btn btn-ghost btn-xs" onclick="cancelInlineTextEdit()">Hủy</button>
+           </div>`
+        : `<div class="tl-title-editable" ondblclick="openInlineTextEdit('${editKey}', event)"><span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>`;
       return `
       <div class="editor-row ${urg.cls} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
-          <div><span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>
+          ${titleHtml}
           <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
         </div>
         <div class="tl-actions">
+          <button type="button" class="btn-icon tl-btn-edit-text" onclick="openInlineTextEdit('${editKey}', event)" title="Sửa chữ">${svgIcon("edit", true)}</button>
           <button class="check-btn ${i.status === "done" ? "checked" : ""}" onclick="markItemDone(${i.id}, '${i.status === "done" ? "pending" : "done"}')">${svgIcon("check", true)}</button>
           <button class="btn-icon" onclick="deleteScheduleItem(${i.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
         </div>
@@ -5184,6 +5477,7 @@ function renderRulerSelectionToolbar() {
   const rng = `${minToHHMM(sel.startMin)}–${sel.endMin >= 1440 ? "24:00" : minToHHMM(sel.endMin)}`;
   if (lbl) lbl.textContent = cnt ? `${rng} • ${cnt} mục` : `${rng} • Trống`;
   const hasBlocks = cnt > 0;
+  document.getElementById("btn-rsel-edit")?.classList.toggle("hidden", !hasBlocks);
   document.getElementById("btn-rsel-copy")?.classList.toggle("hidden", !hasBlocks);
   document.getElementById("btn-rsel-cut")?.classList.toggle("hidden", !hasBlocks);
   document.getElementById("btn-rsel-del")?.classList.toggle("hidden", !hasBlocks);
@@ -5207,6 +5501,7 @@ function rulerCopySelection() {
         item_type: full?.item_type || "task",
         priority: full?.priority || 3,
         goal_id: full?.goal_id || null,
+        time_category: full?.time_category || b.category || "",
       };
     }),
   };
@@ -5291,6 +5586,7 @@ async function rulerPasteAtSelection() {
           item_type: ci.item_type || "task",
           priority: Math.max(1, Math.min(4, Number(ci.priority) || 3)),
           goal_id: ci.goal_id || null,
+          time_category: ci.time_category || "",
         }),
       });
       if (res?.id) createdIds.push(res.id);

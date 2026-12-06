@@ -30,6 +30,7 @@ class VoiceApplyItem(BaseModel):
     priority: int = 3
     goal_id: int | None = None
     notes: str = ""
+    time_category: str = ""
 
 
 class VoiceApplyPayload(BaseModel):

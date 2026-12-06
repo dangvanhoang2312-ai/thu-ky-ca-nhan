@@ -22,6 +22,7 @@ class ScheduleCreatePayload(BaseModel):
     goal_id: int | None = None
     location: str = ""
     notes: str = ""
+    time_category: str = ""
     allow_routine_override: bool = True
     auto_resolve_conflicts: bool = True
 
@@ -38,6 +39,7 @@ class ScheduleUpdatePayload(BaseModel):
     location: str | None = None
     notes: str | None = None
     goal_id: int | None = None
+    time_category: str | None = None
     allow_routine_override: bool = True
     auto_resolve_conflicts: bool = True
 

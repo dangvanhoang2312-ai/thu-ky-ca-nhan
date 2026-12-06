@@ -18,7 +18,13 @@ from modules.capture.gemini_client import (
     _extract_json_block,
     post_generate_content_with_fallback,
 )
-from modules.scheduler.engine import classify_task_urgency, routine_applies_to_date, time_to_minutes
+from modules.scheduler.engine import (
+    classify_task_urgency,
+    classify_time_group,
+    routine_applies_to_date,
+    strip_stale_time_range,
+    time_to_minutes,
+)
 
 
 class GenerateSummaryPayload(BaseModel):
@@ -267,25 +273,16 @@ class JournalService:
                 w = 1440 - s - f
 
         with self.ctx.db.session() as conn:
-            done_rows = self.ctx.db.rows_to_dicts(
-                conn.execute(
-                    "SELECT duration_minutes, source FROM schedule_items WHERE target_date = ? AND status = 'done'",
-                    (resolved_date,),
-                ).fetchall()
-            )
-            chk_rows = self.ctx.db.rows_to_dicts(
-                conn.execute(
-                    "SELECT duration_minutes FROM time_checkins WHERE log_date = ? AND category = 'work'",
-                    (resolved_date,),
-                ).fetchall()
-            )
-            base_work = sum(
-                max(5, int(r.get("duration_minutes") or 60))
-                for r in done_rows
-                if r.get("source") != "free_optimized"
-            ) + sum(max(5, int(c.get("duration_minutes") or 30)) for c in chk_rows)
-            work_offset = w - base_work
-            now = utc_now_iso()
+            cur_morning = conn.execute(
+                "SELECT work_offset_minutes FROM daily_morning_logs WHERE log_date = ?",
+                (resolved_date,),
+            ).fetchone()
+            prev_offset = int(cur_morning["work_offset_minutes"] or 0) if cur_morning else 0
+        cur_an = self.compute_daily_time_analytics(resolved_date)
+        base_work = max(0, int(cur_an.get("actual_work_minutes") or 0) - prev_offset)
+        work_offset = w - base_work
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
             conn.execute(
                 """
                 INSERT INTO daily_morning_logs(
@@ -298,6 +295,19 @@ class JournalService:
                 """,
                 (resolved_date, s, work_offset, now),
             )
+            # If a single-date sleep-default override exists, sync its end_time cleanly so slot sum matches stepper
+            ov_sleep = conn.execute(
+                "SELECT * FROM daily_routine_overrides WHERE override_date = ? AND routine_key = 'sleep-default'",
+                (resolved_date,),
+            ).fetchone()
+            if ov_sleep is not None:
+                st_m = time_to_minutes(ov_sleep["start_time"])
+                new_end_m = min(1440, st_m + s)
+                end_str = "24:00" if new_end_m == 1440 else f"{new_end_m // 60:02d}:{new_end_m % 60:02d}"
+                conn.execute(
+                    "UPDATE daily_routine_overrides SET end_time = ?, updated_at = ? WHERE override_date = ? AND routine_key = 'sleep-default'",
+                    (end_str, now, resolved_date),
+                )
         self.record_event(
             "time_allocation_updated",
             f"Cân đối 24h: Ngủ {round(s / 60.0, 1)}h • Học/Làm {round(w / 60.0, 1)}h • Rảnh {round(f / 60.0, 1)}h",
@@ -454,6 +464,9 @@ class JournalService:
             if morning and "work_offset_minutes" in morning.keys() and morning["work_offset_minutes"] is not None
             else 0
         )
+        def _slot_cat(group_key: str) -> str:
+            return "hygiene" if group_key == "sleep" else ("free" if group_key == "free" else "work")
+
         has_sleep_routine = any(
             routine_applies_to_date(r.get("days_of_week", "daily"), target_d)
             and ("ngủ" in (r.get("title") or "").lower() or "sleep" in (r.get("title") or "").lower() or r.get("category") == "sleep")
@@ -461,24 +474,24 @@ class JournalService:
         )
         sleep_ov = routine_overrides.get("sleep-default")
         ruler_blocks: list[dict[str, Any]] = []
-        ov_sleep_mins = 0
         has_sleep_override = sleep_ov is not None or any(k.startswith("sleep-default::") for k in routine_overrides)
         if sleep_ov is not None:
             ms = time_to_minutes(sleep_ov["start_time"])
             me = time_to_minutes(sleep_ov["end_time"])
             if me > ms:
-                ov_sleep_mins += me - ms
-                _fill_range(ms, me, "hygiene")
+                clean_st = strip_stale_time_range(sleep_ov["title"]) or "Giờ ngủ"
+                grp = classify_time_group(clean_st, item_type="fixed_routine", explicit_category=sleep_ov.get("category", "sleep"))
+                _fill_range(ms, me, _slot_cat(grp))
                 ruler_blocks.append(
                     {
                         "kind": "routine",
                         "routine_key": "sleep-default",
-                        "title": sleep_ov["title"],
+                        "title": clean_st,
                         "start_time": sleep_ov["start_time"],
                         "end_time": sleep_ov["end_time"],
                         "start_min": ms,
                         "end_min": me,
-                        "category": "sleep",
+                        "category": grp,
                     }
                 )
         elif morning and morning["sleep_time"] and morning["wake_time"] and (
@@ -492,7 +505,7 @@ class JournalService:
                     {
                         "kind": "routine",
                         "routine_key": "sleep-default",
-                        "title": "Giờ ngủ cố định",
+                        "title": "Giờ ngủ",
                         "start_time": morning["sleep_time"],
                         "end_time": morning["wake_time"],
                         "start_min": ms,
@@ -508,7 +521,7 @@ class JournalService:
                         {
                             "kind": "routine",
                             "routine_key": "sleep-default",
-                            "title": "Giờ ngủ cố định",
+                            "title": "Giờ ngủ",
                             "start_time": "00:00",
                             "end_time": morning["wake_time"],
                             "start_min": 0,
@@ -518,14 +531,14 @@ class JournalService:
                     )
         else:
             def_sleep_end = min(1440, sleep_minutes)
-            _fill_range(0, def_sleep_end, "hygiene")
             if not has_sleep_routine and def_sleep_end > 0 and not has_sleep_override:
+                _fill_range(0, def_sleep_end, "hygiene")
                 end_hhmm = "24:00" if def_sleep_end == 1440 else f"{def_sleep_end // 60:02d}:{def_sleep_end % 60:02d}"
                 ruler_blocks.append(
                     {
                         "kind": "routine",
                         "routine_key": "sleep-default",
-                        "title": "Giờ ngủ cố định",
+                        "title": "Giờ ngủ",
                         "start_time": "00:00",
                         "end_time": end_hhmm,
                         "start_min": 0,
@@ -539,22 +552,21 @@ class JournalService:
                 ms = time_to_minutes(split_ov["start_time"])
                 me = time_to_minutes(split_ov["end_time"])
                 if me > ms:
-                    ov_sleep_mins += me - ms
-                    _fill_range(ms, me, "hygiene")
+                    clean_st = strip_stale_time_range(split_ov["title"]) or "Giờ ngủ"
+                    grp = classify_time_group(clean_st, item_type="fixed_routine", explicit_category=split_ov.get("category", "sleep"))
+                    _fill_range(ms, me, _slot_cat(grp))
                     ruler_blocks.append(
                         {
                             "kind": "routine",
                             "routine_key": split_rk,
-                            "title": split_ov["title"],
+                            "title": clean_st,
                             "start_time": split_ov["start_time"],
                             "end_time": split_ov["end_time"],
                             "start_min": ms,
                             "end_min": me,
-                            "category": split_ov.get("category", "sleep"),
+                            "category": grp,
                         }
                     )
-        if has_sleep_override:
-            sleep_minutes = max(0, min(1440, ov_sleep_mins))
 
         for r in routines:
             if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
@@ -567,17 +579,19 @@ class JournalService:
                 rs_m = time_to_minutes(ov["start_time"]) if ov else s_m
                 re_m = time_to_minutes(ov["end_time"]) if ov else e_m
                 if re_m > rs_m:
-                    _fill_range(rs_m, re_m, "hygiene")
+                    r_title = strip_stale_time_range(ov["title"] if ov else r["title"])
+                    r_grp = classify_time_group(r_title, item_type="fixed_routine", explicit_category=(ov.get("category", "") if ov else r.get("category", "")))
+                    _fill_range(rs_m, re_m, _slot_cat(r_grp))
                     ruler_blocks.append(
                         {
                             "kind": "routine",
                             "routine_key": rk,
-                            "title": ov["title"] if ov else r["title"],
+                            "title": r_title,
                             "start_time": ov["start_time"] if ov else r["start_time"],
                             "end_time": ov["end_time"] if ov else r["end_time"],
                             "start_min": rs_m,
                             "end_min": re_m,
-                            "category": r.get("category", "routine"),
+                            "category": r_grp,
                         }
                     )
             elif e_m < s_m:
@@ -591,17 +605,19 @@ class JournalService:
                     rs_m = time_to_minutes(st)
                     re_m = time_to_minutes(et)
                     if re_m > rs_m:
-                        _fill_range(rs_m, re_m, "hygiene")
+                        r_title = strip_stale_time_range(ov["title"] if ov else r["title"])
+                        r_grp = classify_time_group(r_title, item_type="fixed_routine", explicit_category=(ov.get("category", "") if ov else r.get("category", "")))
+                        _fill_range(rs_m, re_m, _slot_cat(r_grp))
                         ruler_blocks.append(
                             {
                                 "kind": "routine",
                                 "routine_key": rk,
-                                "title": ov["title"] if ov else r["title"],
+                                "title": r_title,
                                 "start_time": st,
                                 "end_time": et,
                                 "start_min": rs_m,
                                 "end_min": re_m,
-                                "category": r.get("category", "routine"),
+                                "category": r_grp,
                             }
                         )
             prefixes = (f"routine-{r['id']}::", f"routine-{r['id']}-am::", f"routine-{r['id']}-pm::")
@@ -611,30 +627,42 @@ class JournalService:
                     rs_m = time_to_minutes(ov["start_time"])
                     re_m = time_to_minutes(ov["end_time"])
                     if re_m > rs_m:
-                        _fill_range(rs_m, re_m, "hygiene")
+                        r_title = strip_stale_time_range(ov["title"])
+                        r_grp = classify_time_group(r_title, item_type="fixed_routine", explicit_category=ov.get("category", r.get("category", "")))
+                        _fill_range(rs_m, re_m, _slot_cat(r_grp))
                         ruler_blocks.append(
                             {
                                 "kind": "routine",
                                 "routine_key": split_rk,
-                                "title": ov["title"],
+                                "title": r_title,
                                 "start_time": ov["start_time"],
                                 "end_time": ov["end_time"],
                                 "start_min": rs_m,
                                 "end_min": re_m,
-                                "category": ov.get("category", r.get("category", "routine")),
+                                "category": r_grp,
                             }
                         )
 
-        # 8-8-8 Work: completed scheduled tasks + quick work check-ins + manual stepper offset
+        # Real-time 24h classification & slot filling for all scheduled items (zero overlap double-counting)
         completed_task_minutes = 0
+        untimed_done_work_minutes = 0
         for it in schedule_rows:
             dur = max(5, int(it.get("duration_minutes") or 60))
-            if it["status"] == "done" and it.get("source") != "free_optimized":
+            grp = classify_time_group(
+                title=it["title"],
+                item_type=it.get("item_type", "task"),
+                explicit_category=it.get("time_category", ""),
+                goal_id=it.get("goal_id"),
+                source=it.get("source", ""),
+            )
+            if it["status"] == "done" and grp == "work":
                 completed_task_minutes += dur
+                if not it.get("start_time"):
+                    untimed_done_work_minutes += dur
             if it.get("start_time"):
                 s_m = time_to_minutes(it["start_time"])
                 e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
-                _fill_range(s_m, e_m, "free" if it.get("source") == "free_optimized" else "work")
+                _fill_range(s_m, e_m, _slot_cat(grp))
                 ruler_blocks.append(
                     {
                         "kind": "task",
@@ -644,7 +672,7 @@ class JournalService:
                         "end_time": it.get("end_time") or f"{e_m // 60:02d}:{e_m % 60:02d}",
                         "start_min": s_m,
                         "end_min": e_m,
-                        "category": "free" if it.get("source") == "free_optimized" else "work",
+                        "category": grp,
                     }
                 )
 
@@ -656,22 +684,24 @@ class JournalService:
                 c_m = time_to_minutes(ck["checkin_time"])
                 _fill_range(c_m - dur, c_m, "work")
 
-        actual_work_minutes = max(0, completed_task_minutes + quick_work_minutes + work_offset_minutes)
+        # Real-time non-overlapping totals directly from the 1440-minute 24h ruler slots (always sums to 24.0h)
+        sleep_minutes = sum(1 for x in slots if x == "hygiene")
+        slot_work_minutes = sum(1 for x in slots if x == "work")
+        actual_work_minutes = max(0, slot_work_minutes + untimed_done_work_minutes + work_offset_minutes)
         capped_work_minutes = min(max(0, 1440 - sleep_minutes), actual_work_minutes)
         free_minutes = max(0, 1440 - sleep_minutes - capped_work_minutes)
 
-        # Reflect stepper allocations cleanly onto the 24h ruler slots (keeping explicit timed slots intact)
-        cur_work_slots = sum(1 for x in slots if x == "work")
-        if capped_work_minutes > cur_work_slots:
-            need = capped_work_minutes - cur_work_slots
+        # Reflect manual stepper offset cleanly onto empty ruler slots
+        if capped_work_minutes > slot_work_minutes:
+            need = capped_work_minutes - slot_work_minutes
             for m in list(range(480, 1440)) + list(range(0, 480)):
                 if need <= 0:
                     break
                 if slots[m] is None:
                     slots[m] = "work"
                     need -= 1
-        elif capped_work_minutes < cur_work_slots and work_offset_minutes < 0:
-            excess = cur_work_slots - capped_work_minutes
+        elif capped_work_minutes < slot_work_minutes and work_offset_minutes < 0:
+            excess = slot_work_minutes - capped_work_minutes
             for m in range(1439, -1, -1):
                 if excess <= 0:
                     break
@@ -682,6 +712,10 @@ class JournalService:
         for m in range(1440):
             if slots[m] is None:
                 slots[m] = "free"
+
+        sleep_hours_val = round(sleep_minutes / 60.0, 2)
+        work_hours_val = round(capped_work_minutes / 60.0, 2)
+        free_hours_val = round(max(0.0, 24.0 - sleep_hours_val - work_hours_val), 2)
 
         pct_sleep = round(sleep_minutes * 100.0 / 1440.0, 1)
         pct_work = round(capped_work_minutes * 100.0 / 1440.0, 1)
@@ -709,15 +743,15 @@ class JournalService:
             "now_hhmm": now_obj.strftime("%H:%M"),
             "now_min": cutoff_min,
             "sleep_minutes": sleep_minutes,
-            "sleep_hours": round(sleep_minutes / 60.0, 1),
+            "sleep_hours": sleep_hours_val,
             "hygiene_minutes": sleep_minutes,
             "work_minutes": capped_work_minutes,
             "actual_work_minutes": actual_work_minutes,
             "completed_task_minutes": completed_task_minutes,
             "quick_work_minutes": quick_work_minutes,
-            "work_hours": round(actual_work_minutes / 60.0, 1),
+            "work_hours": work_hours_val,
             "free_minutes": free_minutes,
-            "free_hours": round(free_minutes / 60.0, 1),
+            "free_hours": free_hours_val,
             "unused_minutes": 0,
             "percentages": {
                 "sleep": pct_sleep,
@@ -1355,7 +1389,10 @@ class JournalService:
         completed_tasks = [t for t in schedule_rows if t["status"] == "done"]
         pending_tasks = [t for t in schedule_rows if t["status"] != "done"]
         analytics = self.compute_daily_time_analytics(resolved_date)
-        total_completed_minutes = int(analytics.get("actual_work_minutes") or sum(int(t.get("duration_minutes") or 0) for t in completed_tasks))
+        total_completed_minutes = int(
+            (analytics.get("completed_task_minutes") or sum(int(t.get("duration_minutes") or 0) for t in completed_tasks))
+            + int(analytics.get("quick_work_minutes") or 0)
+        )
         comparative = self.compute_comparative_stats(resolved_date)
         knowledge_review = self.get_knowledge_review(resolved_date)
         pcts = analytics["percentages"]
