@@ -19,18 +19,62 @@ STOPWORDS = {
 
 
 _FILLER_PAT = re.compile(
-    r"(?:(?<![A-Za-zÀ-ỹ0-9_])(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+)(?![A-Za-zÀ-ỹ0-9_])(?:\s*[,.;…]+)?)",
+    r"(?:(?<![A-Za-zÀ-ỹ0-9_])(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+|thì là mà)(?![A-Za-zÀ-ỹ0-9_])(?:\s*[,.;…]+)?)",
+    re.IGNORECASE,
+)
+
+_VOICE_CONTEXT_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bthư\s+k[ýí]\s+của\s+(?:ho|hoà|hoang|hoàng)\b", re.IGNORECASE), "Thư ký của Hoàng"),
+    (re.compile(r"\bthư\s+kí\b", re.IGNORECASE), "thư ký"),
+    (re.compile(r"\b(?:đét\s*lai|đét-lai|dead\s+line)\b", re.IGNORECASE), "deadline"),
+    (re.compile(r"\b(?:gêm\s*ni|gê\s*mi\s*ni|gem\s*ni)\b", re.IGNORECASE), "Gemini"),
+    (re.compile(r"\b(?:gô\s*gồ|gu\s*gồ)\b", re.IGNORECASE), "Google"),
+    (re.compile(r"\b(?:mi\s*cờ\s*rô|mích\s*rô)\b", re.IGNORECASE), "micro"),
+    (re.compile(r"\b(?:pô\s*mô\s*đô\s*rô)\b", re.IGNORECASE), "Pomodoro"),
+    (re.compile(r"\b(?:zích\s*zắc|dích\s*dắc)\b", re.IGNORECASE), "ziczac"),
+)
+
+_STUTTER_PAT = re.compile(
+    r"\b(cần|phải|làm|học|xem|nộp|họp|viết|đọc|chạy|ôn|gửi|sửa|tạo|mua)\s+\1\b",
     re.IGNORECASE,
 )
 
 
-def stitch_hesitation_transcript(text: str) -> str:
-    """Clean pause ellipses/fillers and stitch hesitant speech segments into one smooth sentence."""
+def normalize_vietnamese_voice_text(text: str) -> str:
+    """Fix common Vietnamese ASR proper-noun/regional glitches, stutters, and redundant fillers."""
     cleaned = re.sub(r"[…]+|\.{2,}", " ", text or "")
     cleaned = _FILLER_PAT.sub(" ", cleaned)
+    for pat, repl in _VOICE_CONTEXT_FIXES:
+        cleaned = pat.sub(repl, cleaned)
+    cleaned = _STUTTER_PAT.sub(r"\1", cleaned)
     cleaned = re.sub(r"\s*,\s*(?=,)", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:-")
     return cleaned
+
+
+def compact_markdown(text: str, max_len: int = 1600) -> str:
+    """Compact prose/notes into crisp, memory-efficient Markdown without redundant blanks or fillers."""
+    if not text:
+        return ""
+    lines: list[str] = []
+    for raw_line in str(text).replace("\r\n", "\n").split("\n"):
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^[•*●▪]+\s*", "- ", ln)
+        ln = _FILLER_PAT.sub(" ", ln)
+        ln = re.sub(r"[ \t]{2,}", " ", ln).strip()
+        if ln:
+            lines.append(ln)
+    out = "\n".join(lines).strip()
+    if len(out) > max_len:
+        out = out[: max_len - 1].rstrip() + "…"
+    return out
+
+
+def stitch_hesitation_transcript(text: str) -> str:
+    """Clean pause ellipses/fillers, normalize Vietnamese proper nouns, and stitch hesitant speech segments."""
+    return normalize_vietnamese_voice_text(text)
 
 
 def classify_user_intent(transcript: str, has_image: bool = False) -> dict[str, Any]:
@@ -305,8 +349,9 @@ class VoicePlannerService:
         from modules.capture.gemini_client import post_generate_content_with_fallback
 
         b64_data = ""
+        ram_buf = bytearray(audio_bytes)
         try:
-            b64_data = base64.b64encode(audio_bytes).decode("ascii")
+            b64_data = base64.b64encode(ram_buf).decode("ascii")
             body = {
                 "contents": [
                     {
@@ -315,9 +360,9 @@ class VoicePlannerService:
                             {"inlineData": {"mimeType": mime_type, "data": b64_data}},
                             {
                                 "text": (
-                                    "Nghe chính xác đoạn ghi âm tiếng Việt này và chuyển thành một câu văn bản tiếng Việt hoàn chỉnh, mạch lạc. "
-                                    "Nếu người nói bị ngắt quãng, im lặng giữa chừng hoặc ngập ngừng ('ừm', 'ờ', 'à'), hãy tự động nối các mảnh câu lại cho liền mạch và bỏ tiếng ngập ngừng. "
-                                    "Chỉ trả về đúng câu nói đã nối hoàn chỉnh, không thêm bình luận hay dấu ngoặc kép."
+                                    "Nghe chính xác đoạn ghi âm tiếng Việt (kể cả nói nhanh hoặc giọng vùng miền), lọc bỏ tạp âm/khoảng lặng và chuyển thành văn bản tiếng Việt đúng chính tả, mạch lạc. "
+                                    "Tự nối các mảnh câu nếu người nói ngập ngừng, bỏ hoàn toàn tiếng đệm ('ừm', 'ờ', 'à'), và chuẩn hóa đúng tên riêng/thuật ngữ (ví dụ: 'Thư ký của Hoàng', 'deadline', 'Gemini', 'Pomodoro'). "
+                                    "Chỉ trả về đúng nội dung văn bản đã chuẩn hóa, không thêm giải thích hay dấu ngoặc kép."
                                 )
                             },
                         ],
@@ -338,9 +383,12 @@ class VoicePlannerService:
             transcript = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
             if not transcript:
                 raise RuntimeError("Không nghe rõ nội dung giọng nói.")
-            return stitch_hesitation_transcript(transcript) or transcript
+            return normalize_vietnamese_voice_text(transcript) or transcript
         finally:
-            # Wipe in-memory audio buffers immediately after transcription
+            # Zero and wipe in-memory audio buffers immediately after transcription (zero disk writes)
+            for i in range(len(ram_buf)):
+                ram_buf[i] = 0
+            ram_buf.clear()
             b64_data = ""
             del audio_bytes
 

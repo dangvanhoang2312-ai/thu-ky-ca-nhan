@@ -1,0 +1,281 @@
+"""User customization preferences & safe JSON Backup/Restore stored in SQLite user_preferences."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from typing import Any
+
+from core.database import DatabaseManager, utc_now_iso
+
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+
+DEFAULT_PREFERENCES: dict[str, Any] = {
+    "urgency_tiers": {
+        "tier_1": {"label": "Cứ từ từ", "color": "#94a3b8", "min_days": 16},
+        "tier_2": {"label": "Chuẩn bị dần đi", "color": "#2dd4bf", "min_days": 8},
+        "tier_3": {"label": "Sắp tới rồi, sắp tới rồi", "color": "#38bdf8", "min_days": 4},
+        "tier_4": {"label": "Em nhắc anh", "color": "#f59e0b", "min_days": 0},
+    },
+    "groups": {
+        "fixed": {"label": "Hàng ngày", "color": "#a78bfa"},
+        "deadline": {"label": "Deadline", "color": "#ef4444"},
+    },
+    "model_888": {
+        "sleep_hours": 8.0,
+        "work_hours": 8.0,
+        "free_hours": 8.0,
+        "sleep_start": "00:00",
+        "sleep_end": "08:00",
+    },
+    "ruler": {
+        "step_minutes": 15,
+    },
+    "conflict_policy": "carve",  # "carve" | "shift" | "split"
+    "display": {
+        "font_scale": "normal",     # "compact" | "normal" | "large"
+        "density": "normal",        # "compact" | "normal" | "comfortable"
+        "show_weekly_goals": True,
+        "show_zigzag": True,
+        "show_history": True,
+        "show_knowledge_review": True,
+        "show_finish_estimate": True,
+    },
+}
+
+BACKUP_TABLES: tuple[str, ...] = (
+    "goals",
+    "fixed_routines",
+    "daily_routine_overrides",
+    "free_time_activities",
+    "schedule_items",
+    "notes",
+    "qa_categories",
+    "qa_items",
+    "daily_knowledge_reviews",
+    "daily_summaries",
+    "daily_morning_logs",
+    "time_checkins",
+    "user_preferences",
+)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _sanitize_hex(val: Any, fallback: str) -> str:
+    s = str(val or "").strip()
+    return s if HEX_COLOR_RE.match(s) else fallback
+
+
+def _sanitize_hhmm(val: Any, fallback: str) -> str:
+    s = str(val or "").strip()
+    return s if HHMM_RE.match(s) else fallback
+
+
+def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate and clamp user preferences while keeping every field complete."""
+    merged = _deep_merge(DEFAULT_PREFERENCES, raw or {})
+
+    # 1. Urgency tiers
+    tiers = merged["urgency_tiers"]
+    defaults_t = DEFAULT_PREFERENCES["urgency_tiers"]
+    for key in ("tier_1", "tier_2", "tier_3", "tier_4"):
+        t = tiers.get(key) if isinstance(tiers.get(key), dict) else {}
+        d = defaults_t[key]
+        lbl = str(t.get("label") or d["label"]).strip()[:48] or d["label"]
+        col = _sanitize_hex(t.get("color"), d["color"])
+        try:
+            md = max(0, min(365, int(t.get("min_days", d["min_days"]))))
+        except (TypeError, ValueError):
+            md = d["min_days"]
+        tiers[key] = {"label": lbl, "color": col, "min_days": md}
+    # Ensure monotonic descending thresholds: tier_1 > tier_2 > tier_3 >= 1, tier_4 = 0
+    tiers["tier_4"]["min_days"] = 0
+    tiers["tier_3"]["min_days"] = max(1, tiers["tier_3"]["min_days"])
+    tiers["tier_2"]["min_days"] = max(tiers["tier_3"]["min_days"] + 1, tiers["tier_2"]["min_days"])
+    tiers["tier_1"]["min_days"] = max(tiers["tier_2"]["min_days"] + 1, tiers["tier_1"]["min_days"])
+
+    # 2. Groups (Hàng ngày / Deadline)
+    groups = merged["groups"]
+    for key in ("fixed", "deadline"):
+        g = groups.get(key) if isinstance(groups.get(key), dict) else {}
+        d = DEFAULT_PREFERENCES["groups"][key]
+        groups[key] = {
+            "label": str(g.get("label") or d["label"]).strip()[:32] or d["label"],
+            "color": _sanitize_hex(g.get("color"), d["color"]),
+        }
+
+    # 3. 8-8-8 default ratios & sleep window
+    m888 = merged["model_888"]
+    try:
+        sh = round(max(1.0, min(16.0, float(m888.get("sleep_hours", 8.0)))), 1)
+    except (TypeError, ValueError):
+        sh = 8.0
+    try:
+        wh = round(max(1.0, min(24.0 - sh, float(m888.get("work_hours", 8.0)))), 1)
+    except (TypeError, ValueError):
+        wh = min(8.0, round(24.0 - sh, 1))
+    fh = round(max(0.0, 24.0 - sh - wh), 1)
+    merged["model_888"] = {
+        "sleep_hours": sh,
+        "work_hours": wh,
+        "free_hours": fh,
+        "sleep_start": _sanitize_hhmm(m888.get("sleep_start"), "00:00"),
+        "sleep_end": _sanitize_hhmm(m888.get("sleep_end"), "08:00"),
+    }
+
+    # 4. Ruler step (15 / 30 / 60 minutes)
+    step = merged.get("ruler", {}).get("step_minutes", 15)
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        step = 15
+    if step not in (15, 30, 60):
+        step = 15
+    merged["ruler"] = {"step_minutes": step}
+
+    # 5. Conflict policy
+    pol = str(merged.get("conflict_policy") or "carve").strip().lower()
+    merged["conflict_policy"] = pol if pol in ("carve", "shift", "split") else "carve"
+
+    # 6. Display options
+    disp = merged.get("display") if isinstance(merged.get("display"), dict) else {}
+    fs = str(disp.get("font_scale") or "normal").strip().lower()
+    dens = str(disp.get("density") or "normal").strip().lower()
+    merged["display"] = {
+        "font_scale": fs if fs in ("compact", "normal", "large") else "normal",
+        "density": dens if dens in ("compact", "normal", "comfortable") else "normal",
+        "show_weekly_goals": bool(disp.get("show_weekly_goals", True)),
+        "show_zigzag": bool(disp.get("show_zigzag", True)),
+        "show_history": bool(disp.get("show_history", True)),
+        "show_knowledge_review": bool(disp.get("show_knowledge_review", True)),
+        "show_finish_estimate": bool(disp.get("show_finish_estimate", True)),
+    }
+    return merged
+
+
+class PreferencesManager:
+    """Manages persistent customization in `user_preferences` and non-destructive JSON Backup/Restore."""
+
+    PREF_KEY = "ui_and_rules"
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+
+    def get_all(self) -> dict[str, Any]:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT pref_json FROM user_preferences WHERE pref_key = ?",
+                (self.PREF_KEY,),
+            ).fetchone()
+        if not row:
+            return copy.deepcopy(DEFAULT_PREFERENCES)
+        try:
+            loaded = json.loads(row["pref_json"] or "{}")
+        except Exception:
+            loaded = {}
+        return sanitize_preferences(loaded if isinstance(loaded, dict) else {})
+
+    def update(self, partial: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_all()
+        merged = sanitize_preferences(_deep_merge(current, partial or {}))
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_preferences(pref_key, pref_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(pref_key) DO UPDATE SET pref_json = excluded.pref_json, updated_at = excluded.updated_at
+                """,
+                (self.PREF_KEY, json.dumps(merged, ensure_ascii=False), now),
+            )
+        return merged
+
+    def reset_defaults(self) -> dict[str, Any]:
+        """Reset ONLY UI/rule preferences to defaults — strictly preserves 100% of user data."""
+        defaults = copy.deepcopy(DEFAULT_PREFERENCES)
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_preferences(pref_key, pref_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(pref_key) DO UPDATE SET pref_json = excluded.pref_json, updated_at = excluded.updated_at
+                """,
+                (self.PREF_KEY, json.dumps(defaults, ensure_ascii=False), now),
+            )
+        return defaults
+
+    def export_backup(self) -> dict[str, Any]:
+        """Export portable JSON backup of all user data & preferences (excluding PIN hashes and API keys)."""
+        tables_data: dict[str, list[dict[str, Any]]] = {}
+        with self.db.session() as conn:
+            for tbl in BACKUP_TABLES:
+                rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                tables_data[tbl] = [dict(r) for r in rows]
+        return {
+            "schema_version": 2,
+            "app": "ThuKyCuaHoang",
+            "exported_at": utc_now_iso(),
+            "preferences": self.get_all(),
+            "tables": tables_data,
+        }
+
+    def restore_backup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Safely merge-restore backup JSON without ever deleting existing user records."""
+        if not isinstance(payload, dict) or not isinstance(payload.get("tables"), dict):
+            raise ValueError("Tệp sao lưu JSON không đúng định dạng (thiếu trường 'tables').")
+
+        tables_in: dict[str, Any] = payload["tables"]
+        restored_counts: dict[str, int] = {}
+
+        with self.db.session() as conn:
+            for tbl in BACKUP_TABLES:
+                rows = tables_in.get(tbl)
+                if not isinstance(rows, list) or not rows:
+                    restored_counts[tbl] = 0
+                    continue
+                valid_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                inserted = 0
+                for rec in rows:
+                    if not isinstance(rec, dict):
+                        continue
+                    # Drop auto-increment id on non-keyed merges so existing IDs never collide/overwrite
+                    filtered = {k: v for k, v in rec.items() if k in valid_cols and (k != "id" or tbl == "qa_categories")}
+                    if not filtered:
+                        continue
+                    cols = list(filtered.keys())
+                    placeholders = ", ".join("?" for _ in cols)
+                    col_sql = ", ".join(cols)
+                    verb = "INSERT OR REPLACE" if tbl == "user_preferences" else "INSERT OR IGNORE"
+                    try:
+                        cur = conn.execute(
+                            f"{verb} INTO {tbl} ({col_sql}) VALUES ({placeholders})",
+                            [filtered[c] for c in cols],
+                        )
+                        if cur.rowcount > 0:
+                            inserted += 1
+                    except Exception:
+                        continue
+                restored_counts[tbl] = inserted
+
+        if isinstance(payload.get("preferences"), dict):
+            self.update(payload["preferences"])
+
+        return {
+            "ok": True,
+            "mode": "safe_merge",
+            "restored_counts": restored_counts,
+            "total_restored": sum(restored_counts.values()),
+            "preferences": self.get_all(),
+        }

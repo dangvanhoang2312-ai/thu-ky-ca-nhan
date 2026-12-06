@@ -74,14 +74,18 @@ const state = {
   customZigzagOrderByDate: {},
   zigzagDragIdx: null,
   pendingConflictRetry: null,
+  prefs: null,
+  overdueExpanded: false,
 };
 
 function classifyUrgency(targetDateStr, itemType = "task") {
+  const groups = state.prefs?.groups || {};
+  const tiers = state.prefs?.urgency_tiers || {};
   if (itemType === "fixed_routine" || itemType === "fixed_class") {
-    return { code: "daily_fixed", label: "Hàng ngày", cls: "cg-fixed" };
+    return { code: "daily_fixed", label: groups.fixed?.label || "Hàng ngày", cls: "cg-fixed" };
   }
   if (itemType === "deadline" || itemType === "exam") {
-    return { code: "deadline", label: "Deadline", cls: "cg-deadline" };
+    return { code: "deadline", label: groups.deadline?.label || "Deadline", cls: "cg-deadline" };
   }
   const todayStr = getLocalDateStr();
   let daysLeft = 0;
@@ -90,15 +94,24 @@ function classifyUrgency(targetDateStr, itemType = "task") {
     const [y, m, d] = targetDateStr.slice(0, 10).split("-").map(Number);
     daysLeft = Math.round((new Date(y, m - 1, d) - new Date(ty, tm - 1, td)) / 86400000);
   }
-  if (daysLeft > 15) return { code: "tier_1", label: "Cứ từ từ", cls: "tier-1" };
-  if (daysLeft >= 8) return { code: "tier_2", label: "Chuẩn bị dần đi", cls: "tier-2" };
-  if (daysLeft >= 4) return { code: "tier_3", label: "Sắp tới rồi, sắp tới rồi", cls: "tier-3" };
-  return { code: "tier_4", label: "Em nhắc anh", cls: "tier-4" };
+  const t1Days = Number(tiers.tier_1?.min_days ?? 16);
+  const t2Days = Number(tiers.tier_2?.min_days ?? 8);
+  const t3Days = Number(tiers.tier_3?.min_days ?? 4);
+  if (daysLeft >= t1Days) return { code: "tier_1", label: tiers.tier_1?.label || "Cứ từ từ", cls: "tier-1" };
+  if (daysLeft >= t2Days) return { code: "tier_2", label: tiers.tier_2?.label || "Chuẩn bị dần đi", cls: "tier-2" };
+  if (daysLeft >= t3Days) return { code: "tier_3", label: tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi", cls: "tier-3" };
+  return { code: "tier_4", label: tiers.tier_4?.label || "Em nhắc anh", cls: "tier-4" };
 }
 
 function priorityLabel(p) {
   const n = Math.max(1, Math.min(4, Number(p) || 3));
-  const map = { 1: "Cứ từ từ", 2: "Chuẩn bị dần đi", 3: "Sắp tới rồi, sắp tới rồi", 4: "Em nhắc anh" };
+  const tiers = state.prefs?.urgency_tiers || {};
+  const map = {
+    1: tiers.tier_1?.label || "Cứ từ từ",
+    2: tiers.tier_2?.label || "Chuẩn bị dần đi",
+    3: tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi",
+    4: tiers.tier_4?.label || "Em nhắc anh",
+  };
   return map[n];
 }
 
@@ -121,7 +134,16 @@ function stitchSpokenTranscript(partsOrText) {
   const raw = Array.isArray(partsOrText) ? partsOrText.filter(Boolean).join(" ") : String(partsOrText || "");
   return raw
     .replace(/[…]+|\.{2,}/g, " ")
-    .replace(/(?:^|[\s,;]+)(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+)(?=$|[\s,;!?]+)/gi, " ")
+    .replace(/(?:^|[\s,;]+)(?:ừm+|ờm+|ừ|ờ|à|ơ|uh+|um+|thì là mà)(?=$|[\s,;!?]+)/gi, " ")
+    .replace(/\bthư\s+k[ýí]\s+của\s+(?:ho|hoà|hoang|hoàng)\b/gi, "Thư ký của Hoàng")
+    .replace(/\bthư\s+kí\b/gi, "thư ký")
+    .replace(/\b(?:đét\s*lai|đét-lai|dead\s+line)\b/gi, "deadline")
+    .replace(/\b(?:gêm\s*ni|gê\s*mi\s*ni|gem\s*ni)\b/gi, "Gemini")
+    .replace(/\b(?:gô\s*gồ|gu\s*gồ)\b/gi, "Google")
+    .replace(/\b(?:mi\s*cờ\s*rô|mích\s*rô)\b/gi, "micro")
+    .replace(/\b(?:pô\s*mô\s*đô\s*rô)\b/gi, "Pomodoro")
+    .replace(/\b(?:zích\s*zắc|dích\s*dắc)\b/gi, "ziczac")
+    .replace(/\b(cần|phải|làm|học|xem|nộp|họp|viết|đọc|chạy|ôn|gửi|sửa|tạo|mua)\s+\1\b/gi, "$1")
     .replace(/\s*,\s*(?=,)/g, "")
     .replace(/\s+/g, " ")
     .replace(/^[\s,.;:-]+|[\s,.;:-]+$/g, "");
@@ -199,56 +221,16 @@ async function undoLastAction() {
     } else if (rec.kind === "schedule_patch") {
       await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ ...rec.patch, allow_routine_override: true }),
+        body: JSON.stringify({ ...rec.patch, allow_routine_override: true, auto_resolve_conflicts: false }),
       });
-      if (Array.isArray(rec.shifted_routines)) {
-        for (const sr of rec.shifted_routines) {
-          if (sr.had_prior_override && sr.prior_override) {
-            await api("/api/scheduler/routine-override", {
-              method: "POST",
-              body: JSON.stringify({
-                override_date: sr.override_date,
-                routine_key: sr.routine_key,
-                title: sr.prior_override.title,
-                start_time: sr.prior_override.start_time,
-                end_time: sr.prior_override.end_time,
-                category: sr.prior_override.category || "routine",
-              }),
-            });
-          } else {
-            await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(sr.override_date)}&routine_key=${encodeURIComponent(sr.routine_key)}`, {
-              method: "DELETE",
-            });
-          }
-        }
-      }
+      await revertResolvedChanges(rec.resolved_changes, rec.shifted_routines);
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "schedule_created") {
       const ids = Array.isArray(rec.ids) ? rec.ids : [rec.id];
       for (const itemId of ids) {
         await api(`/api/scheduler/items/${itemId}`, { method: "DELETE" }).catch(() => {});
       }
-      if (Array.isArray(rec.shifted_routines)) {
-        for (const sr of rec.shifted_routines) {
-          if (sr.had_prior_override && sr.prior_override) {
-            await api("/api/scheduler/routine-override", {
-              method: "POST",
-              body: JSON.stringify({
-                override_date: sr.override_date,
-                routine_key: sr.routine_key,
-                title: sr.prior_override.title,
-                start_time: sr.prior_override.start_time,
-                end_time: sr.prior_override.end_time,
-                category: sr.prior_override.category || "routine",
-              }),
-            });
-          } else {
-            await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(sr.override_date)}&routine_key=${encodeURIComponent(sr.routine_key)}`, {
-              method: "DELETE",
-            });
-          }
-        }
-      }
+      await revertResolvedChanges(rec.resolved_changes, rec.shifted_routines);
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "routine_override") {
       if (rec.prior_override) {
@@ -644,10 +626,13 @@ function closeQuickEditModal() {
   state.quickEditTarget = null;
   document.getElementById("quick-edit-modal")?.classList.add("hidden");
 }
-function openSettingsModal() {
+function openSettingsModal(defaultTab = "customize") {
   document.getElementById("current-pin-group").classList.toggle("hidden", !state.pinEnabled);
   document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
   document.getElementById("pin-setup-msg").textContent = "";
+  if (state.prefs) populatePreferencesForm(state.prefs);
+  const tabName = typeof defaultTab === "string" && defaultTab ? defaultTab : "customize";
+  switchSettingsTab(tabName);
   document.getElementById("settings-modal").classList.remove("hidden");
 }
 function closeSettingsModal() { document.getElementById("settings-modal").classList.add("hidden"); }
@@ -951,14 +936,53 @@ function encodePCMChunksToWavBuffer(chunks, inputSampleRate) {
     }
   }
 
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  // In-RAM silence gate + noise floor trim (compresses >0.9s dead air, trims quiet head/tail, soft peak normalize)
+  const frameSize = 400; // 25ms @ 16kHz
+  const rmsThreshold = 0.008;
+  const maxSilentFrames = 14; // keep up to ~350ms natural pause
+  const keptParts = [];
+  let keptTotal = 0;
+  let silentRun = 0;
+  let peak = 0.0001;
+  for (let pos = 0; pos < samples.length; pos += frameSize) {
+    const end = Math.min(samples.length, pos + frameSize);
+    let sumSq = 0;
+    for (let j = pos; j < end; j++) {
+      const v = samples[j];
+      sumSq += v * v;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - pos));
+    if (rms >= rmsThreshold) {
+      silentRun = 0;
+      keptParts.push(samples.subarray(pos, end));
+      keptTotal += end - pos;
+    } else if (keptTotal > 0 && silentRun < maxSilentFrames) {
+      silentRun += 1;
+      keptParts.push(samples.subarray(pos, end));
+      keptTotal += end - pos;
+    }
+  }
+  let gated = samples;
+  if (keptTotal >= targetRate * 0.25) {
+    gated = new Float32Array(keptTotal);
+    let off = 0;
+    for (const part of keptParts) {
+      gated.set(part, off);
+      off += part.length;
+    }
+  }
+  const gainBoost = peak > 0.02 && peak < 0.7 ? Math.min(2.2, 0.85 / peak) : 1.0;
+
+  const buffer = new ArrayBuffer(44 + gated.length * 2);
   const view = new DataView(buffer);
   const writeStr = (pos, str) => {
     for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
   };
 
   writeStr(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * 2, true);
+  view.setUint32(4, 36 + gated.length * 2, true);
   writeStr(8, "WAVE");
   writeStr(12, "fmt ");
   view.setUint32(16, 16, true);
@@ -969,15 +993,16 @@ function encodePCMChunksToWavBuffer(chunks, inputSampleRate) {
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   writeStr(36, "data");
-  view.setUint32(40, samples.length * 2, true);
+  view.setUint32(40, gated.length * 2, true);
 
   let idx = 44;
-  for (let i = 0; i < samples.length; i++, idx += 2) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
+  for (let i = 0; i < gated.length; i++, idx += 2) {
+    const clamped = Math.max(-1, Math.min(1, gated[i] * gainBoost));
     view.setInt16(idx, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
   }
   merged.fill(0);
   if (samples !== merged) samples.fill(0);
+  if (gated !== samples && gated !== merged) gated.fill(0);
   return buffer;
 }
 
@@ -1427,37 +1452,46 @@ function renderTimeAnalytics(data) {
       .join("");
   }
 
-  // 24h ruler (00:00 - 24:00) with clickable/draggable 2-way task & routine blocks
+  // 24h ruler (00:00 - 24:00, default 15-min / 96-slot precision) with draggable body & edge resize handles
   const ruler = document.getElementById("day-ruler-track");
+  const stepBadge = document.getElementById("ruler-step-badge");
+  const stepMin = Number(state.prefs?.ruler?.step_minutes || data.ruler_step_minutes || 15);
+  if (stepBadge) stepBadge.textContent = `${stepMin}p`;
   if (ruler) {
     state.lastRulerBlocks = data.ruler_blocks || [];
     const segsHtml = (data.ruler_segments || [])
       .map((seg) => {
         const topPct = (seg.start_min / 1440) * 100;
-        const hPct = Math.max(0.6, ((seg.end_min - seg.start_min) / 1440) * 100);
+        const hPct = Math.max(0.5, ((seg.end_min - seg.start_min) / 1440) * 100);
         return `<div class="ruler-seg cat-${esc(seg.category)}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;"></div>`;
       })
       .join("");
 
     const hitsHtml = (data.ruler_blocks || [])
       .map((blk, idx) => {
+        const durMin = Math.max(15, blk.end_min - blk.start_min);
         const topPct = (blk.start_min / 1440) * 100;
-        const hPct = Math.max(1.8, ((blk.end_min - blk.start_min) / 1440) * 100);
+        const hPct = Math.max(1.04, (durMin / 1440) * 100);
+        const shortCls = durMin <= 20 ? "is-short" : "";
         return `
-          <div class="ruler-block-hit" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Kéo viền trên/dưới để giãn, kéo giữa để dời giờ">
-            <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu"></div>
-            <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc"></div>
+          <div class="ruler-block-hit ${shortCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Kéo viền trên/dưới (${stepMin}p) để co giãn, kéo thân giữa để dời">
+            <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
+            <span class="ruler-block-label">${esc(blk.start_time)} ${esc(blk.title)}</span>
+            <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>
           </div>`;
       })
       .join("");
 
     let ticksHtml = "";
-    for (let m = 0; m <= 1440; m += 30) {
+    for (let m = 0; m <= 1440; m += stepMin) {
       const topPct = (m / 1440) * 100;
       const isMajor = m % 180 === 0;
+      const isHour = !isMajor && m % 60 === 0;
+      const isHalf = !isMajor && !isHour && m % 30 === 0;
+      const tickCls = isMajor ? "major" : isHour ? "hour" : isHalf ? "half" : "quarter";
       const hh = String(Math.floor(m / 60)).padStart(2, "0");
       const mm = String(m % 60).padStart(2, "0");
-      ticksHtml += `<div class="ruler-tick ${isMajor ? "major" : ""}" style="top:${topPct.toFixed(2)}%;">${isMajor && m < 1440 ? `<span class="ruler-tick-lbl">${hh}:${mm}</span>` : ""}</div>`;
+      ticksHtml += `<div class="ruler-tick ${tickCls}" style="top:${topPct.toFixed(2)}%;">${isMajor && m < 1440 ? `<span class="ruler-tick-lbl">${hh}:${mm}</span>` : ""}</div>`;
     }
 
     const nowMin = Math.max(0, Math.min(1440, Number(data.now_min || 0)));
@@ -1586,32 +1620,43 @@ function setupInteractiveRuler() {
   let dragOffsetMin = 0;
   let startMin = 0;
   let endMin = 0;
+  let cachedRect = null;
+  let rafId = null;
 
-  const snapFromY = (clientY, step = 15) => {
-    const rect = ruler.getBoundingClientRect();
+  const getRulerStep = () => Number(state.prefs?.ruler?.step_minutes || state.lastAnalytics?.ruler_step_minutes || 15);
+
+  const snapFromY = (clientY, step = getRulerStep()) => {
+    const rect = cachedRect || ruler.getBoundingClientRect();
     const rel = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
     return Math.min(1440, Math.max(0, Math.round((rel * 1440) / step) * step));
   };
 
   const computeDragWindow = () => {
     if (!dragBlock) return null;
+    const minStep = Math.min(15, getRulerStep());
     if (dragMode === "resize-top") {
-      const ns = Math.max(0, Math.min(dragBlock.end_min - 15, endMin));
+      const ns = Math.max(0, Math.min(dragBlock.end_min - minStep, endMin));
       const ne = dragBlock.end_min;
-      return { ns, ne, dur: Math.max(15, ne - ns) };
+      return { ns, ne, dur: Math.max(minStep, ne - ns) };
     }
     if (dragMode === "resize-bottom") {
       const ns = dragBlock.start_min;
-      const ne = Math.min(1440, Math.max(dragBlock.start_min + 15, endMin));
-      return { ns, ne, dur: Math.max(15, ne - ns) };
+      const ne = Math.min(1440, Math.max(dragBlock.start_min + minStep, endMin));
+      return { ns, ne, dur: Math.max(minStep, ne - ns) };
     }
     if (dragMode === "move") {
-      const dur = Math.max(15, dragBlock.end_min - dragBlock.start_min);
+      const dur = Math.max(minStep, dragBlock.end_min - dragBlock.start_min);
       const ns = Math.max(0, Math.min(1440 - dur, endMin - dragOffsetMin));
       const ne = Math.min(1440, ns + dur);
       return { ns, ne, dur };
     }
     return null;
+  };
+
+  const formatShortDur = (mins) => {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h ? (m ? `${h}h${m}p` : `${h}h`) : `${m}p`;
   };
 
   const updatePreview = () => {
@@ -1629,16 +1674,17 @@ function setupInteractiveRuler() {
       const win = computeDragWindow();
       if (win) {
         prev.style.top = `${(win.ns / 1440) * 100}%`;
-        prev.style.height = `${Math.max(2.0, ((win.ne - win.ns) / 1440) * 100)}%`;
-        prev.textContent = `${minToHHMM(win.ns)} – ${win.ne >= 1440 ? "24:00" : minToHHMM(win.ne)}`;
+        prev.style.height = `${Math.max(1.4, ((win.ne - win.ns) / 1440) * 100)}%`;
+        prev.textContent = `${minToHHMM(win.ns)}–${win.ne >= 1440 ? "24:00" : minToHHMM(win.ne)} (${formatShortDur(win.dur)})`;
         return;
       }
     }
+    const step = getRulerStep();
     const lo = Math.min(startMin, endMin);
-    const hi = Math.max(lo + 30, Math.max(startMin, endMin));
+    const hi = Math.max(lo + step, Math.max(startMin, endMin));
     prev.style.top = `${(lo / 1440) * 100}%`;
-    prev.style.height = `${Math.max(2.2, ((hi - lo) / 1440) * 100)}%`;
-    prev.textContent = `${minToHHMM(lo)} – ${hi >= 1440 ? "23:59" : minToHHMM(hi)}`;
+    prev.style.height = `${Math.max(1.4, ((hi - lo) / 1440) * 100)}%`;
+    prev.textContent = `${minToHHMM(lo)}–${hi >= 1440 ? "23:59" : minToHHMM(hi)} (${formatShortDur(hi - lo)})`;
   };
 
   const openEditor = (lo, hi, clickedBlock = null) => {
@@ -1694,16 +1740,18 @@ function setupInteractiveRuler() {
     showBanner(`Đã điều chỉnh lịch cố định ngày ${formatDayMonth(targetDate)}: ${startVal}–${endVal} (Ctrl+Z để hoàn tác)`);
   };
 
-  ruler.addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
+  const onDragStart = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
     const handleEl = e.target.closest?.(".ruler-resize-handle");
     const hitEl = e.target.closest?.(".ruler-block-hit");
+    cachedRect = ruler.getBoundingClientRect();
+    const step = getRulerStep();
     dragging = true;
     if (hitEl) {
       const idx = Number(hitEl.dataset.ridx);
       const blk = (state.lastRulerBlocks || [])[idx];
       if (blk) {
-        startMin = snapFromY(e.clientY, 15);
+        startMin = snapFromY(e.clientY, step);
         endMin = handleEl ? (handleEl.dataset.edge === "top" ? blk.start_min : blk.end_min) : startMin;
         dragMode = handleEl ? (handleEl.dataset.edge === "top" ? "resize-top" : "resize-bottom") : "move";
         dragBlock = blk;
@@ -1712,22 +1760,32 @@ function setupInteractiveRuler() {
         return;
       }
     }
-    startMin = snapFromY(e.clientY, 30);
+    startMin = snapFromY(e.clientY, step);
     endMin = startMin;
     dragMode = "range";
     dragBlock = null;
     updatePreview();
-  });
+  };
 
-  window.addEventListener("mousemove", (e) => {
+  const onDragMove = (e) => {
     if (!dragging) return;
-    endMin = snapFromY(e.clientY, dragMode === "range" ? 30 : 15);
-    updatePreview();
-  });
+    endMin = snapFromY(e.clientY, getRulerStep());
+    if (!rafId) {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        updatePreview();
+      });
+    }
+  };
 
-  window.addEventListener("mouseup", async () => {
+  const onDragEnd = async () => {
     if (!dragging) return;
     dragging = false;
+    cachedRect = null;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     const modeUsed = dragMode;
     const blkUsed = dragBlock;
     const win = computeDragWindow();
@@ -1752,11 +1810,13 @@ function setupInteractiveRuler() {
               id: blkUsed.item_id,
               patch: undoPrev,
               shifted_routines: patched?.shifted_routines || [],
+              resolved_changes: patched?.resolved_changes || null,
               label: `${verb === "dời" ? "Dời" : "Co giãn"} "${blkUsed.title}"`,
             });
             await reloadCurrentScheduleScope();
-            const carvedNote = patched?.shifted_routines?.length ? " • tự cắt phần trùng lịch cố định" : "";
-            showBanner(`Đã ${verb} "${blkUsed.title}": ${newStart}–${newEnd}${carvedNote} (Ctrl+Z để hoàn tác)`);
+            const rSum = patched?.resolved_changes?.summary;
+            const autoNote = rSum ? ` • ${rSum}` : "";
+            showBanner(`Đã ${verb} "${blkUsed.title}": ${newStart}–${newEnd}${autoNote} (Ctrl+Z để hoàn tác)`);
           } catch (err) {
             showBanner(err.message, true);
           }
@@ -1767,14 +1827,26 @@ function setupInteractiveRuler() {
       return;
     }
 
+    const step = getRulerStep();
     const lo = Math.min(startMin, endMin);
     const hi = Math.max(startMin, endMin);
-    if (hi - lo < 30) {
-      openEditor(lo, Math.min(1439, lo + 60));
+    if (hi - lo < step) {
+      openEditor(lo, Math.min(1439, lo + Math.max(step, 30)));
     } else {
       openEditor(lo, hi);
     }
-  });
+  };
+
+  if (window.PointerEvent) {
+    ruler.addEventListener("pointerdown", onDragStart);
+    window.addEventListener("pointermove", onDragMove);
+    window.addEventListener("pointerup", onDragEnd);
+    window.addEventListener("pointercancel", onDragEnd);
+  } else {
+    ruler.addEventListener("mousedown", onDragStart);
+    window.addEventListener("mousemove", onDragMove);
+    window.addEventListener("mouseup", onDragEnd);
+  }
 
   document.getElementById("btn-ruler-close")?.addEventListener("click", () => {
     editorBox.classList.add("hidden");
@@ -1806,6 +1878,7 @@ function setupInteractiveRuler() {
           id: state.rulerEditingItemId,
           patch: undoPrev,
           shifted_routines: patched?.shifted_routines || [],
+          resolved_changes: patched?.resolved_changes || null,
           label: `Sửa trục "${titleVal}"`,
         });
       } else {
@@ -1827,6 +1900,7 @@ function setupInteractiveRuler() {
             kind: "schedule_created",
             id: created.id,
             shifted_routines: created?.shifted_routines || [],
+            resolved_changes: created?.resolved_changes || null,
             label: titleVal,
           });
         }
@@ -2071,6 +2145,7 @@ async function loadTimeline() {
   }
   renderNextAction(data.next_action);
   renderConflicts(data.conflicts);
+  renderOverdueDrawer(data.overdue_pending || []);
   renderTimeline(data.timeline);
   renderUntimed(data.untimed_tasks);
   const s = data.stats;
@@ -2448,13 +2523,15 @@ window.saveInlineTimeEdit = async (itemId) => {
         id: itemId,
         patch: undoPrev,
         shifted_routines: patched?.shifted_routines || [],
+        resolved_changes: patched?.resolved_changes || null,
         label: `Sửa giờ "${prev.title || ""}"`,
       });
     }
     state.inlineTimeEditId = null;
     await reloadCurrentScheduleScope();
-    const carvedNote = patched?.shifted_routines?.length ? " • tự cắt phần trùng lịch cố định" : "";
-    showBanner(`Đã cập nhật giờ: ${startVal} – ${endVal}${carvedNote} (Ctrl+Z để hoàn tác)`);
+    const rSum = patched?.resolved_changes?.summary;
+    const autoNote = rSum ? ` • ${rSum}` : "";
+    showBanner(`Đã cập nhật giờ: ${startVal} – ${endVal}${autoNote} (Ctrl+Z để hoàn tác)`);
   } catch (err) {
     showBanner(err.message, true);
   }
@@ -2721,11 +2798,15 @@ function setupTimelineHandlers() {
         kind: "schedule_created",
         id: saved.id,
         shifted_routines: saved?.shifted_routines || [],
+        resolved_changes: saved?.resolved_changes || null,
         label: title,
       });
     }
     clearQuickTaskInputs();
     await loadTimeline();
+    if (saved?.resolved_changes?.summary) {
+      showBanner(`Đã thêm "${title}" • ${saved.resolved_changes.summary} (Ctrl+Z để hoàn tác)`);
+    }
     if (!qtStart || !qtEnd) {
       const q = !qtStart && !qtEnd
         ? `Với việc '${title}', bạn muốn bắt đầu lúc mấy giờ và dự kiến làm trong bao lâu?`
@@ -4205,6 +4286,7 @@ function setupRightClickContextMenu() {
 
 async function loadAllInitialData() {
   syncDateIfMidnightPassed();
+  await loadPreferences();
   await loadGoalsContext();
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadGeminiConfig()]);
 }
@@ -4329,7 +4411,22 @@ function getCommandPaletteCommands() {
     { id: "go_today", label: "Quay về ngày Hôm nay", hint: "Lịch", run: () => setTimelineDateToToday(true) && reloadCurrentScheduleScope() },
     { id: "daily_summary", label: "Mở Tổng kết ngày", hint: "Báo cáo", run: () => generateAndShowDailySummary() },
     { id: "open_goals", label: "Mở cài đặt Mục tiêu", hint: "Mục tiêu", run: () => openGoalsModal() },
-    { id: "open_settings", label: "Mở Cài đặt & Gemini", hint: "Cài đặt", run: () => openSettingsModal() },
+    { id: "open_settings", label: "Mở Cài đặt & Tùy chỉnh giao diện", hint: "Cài đặt", run: () => openSettingsModal("customize") },
+    { id: "export_backup", label: "Sao lưu dữ liệu ra file JSON (Backup)", hint: "An toàn", run: () => exportBackupJson() },
+    {
+      id: "cycle_ruler_step",
+      label: "Đổi bậc chia trục 24h (15p ↔ 30p ↔ 60p)",
+      hint: "Trục 24h",
+      run: async () => {
+        const cur = Number(state.prefs?.ruler?.step_minutes || 15);
+        const nxt = cur === 15 ? 30 : cur === 30 ? 60 : 15;
+        const updated = await api("/api/preferences", { method: "PATCH", body: JSON.stringify({ ruler: { step_minutes: nxt } }) });
+        state.prefs = updated;
+        applyPreferencesToUI(updated);
+        await loadTimeAnalytics();
+        showBanner(`Đã đổi bậc chia trục 24h sang ${nxt} phút.`);
+      },
+    },
   ];
 }
 
@@ -4419,6 +4516,338 @@ function setupPhase2Enhancements() {
   });
 }
 
+async function revertResolvedChanges(resolvedChanges, fallbackShiftedRoutines) {
+  const created = resolvedChanges?.created_items || [];
+  for (const ci of created) {
+    if (ci?.id) {
+      await api(`/api/scheduler/items/${ci.id}`, { method: "DELETE" }).catch(() => {});
+    }
+  }
+  const updated = resolvedChanges?.updated_items || [];
+  for (const ui of updated) {
+    if (ui?.id && ui?.prior) {
+      await api(`/api/scheduler/items/${ui.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...ui.prior, allow_routine_override: true, auto_resolve_conflicts: false }),
+      }).catch(() => {});
+    }
+  }
+  const routines = resolvedChanges?.routines?.length ? resolvedChanges.routines : (fallbackShiftedRoutines || []);
+  for (const sr of routines) {
+    if (sr.had_prior_override && sr.prior_override) {
+      await api("/api/scheduler/routine-override", {
+        method: "POST",
+        body: JSON.stringify({
+          override_date: sr.override_date,
+          routine_key: sr.routine_key,
+          title: sr.prior_override.title,
+          start_time: sr.prior_override.start_time,
+          end_time: sr.prior_override.end_time,
+          category: sr.prior_override.category || "routine",
+        }),
+      }).catch(() => {});
+    } else {
+      await api(
+        `/api/scheduler/routine-override?override_date=${encodeURIComponent(sr.override_date)}&routine_key=${encodeURIComponent(sr.routine_key)}`,
+        { method: "DELETE" }
+      ).catch(() => {});
+    }
+  }
+}
+
+function renderOverdueDrawer(items) {
+  const el = document.getElementById("overdue-drawer");
+  if (!el) return;
+  const rows = Array.isArray(items) ? items : [];
+  if (!rows.length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  const listHtml = state.overdueExpanded
+    ? `<div class="overdue-list">${rows
+        .map(
+          (r) => `
+          <div class="overdue-row">
+            <span class="wg-row-title"><b>${esc(formatDayMonth(r.target_date))}</b> • ${esc(r.title)}</span>
+            <div class="row-actions" style="margin:0;gap:4px;">
+              <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;font-size:0.72rem;" onclick="moveOverdueToToday(${r.id})">Dời hôm nay</button>
+              <button type="button" class="btn btn-success btn-sm" style="padding:2px 7px;font-size:0.72rem;" onclick="markItemDone(${r.id}, 'done')">Xong</button>
+            </div>
+          </div>`
+        )
+        .join("")}</div>`
+    : "";
+  el.innerHTML = `
+    <button type="button" class="overdue-toggle-btn" onclick="toggleOverdueDrawer()">
+      <span>Việc tồn đọng trước hôm nay (${rows.length}) — vẫn giữ nguyên 100%</span>
+      <span>${state.overdueExpanded ? "Thu gọn ▲" : "Xem ▼"}</span>
+    </button>
+    ${listHtml}
+  `;
+}
+
+window.toggleOverdueDrawer = () => {
+  state.overdueExpanded = !state.overdueExpanded;
+  loadTimeline();
+};
+
+window.moveOverdueToToday = async (itemId) => {
+  const todayIso = getLocalDateStr();
+  try {
+    const res = await api(`/api/scheduler/items/${itemId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ target_date: todayIso }),
+    });
+    pushUndoRecord({
+      kind: "schedule_patch",
+      id: itemId,
+      patch: { target_date: state.selectedDate },
+      resolved_changes: res?.resolved_changes || null,
+      label: "Dời việc tồn đọng sang hôm nay",
+    });
+    await reloadCurrentScheduleScope();
+    showBanner("Đã chuyển việc tồn đọng sang hôm nay (Ctrl+Z để hoàn tác)");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+/* ==================== FULL CUSTOMIZATION PREFERENCES & SAFE BACKUP/RESTORE ==================== */
+function switchSettingsTab(tabName) {
+  document.querySelectorAll("#settings-tabs .settings-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.stab === tabName);
+  });
+  document.querySelectorAll("#settings-modal .settings-pane").forEach((p) => {
+    p.classList.toggle("active", p.dataset.spane === tabName);
+  });
+}
+
+function applyPreferencesToUI(prefs) {
+  if (!prefs) return;
+  const root = document.documentElement;
+  const tiers = prefs.urgency_tiers || {};
+  const groups = prefs.groups || {};
+  const disp = prefs.display || {};
+
+  if (tiers.tier_1?.color) root.style.setProperty("--prio1", tiers.tier_1.color);
+  if (tiers.tier_2?.color) root.style.setProperty("--prio2", tiers.tier_2.color);
+  if (tiers.tier_3?.color) root.style.setProperty("--prio3", tiers.tier_3.color);
+  if (tiers.tier_4?.color) root.style.setProperty("--prio4", tiers.tier_4.color);
+  if (groups.fixed?.color) root.style.setProperty("--fixed", groups.fixed.color);
+  if (groups.deadline?.color) root.style.setProperty("--deadline", groups.deadline.color);
+
+  const setText = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && val) el.textContent = val;
+  };
+  setText("leg-fixed", groups.fixed?.label || "Hàng ngày");
+  setText("leg-deadline", groups.deadline?.label || "Deadline");
+  setText("leg-tier1", tiers.tier_1?.label || "Cứ từ từ");
+  setText("leg-tier2", tiers.tier_2?.label || "Chuẩn bị dần đi");
+  setText("leg-tier3", tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi");
+  setText("leg-tier4", tiers.tier_4?.label || "Em nhắc anh");
+
+  document.body.classList.remove("font-compact", "font-large", "density-compact", "density-comfortable");
+  if (disp.font_scale === "compact") document.body.classList.add("font-compact");
+  if (disp.font_scale === "large") document.body.classList.add("font-large");
+  if (disp.density === "compact") document.body.classList.add("density-compact");
+  if (disp.density === "comfortable") document.body.classList.add("density-comfortable");
+
+  const wgCard = document.getElementById("weekly-goals-card");
+  if (wgCard) wgCard.classList.toggle("hidden", disp.show_weekly_goals === false);
+  const splitTop = document.querySelector(".schedule-top-split");
+  if (splitTop) splitTop.style.gridTemplateColumns = disp.show_weekly_goals === false ? "1fr" : "";
+
+  document.getElementById("zigzag-roadmap-panel")?.classList.toggle("hidden", disp.show_zigzag === false);
+  document.getElementById("analytics-history-panel")?.classList.toggle("hidden", disp.show_history === false);
+  document.getElementById("knowledge-review-panel")?.classList.toggle("hidden", disp.show_knowledge_review === false);
+  const finEst = document.getElementById("timeline-finish-est");
+  if (finEst && disp.show_finish_estimate === false) finEst.classList.add("hidden");
+
+  const stepBadge = document.getElementById("ruler-step-badge");
+  if (stepBadge && prefs.ruler?.step_minutes) stepBadge.textContent = `${prefs.ruler.step_minutes}p`;
+}
+
+function populatePreferencesForm(prefs) {
+  if (!prefs) return;
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && v !== undefined && v !== null) el.value = String(v);
+  };
+  const setChk = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = Boolean(v);
+  };
+  const t = prefs.urgency_tiers || {};
+  const g = prefs.groups || {};
+  const m = prefs.model_888 || {};
+  const d = prefs.display || {};
+
+  setVal("pref-tier1-color", t.tier_1?.color);
+  setVal("pref-tier1-label", t.tier_1?.label);
+  setVal("pref-tier1-days", t.tier_1?.min_days);
+  setVal("pref-tier2-color", t.tier_2?.color);
+  setVal("pref-tier2-label", t.tier_2?.label);
+  setVal("pref-tier2-days", t.tier_2?.min_days);
+  setVal("pref-tier3-color", t.tier_3?.color);
+  setVal("pref-tier3-label", t.tier_3?.label);
+  setVal("pref-tier3-days", t.tier_3?.min_days);
+  setVal("pref-tier4-color", t.tier_4?.color);
+  setVal("pref-tier4-label", t.tier_4?.label);
+  setVal("pref-group-fixed-color", g.fixed?.color);
+  setVal("pref-group-fixed-label", g.fixed?.label);
+  setVal("pref-group-deadline-color", g.deadline?.color);
+  setVal("pref-group-deadline-label", g.deadline?.label);
+
+  setVal("pref-font-scale", d.font_scale || "normal");
+  setVal("pref-density", d.density || "normal");
+  setChk("pref-show-weekly-goals", d.show_weekly_goals !== false);
+  setChk("pref-show-zigzag", d.show_zigzag !== false);
+  setChk("pref-show-history", d.show_history !== false);
+  setChk("pref-show-kr", d.show_knowledge_review !== false);
+  setChk("pref-show-finish", d.show_finish_estimate !== false);
+
+  setVal("pref-888-sleep", m.sleep_hours ?? 8);
+  setVal("pref-888-work", m.work_hours ?? 8);
+  setVal("pref-sleep-start", m.sleep_start || "00:00");
+  setVal("pref-sleep-end", m.sleep_end || "08:00");
+  setVal("pref-ruler-step", prefs.ruler?.step_minutes || 15);
+  setVal("pref-conflict-policy", prefs.conflict_policy || "carve");
+}
+
+function collectPreferencesFromUI() {
+  const val = (id, fb = "") => document.getElementById(id)?.value ?? fb;
+  const chk = (id) => Boolean(document.getElementById(id)?.checked);
+  return {
+    urgency_tiers: {
+      tier_1: { label: val("pref-tier1-label", "Cứ từ từ"), color: val("pref-tier1-color", "#94a3b8"), min_days: Number(val("pref-tier1-days", 16)) },
+      tier_2: { label: val("pref-tier2-label", "Chuẩn bị dần đi"), color: val("pref-tier2-color", "#2dd4bf"), min_days: Number(val("pref-tier2-days", 8)) },
+      tier_3: { label: val("pref-tier3-label", "Sắp tới rồi, sắp tới rồi"), color: val("pref-tier3-color", "#38bdf8"), min_days: Number(val("pref-tier3-days", 4)) },
+      tier_4: { label: val("pref-tier4-label", "Em nhắc anh"), color: val("pref-tier4-color", "#f59e0b"), min_days: 0 },
+    },
+    groups: {
+      fixed: { label: val("pref-group-fixed-label", "Hàng ngày"), color: val("pref-group-fixed-color", "#a78bfa") },
+      deadline: { label: val("pref-group-deadline-label", "Deadline"), color: val("pref-group-deadline-color", "#ef4444") },
+    },
+    model_888: {
+      sleep_hours: Number(val("pref-888-sleep", 8)),
+      work_hours: Number(val("pref-888-work", 8)),
+      sleep_start: val("pref-sleep-start", "00:00"),
+      sleep_end: val("pref-sleep-end", "08:00"),
+    },
+    ruler: { step_minutes: Number(val("pref-ruler-step", 15)) },
+    conflict_policy: val("pref-conflict-policy", "carve"),
+    display: {
+      font_scale: val("pref-font-scale", "normal"),
+      density: val("pref-density", "normal"),
+      show_weekly_goals: chk("pref-show-weekly-goals"),
+      show_zigzag: chk("pref-show-zigzag"),
+      show_history: chk("pref-show-history"),
+      show_knowledge_review: chk("pref-show-kr"),
+      show_finish_estimate: chk("pref-show-finish"),
+    },
+  };
+}
+
+async function loadPreferences() {
+  try {
+    const prefs = await api("/api/preferences");
+    state.prefs = prefs;
+    applyPreferencesToUI(prefs);
+    populatePreferencesForm(prefs);
+  } catch (_) {}
+}
+
+async function exportBackupJson() {
+  try {
+    const data = await api("/api/backup/export");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ThuKyCuaHoang_backup_${getLocalDateStr().replace(/-/g, "")}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const msgEl = document.getElementById("backup-status-msg");
+    if (msgEl) msgEl.textContent = "Đã tải xuống bản sao lưu JSON sạch (không chứa PIN/API Key).";
+    showBanner("Đã xuất bản sao lưu JSON thành công!");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+function setupPreferencesHandlers() {
+  document.querySelectorAll("#settings-tabs .settings-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchSettingsTab(btn.dataset.stab));
+  });
+
+  const handleSavePrefs = async () => {
+    try {
+      const payload = collectPreferencesFromUI();
+      const updated = await api("/api/preferences", {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      state.prefs = updated;
+      applyPreferencesToUI(updated);
+      populatePreferencesForm(updated);
+      await reloadCurrentScheduleScope();
+      showBanner("Đã áp dụng cài đặt tùy chỉnh ngay lập tức!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  };
+
+  document.getElementById("btn-save-prefs")?.addEventListener("click", handleSavePrefs);
+  document.getElementById("btn-save-prefs-rules")?.addEventListener("click", handleSavePrefs);
+
+  document.getElementById("btn-reset-prefs")?.addEventListener("click", async () => {
+    try {
+      const defaults = await api("/api/preferences/reset", { method: "POST" });
+      state.prefs = defaults;
+      applyPreferencesToUI(defaults);
+      populatePreferencesForm(defaults);
+      await reloadCurrentScheduleScope();
+      showBanner("Đã khôi phục cài đặt giao diện & quy tắc mặc định (giữ nguyên 100% dữ liệu)!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-export-backup")?.addEventListener("click", exportBackupJson);
+  const fileInp = document.getElementById("backup-file-input");
+  document.getElementById("btn-import-backup")?.addEventListener("click", () => fileInp?.click());
+  fileInp?.addEventListener("change", async () => {
+    const file = fileInp.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api("/api/backup/restore", {
+        method: "POST",
+        body: JSON.stringify(parsed),
+      });
+      if (res.preferences) {
+        state.prefs = res.preferences;
+        applyPreferencesToUI(res.preferences);
+        populatePreferencesForm(res.preferences);
+      }
+      await loadAllInitialData();
+      const msgEl = document.getElementById("backup-status-msg");
+      if (msgEl) msgEl.textContent = `Đã khôi phục an toàn (gộp thêm ${res.total_restored || 0} bản ghi, không xóa dữ liệu cũ).`;
+      showBanner(`Khôi phục JSON thành công (+${res.total_restored || 0} bản ghi)!`);
+    } catch (err) {
+      showBanner(`Lỗi đọc file sao lưu: ${err.message}`, true);
+    } finally {
+      fileInp.value = "";
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
   setupGoalsHandlers();
@@ -4431,6 +4860,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupNotesHandlers();
   setupRightClickContextMenu();
   setupPhase2Enhancements();
+  setupPreferencesHandlers();
 
   document.getElementById("btn-conflict-allow-override")?.addEventListener("click", window.confirmFlexibleRoutineOverride);
   document.getElementById("btn-conflict-use-free")?.addEventListener("click", window.applySuggestedFreeSlot);

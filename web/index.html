@@ -106,90 +106,236 @@
     </div>
   </div>
 
-  <!-- Unified Settings Modal (Gemini API Key + PIN Security + Lock + Notifications) -->
+  <!-- Unified Settings Modal (Full Customization + Backup/Restore + Gemini API Key + PIN Security) -->
   <div id="settings-modal" class="overlay hidden">
-    <div class="modal-card modal-md">
+    <div class="modal-card modal-lg settings-modal-wide">
       <div class="modal-header">
         <h3 class="icon-heading">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>Cài đặt hệ thống</span>
+          <span>Cài đặt &amp; Tùy chỉnh hệ thống</span>
         </h3>
         <button type="button" class="btn-icon" id="close-settings-modal" aria-label="Đóng">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
         </button>
       </div>
 
-      <!-- Gemini API Section -->
-      <div class="settings-section">
-        <div class="section-row">
-          <h4 class="icon-heading">
-            <svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
-            <span>Gemini API (Đọc ảnh &amp; Google Search)</span>
-          </h4>
-          <span id="gemini-status-pill" class="pill">OCR cục bộ</span>
+      <div class="settings-tabs" id="settings-tabs">
+        <button type="button" class="settings-tab active" data-stab="customize">Tùy chỉnh giao diện &amp; nhóm</button>
+        <button type="button" class="settings-tab" data-stab="rules">Trục 24h, Xung đột &amp; Sao lưu</button>
+        <button type="button" class="settings-tab" data-stab="system">Gemini API &amp; Bảo mật PIN</button>
+      </div>
+
+      <!-- TAB 1: Full UI & Urgency Customization -->
+      <div class="settings-pane active" data-spane="customize">
+        <div class="settings-section">
+          <h4>Mức độ gấp (4 mức tự động theo số ngày) &amp; 2 nhóm riêng</h4>
+          <div class="pref-tiers-grid">
+            <div class="pref-tier-row">
+              <input type="color" id="pref-tier1-color" value="#94a3b8" title="Màu mức 1" />
+              <input type="text" id="pref-tier1-label" value="Cứ từ từ" placeholder="Tên mức 1" />
+              <label class="pref-days-box">≥ <input type="number" id="pref-tier1-days" value="16" min="3" max="365" /> ngày</label>
+            </div>
+            <div class="pref-tier-row">
+              <input type="color" id="pref-tier2-color" value="#2dd4bf" title="Màu mức 2" />
+              <input type="text" id="pref-tier2-label" value="Chuẩn bị dần đi" placeholder="Tên mức 2" />
+              <label class="pref-days-box">≥ <input type="number" id="pref-tier2-days" value="8" min="2" max="180" /> ngày</label>
+            </div>
+            <div class="pref-tier-row">
+              <input type="color" id="pref-tier3-color" value="#38bdf8" title="Màu mức 3" />
+              <input type="text" id="pref-tier3-label" value="Sắp tới rồi, sắp tới rồi" placeholder="Tên mức 3" />
+              <label class="pref-days-box">≥ <input type="number" id="pref-tier3-days" value="4" min="1" max="90" /> ngày</label>
+            </div>
+            <div class="pref-tier-row">
+              <input type="color" id="pref-tier4-color" value="#f59e0b" title="Màu mức 4" />
+              <input type="text" id="pref-tier4-label" value="Em nhắc anh" placeholder="Tên mức 4" />
+              <span class="pref-days-box muted-xs">Còn lại (≤ ngưỡng trên)</span>
+            </div>
+            <div class="pref-tier-row">
+              <input type="color" id="pref-group-fixed-color" value="#a78bfa" title="Màu nhóm Hàng ngày" />
+              <input type="text" id="pref-group-fixed-label" value="Hàng ngày" placeholder="Tên nhóm cố định" />
+              <span class="pref-days-box muted-xs">Khung giờ cố định</span>
+            </div>
+            <div class="pref-tier-row">
+              <input type="color" id="pref-group-deadline-color" value="#ef4444" title="Màu nhóm Deadline" />
+              <input type="text" id="pref-group-deadline-label" value="Deadline" placeholder="Tên nhóm Deadline" />
+              <span class="pref-days-box muted-xs">Hạn chót / Kiểm tra</span>
+            </div>
+          </div>
         </div>
-        <div class="gemini-key-wrap">
-          <input type="password" id="gemini-api-key" placeholder="Dán Gemini API Key (AIza...)..." autocomplete="off" />
-          <button type="button" id="btn-toggle-gemini-key" class="btn btn-secondary btn-sm btn-ico" title="Hiện/ẩn Key">
-            <svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Cỡ chữ, mật độ &amp; Ẩn/hiện khối hiển thị</h4>
+          <div class="pref-inline-grid">
+            <label class="pref-field">
+              <span class="muted-xs">Cỡ chữ</span>
+              <select id="pref-font-scale">
+                <option value="compact">Nhỏ gọn</option>
+                <option value="normal" selected>Tiêu chuẩn</option>
+                <option value="large">Lớn dễ đọc</option>
+              </select>
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Mật độ khoảng cách</span>
+              <select id="pref-density">
+                <option value="compact">Gọn chặt</option>
+                <option value="normal" selected>Cân bằng</option>
+                <option value="comfortable">Thoáng rộng</option>
+              </select>
+            </label>
+          </div>
+          <div class="pref-toggles-grid">
+            <label class="checkbox-inline"><input type="checkbox" id="pref-show-weekly-goals" checked /><span>Mục tiêu trong tuần</span></label>
+            <label class="checkbox-inline"><input type="checkbox" id="pref-show-zigzag" checked /><span>Sơ đồ lộ trình Ziczac</span></label>
+            <label class="checkbox-inline"><input type="checkbox" id="pref-show-history" checked /><span>Lịch sử hiệu suất các ngày</span></label>
+            <label class="checkbox-inline"><input type="checkbox" id="pref-show-kr" checked /><span>Review kiến thức trong ngày</span></label>
+            <label class="checkbox-inline"><input type="checkbox" id="pref-show-finish" checked /><span>Ước tính giờ hoàn thành</span></label>
+          </div>
+        </div>
+
+        <div class="settings-actions" style="justify-content:space-between;margin-top:8px;">
+          <button type="button" id="btn-reset-prefs" class="btn btn-ghost btn-sm" title="Chỉ đặt lại giao diện & quy tắc, tuyệt đối không xóa dữ liệu">Khôi phục cài đặt mặc định</button>
+          <button type="button" id="btn-save-prefs" class="btn btn-primary btn-sm">Áp dụng ngay</button>
+        </div>
+      </div>
+
+      <!-- TAB 2: 8-8-8 Defaults, 15m Ruler Step, Conflict Policy & JSON Backup/Restore -->
+      <div class="settings-pane" data-spane="rules">
+        <div class="settings-section">
+          <h4>Quy chuẩn 8-8-8 mặc định &amp; Bậc chia Trục 24h</h4>
+          <div class="pref-inline-grid pref-grid-3">
+            <label class="pref-field">
+              <span class="muted-xs">Ngủ mặc định (giờ)</span>
+              <input type="number" id="pref-888-sleep" value="8" min="1" max="16" step="0.5" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Học/Làm mục tiêu (giờ)</span>
+              <input type="number" id="pref-888-work" value="8" min="1" max="16" step="0.5" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Bậc chia trục 24h</span>
+              <select id="pref-ruler-step">
+                <option value="15" selected>15 phút (96 mốc/ngày)</option>
+                <option value="30">30 phút (48 mốc/ngày)</option>
+                <option value="60">60 phút (24 mốc/ngày)</option>
+              </select>
+            </label>
+          </div>
+          <div class="pref-inline-grid" style="margin-top:6px;">
+            <label class="pref-field">
+              <span class="muted-xs">Giờ bắt đầu ngủ mặc định</span>
+              <input type="time" id="pref-sleep-start" value="00:00" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Giờ thức dậy mặc định</span>
+              <input type="time" id="pref-sleep-end" value="08:00" />
+            </label>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Quy tắc tự động xử lý xung đột lịch (không popup chặn)</h4>
+          <select id="pref-conflict-policy" style="width:100%;">
+            <option value="carve" selected>Tự cắt đúng phần bị trùng (tách đôi nếu việc mới nằm giữa)</option>
+            <option value="shift">Tự đẩy lịch/việc cũ sang ô trống 15 phút gần nhất</option>
+            <option value="split">Ưu tiên tách đôi block bị chèn và giữ nguyên cả 2 phần</option>
+          </select>
+          <div class="settings-actions" style="justify-content:flex-end;margin-top:8px;">
+            <button type="button" id="btn-save-prefs-rules" class="btn btn-primary btn-sm">Lưu quy tắc ngay</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Sao lưu &amp; Khôi phục dữ liệu (Backup / Restore JSON an toàn)</h4>
+          <p class="muted-xs" style="margin:0 0 6px;">Xuất toàn bộ lịch trình, mục tiêu, ghi chú, review kiến thức và cài đặt ra file JSON (không kèm PIN/API Key). Khi khôi phục sẽ gộp an toàn, tuyệt đối không xóa dữ liệu đang có.</p>
+          <div class="settings-actions">
+            <button type="button" id="btn-export-backup" class="btn btn-secondary btn-sm">Tải bản sao lưu (.json)</button>
+            <button type="button" id="btn-import-backup" class="btn btn-secondary btn-sm">Khôi phục từ file (.json)</button>
+            <input type="file" id="backup-file-input" accept="application/json,.json" class="hidden" />
+          </div>
+          <div id="backup-status-msg" class="muted-xs" style="margin-top:4px;"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Gemini API Key + PIN Security + Notifications -->
+      <div class="settings-pane" data-spane="system">
+        <!-- Gemini API Section -->
+        <div class="settings-section">
+          <div class="section-row">
+            <h4 class="icon-heading">
+              <svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+              <span>Gemini API (Đọc ảnh &amp; Google Search)</span>
+            </h4>
+            <span id="gemini-status-pill" class="pill">OCR cục bộ</span>
+          </div>
+          <div class="gemini-key-wrap">
+            <input type="password" id="gemini-api-key" placeholder="Dán Gemini API Key (AIza...)..." autocomplete="off" />
+            <button type="button" id="btn-toggle-gemini-key" class="btn btn-secondary btn-sm btn-ico" title="Hiện/ẩn Key">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <div class="settings-row">
+            <select id="gemini-model-select">
+              <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Mặc định)</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+              <option value="gemini-3.7-flash">gemini-3.7-flash</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+            </select>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="gemini-enabled-toggle" checked />
+              <span>Bật Gemini</span>
+            </label>
+          </div>
+          <div class="settings-actions">
+            <button type="button" id="btn-save-gemini" class="btn btn-primary btn-sm">Lưu Key</button>
+            <button type="button" id="btn-test-gemini" class="btn btn-secondary btn-sm">Kiểm tra</button>
+            <button type="button" id="btn-clear-gemini" class="btn btn-danger btn-sm hidden">Xóa Key</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- PIN Security Section -->
+        <div class="settings-section">
+          <div class="section-row">
+            <h4 class="icon-heading">
+              <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span>Bảo mật mã PIN cục bộ</span>
+            </h4>
+            <button type="button" id="btn-lock-now" class="btn btn-ghost btn-sm hidden">Khóa ngay</button>
+          </div>
+          <form id="pin-setup-form" class="stack-form">
+            <div id="current-pin-group" class="hidden">
+              <input type="password" id="pin-current-input" placeholder="Mã PIN hiện tại..." />
+            </div>
+            <input type="password" id="pin-new-input" placeholder="Mã PIN mới (tối thiểu 4 ký tự)..." minlength="4" required />
+            <div id="pin-setup-msg" class="muted"></div>
+            <div class="settings-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Lưu mã PIN</button>
+              <button type="button" id="btn-disable-pin" class="btn btn-danger btn-sm hidden">Tắt khóa PIN</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Notification quick test -->
+        <div class="settings-row">
+          <span class="muted">Thông báo nhắc việc Windows</span>
+          <button type="button" id="btn-test-toast" class="btn btn-secondary btn-sm btn-ico">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span>Thử thông báo</span>
           </button>
         </div>
-        <div class="settings-row">
-          <select id="gemini-model-select">
-            <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Mặc định)</option>
-            <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-            <option value="gemini-3.7-flash">gemini-3.7-flash</option>
-            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
-          </select>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="gemini-enabled-toggle" checked />
-            <span>Bật Gemini</span>
-          </label>
+        <div class="settings-row muted-xs" style="margin-top:8px;">
+          <span>Thư ký của Hoàng</span>
+          <span>Sinh nhật: <strong id="app-birthday-val">05/12/2026</strong></span>
         </div>
-        <div class="settings-actions">
-          <button type="button" id="btn-save-gemini" class="btn btn-primary btn-sm">Lưu Key</button>
-          <button type="button" id="btn-test-gemini" class="btn btn-secondary btn-sm">Kiểm tra</button>
-          <button type="button" id="btn-clear-gemini" class="btn btn-danger btn-sm hidden">Xóa Key</button>
-        </div>
-      </div>
-
-      <div class="divider"></div>
-
-      <!-- PIN Security Section -->
-      <div class="settings-section">
-        <div class="section-row">
-          <h4 class="icon-heading">
-            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <span>Bảo mật mã PIN cục bộ</span>
-          </h4>
-          <button type="button" id="btn-lock-now" class="btn btn-ghost btn-sm hidden">Khóa ngay</button>
-        </div>
-        <form id="pin-setup-form" class="stack-form">
-          <div id="current-pin-group" class="hidden">
-            <input type="password" id="pin-current-input" placeholder="Mã PIN hiện tại..." />
-          </div>
-          <input type="password" id="pin-new-input" placeholder="Mã PIN mới (tối thiểu 4 ký tự)..." minlength="4" required />
-          <div id="pin-setup-msg" class="muted"></div>
-          <div class="settings-actions">
-            <button type="submit" class="btn btn-primary btn-sm">Lưu mã PIN</button>
-            <button type="button" id="btn-disable-pin" class="btn btn-danger btn-sm hidden">Tắt khóa PIN</button>
-          </div>
-        </form>
-      </div>
-
-      <div class="divider"></div>
-
-      <!-- Notification quick test -->
-      <div class="settings-row">
-        <span class="muted">Thông báo nhắc việc Windows</span>
-        <button type="button" id="btn-test-toast" class="btn btn-secondary btn-sm btn-ico">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
-          <span>Thử thông báo</span>
-        </button>
-      </div>
-      <div class="settings-row muted-xs" style="margin-top:8px;">
-        <span>Thư ký của Hoàng</span>
-        <span>Sinh nhật: <strong id="app-birthday-val">05/12/2026</strong></span>
       </div>
     </div>
   </div>
@@ -353,9 +499,14 @@
             <div class="ruler-section ruler-section-narrow">
               <div class="ruler-header">
                 <span class="muted-xs">Trục 00:00 – 24:00</span>
-                <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
+                <div class="ruler-header-right">
+                  <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">15p</span>
+                  <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
+                </div>
               </div>
-              <div id="day-ruler-track" class="day-ruler-track" title="Click hoặc kéo để thêm/sửa khung giờ ngủ, học/làm"></div>
+              <div class="ruler-scroll-wrap">
+                <div id="day-ruler-track" class="day-ruler-track" title="Click hoặc kéo (bậc 15p) để thêm, dời hoặc co giãn khung giờ"></div>
+              </div>
               <div id="ruler-editor-box" class="ruler-editor-box hidden">
                 <div class="ruler-editor-row">
                   <input type="time" id="ruler-edit-start" />
@@ -460,18 +611,20 @@
 
             <div class="legend-bar">
               <div class="legend">
-                <span><i class="dot dot-fixed"></i>Hàng ngày</span>
-                <span><i class="dot dot-deadline"></i>Deadline</span>
-                <span><i class="dot dot-prio1"></i>Cứ từ từ</span>
-                <span><i class="dot dot-prio2"></i>Chuẩn bị dần đi</span>
-                <span><i class="dot dot-prio3"></i>Sắp tới rồi, sắp tới rồi</span>
-                <span><i class="dot dot-prio4"></i>Em nhắc anh</span>
+                <span><i class="dot dot-fixed"></i><span id="leg-fixed">Hàng ngày</span></span>
+                <span><i class="dot dot-deadline"></i><span id="leg-deadline">Deadline</span></span>
+                <span><i class="dot dot-prio1"></i><span id="leg-tier1">Cứ từ từ</span></span>
+                <span><i class="dot dot-prio2"></i><span id="leg-tier2">Chuẩn bị dần đi</span></span>
+                <span><i class="dot dot-prio3"></i><span id="leg-tier3">Sắp tới rồi, sắp tới rồi</span></span>
+                <span><i class="dot dot-prio4"></i><span id="leg-tier4">Em nhắc anh</span></span>
               </div>
               <div class="legend-tools">
                 <span id="timeline-finish-est" class="muted-xs hidden"></span>
                 <button type="button" id="btn-toggle-done-bottom" class="chip-toggle-btn" title="Đưa việc đã hoàn thành xuống cuối danh sách">Xong → cuối</button>
               </div>
             </div>
+
+            <div id="overdue-drawer" class="overdue-drawer hidden"></div>
 
             <div id="timeline-list" class="timeline-grid"></div>
 

@@ -2030,3 +2030,142 @@ def test_flexible_routine_override_inline_time_edit_no_auto_delete_and_2way_rule
     assert "openInlineTimeEdit" in app_js and "saveInlineTimeEdit" in app_js
     assert "resize-top" in app_js and "resize-bottom" in app_js and "ruler-resize-handle" in app_js
     assert "arrowSvg" in app_js and "applyRoutineTimeOverride" in app_js
+
+
+def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown(client_and_ctx):
+    client, ctx, tmp_dir = client_and_ctx
+    from datetime import date as _date, timedelta as _td
+    from modules.voice.parser import compact_markdown, normalize_vietnamese_voice_text
+
+    today_iso = _date.today().isoformat()
+    yesterday_iso = (_date.today() - _td(days=1)).isoformat()
+
+    # 1. Full Customization Preferences + Live Effect + Non-Destructive Reset + Safe Backup/Restore
+    prefs_default = client.get("/api/preferences").json()
+    assert prefs_default["ruler"]["step_minutes"] == 15
+    assert prefs_default["conflict_policy"] == "carve"
+
+    updated_prefs = client.patch(
+        "/api/preferences",
+        json={
+            "urgency_tiers": {"tier_4": {"label": "Cực gấp", "color": "#ff4444", "min_days": 0}},
+            "groups": {"deadline": {"label": "Hạn chót", "color": "#dc2626"}},
+            "model_888": {"sleep_hours": 7.0, "work_hours": 9.0, "sleep_start": "23:00", "sleep_end": "06:00"},
+            "ruler": {"step_minutes": 30},
+            "conflict_policy": "shift",
+            "display": {"font_scale": "large", "density": "compact", "show_zigzag": False},
+        },
+    ).json()
+    assert updated_prefs["urgency_tiers"]["tier_4"]["label"] == "Cực gấp"
+    assert updated_prefs["groups"]["deadline"]["label"] == "Hạn chót"
+    assert updated_prefs["model_888"]["sleep_hours"] == 7.0
+    assert updated_prefs["model_888"]["work_hours"] == 9.0
+    assert updated_prefs["model_888"]["free_hours"] == 8.0
+    assert updated_prefs["ruler"]["step_minutes"] == 30
+    assert updated_prefs["conflict_policy"] == "shift"
+
+    # Analytics honors custom 8-8-8 sleep_hours & ruler_step_minutes immediately
+    an_custom = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert an_custom["sleep_hours"] == 7.0
+    assert an_custom["ruler_step_minutes"] == 30
+    assert an_custom["target_work_hours"] == 9.0
+
+    # Create a real task, then reset preferences -> task MUST survive 100% untouched!
+    t_past = client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc cũ tồn đọng hôm qua", "target_date": yesterday_iso, "start_time": "10:00", "end_time": "10:30"},
+    ).json()
+    reset_prefs = client.post("/api/preferences/reset").json()
+    assert reset_prefs["ruler"]["step_minutes"] == 15
+    assert reset_prefs["conflict_policy"] == "carve"
+    assert reset_prefs["urgency_tiers"]["tier_4"]["label"] == "Em nhắc anh"
+
+    # Past task still preserved 100% AND exposed in overdue_pending on today's timeline
+    tl_now = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    assert any(o["id"] == t_past["id"] for o in tl_now["overdue_pending"])
+
+    # Backup export excludes secrets & safe-merge restore preserves existing items
+    backup = client.get("/api/backup/export").json()
+    assert backup["schema_version"] == 2
+    assert "app_settings" not in backup["tables"]
+    assert any(r["title"] == "Việc cũ tồn đọng hôm qua" for r in backup["tables"]["schedule_items"])
+    restore_res = client.post("/api/backup/restore", json=backup).json()
+    assert restore_res["ok"] is True and restore_res["mode"] == "safe_merge"
+
+    # 2. Smart Conflict Auto-Resolver: task-vs-task split in middle ('carve') + shift to 15m free slot ('shift')
+    base_task = client.post(
+        "/api/scheduler/items",
+        json={"title": "Deep Work Backend", "target_date": today_iso, "start_time": "09:00", "end_time": "11:00"},
+    ).json()
+    assert base_task["start_time"] == "09:00" and base_task["end_time"] == "11:00"
+
+    # Insert 15-minute / 45-minute interrupting task right in the middle: 09:30 - 10:15
+    interrupt = client.post(
+        "/api/scheduler/items",
+        json={"title": "Standup đột xuất", "target_date": today_iso, "start_time": "09:30", "end_time": "10:15"},
+    ).json()
+    rc = interrupt["resolved_changes"]
+    assert len(rc["updated_items"]) == 1
+    assert rc["updated_items"][0]["new_start"] == "09:00" and rc["updated_items"][0]["new_end"] == "09:30"
+    assert len(rc["created_items"]) == 1
+    assert rc["created_items"][0]["start_time"] == "10:15" and rc["created_items"][0]["end_time"] == "11:00"
+    assert "(tiếp)" in rc["created_items"][0]["title"]
+
+    tl_after_split = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    assert tl_after_split["stats"]["conflict_count"] == 0
+
+    # Test 'shift' policy: overlapping task pushes existing task cleanly to nearest 15-min free slot
+    client.patch("/api/preferences", json={"conflict_policy": "shift"})
+    short_15 = client.post(
+        "/api/scheduler/items",
+        json={"title": "Check mail 15p", "target_date": today_iso, "start_time": "14:00", "end_time": "14:15"},
+    ).json()
+    assert short_15["duration_minutes"] == 15
+    urgent_14 = client.post(
+        "/api/scheduler/items",
+        json={"title": "Họp khách hàng", "target_date": today_iso, "start_time": "14:00", "end_time": "14:45"},
+    ).json()
+    assert urgent_14["resolved_changes"]["updated_items"][0]["new_start"] == "14:45"
+    assert urgent_14["resolved_changes"]["updated_items"][0]["new_end"] == "15:00"
+
+    # Reset back to default 'carve' & verify 15-min block in 24h ruler analytics
+    client.post("/api/preferences/reset")
+    an_15 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    assert an_15["ruler_step_minutes"] == 15
+    assert any(rb["title"] == "Check mail 15p" and rb["start_time"] == "14:45" and rb["end_time"] == "15:00" for rb in an_15["ruler_blocks"])
+
+    # 3. RAM-only Voice Normalization & Compact Markdown SQLite Storage
+    norm = normalize_vietnamese_voice_text("ừm... thư ký của Ho cần cần nộp đét lai cho gêm ni")
+    assert norm == "Thư ký của Hoàng cần nộp deadline cho Gemini"
+    md = compact_markdown("  • Ý một   \n\n\n  * ừm Ý hai  ")
+    assert md == "- Ý một\n- Ý hai"
+
+    kr = client.post(
+        "/api/journal/knowledge-review",
+        json={
+            "content": "ừm hôm nay học về thư ký của Ho và đét lai tối ưu SQLite WAL; áp dụng vào dự án cá nhân; cần xem lại cơ chế khóa 3 ngày.",
+            "target_date": today_iso,
+            "use_gemini": False,
+        },
+    ).json()
+    assert "- **Cốt lõi:**" in kr["condensed_text"]
+    assert "- **Ứng dụng:**" in kr["condensed_text"]
+    assert "- **Xem lại:**" in kr["condensed_text"]
+    assert "Thư ký của Hoàng" in kr["condensed_text"]
+    assert kr["raw_input"] == ""  # Never bloats SQLite with raw verbose transcript
+
+    # Verify zero audio files written anywhere inside temp workspace
+    audio_files = list(tmp_dir.rglob("*.wav")) + list(tmp_dir.rglob("*.mp3")) + list(tmp_dir.rglob("*.webm"))
+    assert audio_files == []
+
+    # 4. Frontend asset verification for 15-min ruler, customization UI, Pointer Events, & mobile responsiveness
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="settings-tabs"' in index_html and 'id="btn-reset-prefs"' in index_html
+    assert 'id="btn-export-backup"' in index_html and 'id="btn-import-backup"' in index_html
+    assert 'id="ruler-step-badge"' in index_html and 'id="overdue-drawer"' in index_html
+    assert "height: 576px;" in styles_css and ".ruler-block-label" in styles_css and "touch-action: none;" in styles_css
+    assert "revertResolvedChanges" in app_js and "loadPreferences" in app_js and "pointerdown" in app_js

@@ -197,6 +197,12 @@ CREATE TABLE IF NOT EXISTS daily_routine_overrides (
 );
 
 CREATE INDEX IF NOT EXISTS idx_routine_overrides_date ON daily_routine_overrides(override_date);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    pref_key TEXT PRIMARY KEY,
+    pref_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 

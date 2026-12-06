@@ -111,7 +111,10 @@ class QAService:
                 force_mode=force_mode,
                 image_paths=all_images,
             )
-            answer = search_res["answer"]
+            from modules.voice.parser import compact_markdown, normalize_vietnamese_voice_text
+
+            cleaned_q = normalize_vietnamese_voice_text(cleaned_q) or cleaned_q
+            answer = compact_markdown(search_res["answer"], max_len=1600) or search_res["answer"]
             sources = search_res.get("sources", [])
             search_engine = search_res.get("search_engine", "web")
             image_ocr = search_res.get("image_ocr_text", "")

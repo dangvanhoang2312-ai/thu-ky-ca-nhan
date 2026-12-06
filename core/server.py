@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from core.config import ALLOWED_HOST, AppConfig
 from core.database import DatabaseManager
 from core.plugin_manager import AppContext, BaseModule, ModuleRegistry
+from core.preferences import PreferencesManager
 from core.security import SESSION_COOKIE_NAME, LocalhostAndAuthMiddleware, SecurityManager
 
 
@@ -90,6 +91,34 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
         response.delete_cookie(SESSION_COOKIE_NAME)
         return {"ok": True, "locked": security.is_pin_enabled()}
 
+    @router.get("/preferences")
+    def get_preferences() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return prefs_mgr.get_all()
+
+    @router.patch("/preferences")
+    def update_preferences(payload: dict[str, Any]) -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return prefs_mgr.update(payload)
+
+    @router.post("/preferences/reset")
+    def reset_preferences() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return prefs_mgr.reset_defaults()
+
+    @router.get("/backup/export")
+    def export_backup() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return prefs_mgr.export_backup()
+
+    @router.post("/backup/restore")
+    def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        try:
+            return prefs_mgr.restore_backup(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     return router
 
 
@@ -105,7 +134,9 @@ def create_app(
     config.ensure_dirs()
     db = DatabaseManager(config.db_path)
     security = SecurityManager(db)
+    prefs_mgr = PreferencesManager(db)
     context = AppContext(config=config, db=db, security=security)
+    context.register_service("preferences", prefs_mgr)
     registry = ModuleRegistry(context)
 
     for mod in modules:

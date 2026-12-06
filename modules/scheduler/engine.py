@@ -59,19 +59,25 @@ def classify_task_urgency(
     target_date_str: str,
     item_type: str = "task",
     reference_date: date | None = None,
+    prefs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Auto-classify regular tasks by days remaining; keep Deadline & Hàng ngày dedicated."""
+    """Auto-classify regular tasks by days remaining using user preferences or defaults."""
+    groups_cfg = (prefs or {}).get("groups") or {}
+    tiers_cfg = (prefs or {}).get("urgency_tiers") or {}
+
     if item_type in ("fixed_routine", "fixed_class"):
+        lbl = str((groups_cfg.get("fixed") or {}).get("label") or "Hàng ngày")
         return {
             "urgency_code": "daily_fixed",
-            "urgency_label": "Hàng ngày",
+            "urgency_label": lbl,
             "color_group": "fixed",
             "urgency_level": 0,
         }
     if item_type in ("deadline", "exam"):
+        lbl = str((groups_cfg.get("deadline") or {}).get("label") or "Deadline")
         return {
             "urgency_code": "deadline",
-            "urgency_label": "Deadline",
+            "urgency_label": lbl,
             "color_group": "deadline",
             "urgency_level": 5,
         }
@@ -80,13 +86,19 @@ def classify_task_urgency(
         days_left = (date.fromisoformat(target_date_str) - ref).days
     except Exception:
         days_left = 0
-    if days_left > 15:
-        return {"urgency_code": "tier_1", "urgency_label": "Cứ từ từ", "color_group": "tier_1", "urgency_level": 1}
-    if days_left >= 8:
-        return {"urgency_code": "tier_2", "urgency_label": "Chuẩn bị dần đi", "color_group": "tier_2", "urgency_level": 2}
-    if days_left >= 4:
-        return {"urgency_code": "tier_3", "urgency_label": "Sắp tới rồi, sắp tới rồi", "color_group": "tier_3", "urgency_level": 3}
-    return {"urgency_code": "tier_4", "urgency_label": "Em nhắc anh", "color_group": "tier_4", "urgency_level": 4}
+
+    t1 = tiers_cfg.get("tier_1") or {"label": "Cứ từ từ", "min_days": 16}
+    t2 = tiers_cfg.get("tier_2") or {"label": "Chuẩn bị dần đi", "min_days": 8}
+    t3 = tiers_cfg.get("tier_3") or {"label": "Sắp tới rồi, sắp tới rồi", "min_days": 4}
+    t4 = tiers_cfg.get("tier_4") or {"label": "Em nhắc anh", "min_days": 0}
+
+    if days_left >= int(t1.get("min_days", 16)):
+        return {"urgency_code": "tier_1", "urgency_label": str(t1.get("label") or "Cứ từ từ"), "color_group": "tier_1", "urgency_level": 1}
+    if days_left >= int(t2.get("min_days", 8)):
+        return {"urgency_code": "tier_2", "urgency_label": str(t2.get("label") or "Chuẩn bị dần đi"), "color_group": "tier_2", "urgency_level": 2}
+    if days_left >= int(t3.get("min_days", 4)):
+        return {"urgency_code": "tier_3", "urgency_label": str(t3.get("label") or "Sắp tới rồi, sắp tới rồi"), "color_group": "tier_3", "urgency_level": 3}
+    return {"urgency_code": "tier_4", "urgency_label": str(t4.get("label") or "Em nhắc anh"), "color_group": "tier_4", "urgency_level": 4}
 
 
 class FixedConflictError(ValueError):
@@ -110,6 +122,12 @@ class SchedulerService:
         if goals_svc is not None:
             return goals_svc.get_current_context()
         return {"onboarding_completed": False, "goals": [], "fixed_routines": [], "free_time_activities": []}
+
+    def _get_preferences(self) -> dict[str, Any]:
+        prefs_svc = self.ctx.get_service("preferences") if self.ctx else None
+        if prefs_svc is not None:
+            return prefs_svc.get_all()
+        return {}
 
     def _emit_updated(self) -> None:
         if self.ctx:
@@ -273,8 +291,9 @@ class SchedulerService:
         target_date: str,
         task_start_min: int,
         task_end_min: int,
+        policy: str = "carve",
     ) -> list[dict[str, Any]]:
-        """Automatically carve ONLY the overlapping slice out of any fixed routine/sleep on target_date."""
+        """Automatically resolve overlapping fixed routine/sleep on target_date ('carve'/'split' cuts overlap; 'shift' moves after)."""
         detailed = self._protected_intervals_detailed(target_date)
         existing_overrides = self._get_routine_overrides(target_date)
         carved: list[dict[str, Any]] = []
@@ -283,13 +302,43 @@ class SchedulerService:
         if te <= ts:
             return carved
 
+        cursor_end = te
         for p in sorted(detailed, key=lambda x: (x["start_min"], x["end_min"])):
             ps, pe = p["start_min"], p["end_min"]
-            if max(ts, ps) >= min(te, pe):
+            if max(ts, ps) >= min(cursor_end if policy == "shift" else te, pe):
                 continue
 
             rk = p["routine_key"]
             prior_ov = existing_overrides.get(rk)
+            if policy == "shift":
+                dur = max(15, pe - ps)
+                ns = min(1440, cursor_end)
+                ne = min(1440, ns + dur)
+                ns_str, ne_str = minutes_to_time(ns), minutes_to_time(ne)
+                saved_s = self.save_routine_override(
+                    override_date=target_date,
+                    routine_key=rk,
+                    title=p["title"],
+                    start_time=ns_str,
+                    end_time=ne_str,
+                    category=p.get("category", "routine"),
+                )
+                existing_overrides[rk] = saved_s
+                carved.append(
+                    {
+                        "routine_key": rk,
+                        "title": p["title"],
+                        "override_date": target_date,
+                        "old_start": minutes_to_time(ps),
+                        "old_end": minutes_to_time(pe),
+                        "new_start": ns_str,
+                        "new_end": ne_str,
+                        "had_prior_override": prior_ov is not None,
+                        "prior_override": prior_ov,
+                    }
+                )
+                cursor_end = max(cursor_end, ne)
+                continue
             remainders: list[tuple[int, int]] = []
             if ps < ts:
                 remainders.append((ps, ts))
@@ -381,6 +430,238 @@ class SchedulerService:
         """Backward-compatible alias that now carves only the overlapped routine slice."""
         return self._carve_conflicting_routines_for_date(target_date, task_start_min, task_end_min)
 
+    @staticmethod
+    def _snap_up_15(minutes: int) -> int:
+        return min(1440, ((max(0, int(minutes)) + 14) // 15) * 15)
+
+    def _find_nearest_15m_free_slot(
+        self,
+        busy_intervals: list[tuple[int, int]],
+        duration: int,
+        preferred_start: int = 360,
+    ) -> tuple[int, int] | None:
+        """Find nearest 15-minute aligned free slot >= preferred_start, falling back to full day."""
+        dur = max(15, int(duration))
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted((max(0, a), min(1440, b)) for a, b in busy_intervals if b > a):
+            if not merged or s > merged[-1][1]:
+                merged.append((s, e))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+
+        def _scan(win_start: int, win_end: int) -> tuple[int, int] | None:
+            cur = self._snap_up_15(win_start)
+            for s, e in merged:
+                if e <= cur:
+                    continue
+                if s >= win_end:
+                    break
+                if s - cur >= dur:
+                    return (cur, cur + dur)
+                cur = max(cur, self._snap_up_15(e))
+            if win_end - cur >= dur:
+                return (cur, cur + dur)
+            return None
+
+        return _scan(preferred_start, 1440) or _scan(360, 1440) or _scan(0, 1440)
+
+    def _resolve_task_conflicts_for_date(
+        self,
+        target_date: str,
+        task_start_min: int,
+        task_end_min: int,
+        exclude_item_id: int | None = None,
+        policy: str = "carve",
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        """Auto-resolve overlaps with existing pending timed tasks on target_date (carve/split/shift to nearest 15m slot)."""
+        ts = max(0, min(1440, int(task_start_min)))
+        te = max(0, min(1440, int(task_end_min)))
+        if te <= ts:
+            return [], [], []
+
+        existing_items = self.list_items(target_date=target_date, include_done=False)
+        protected = self._protected_intervals_for_date(target_date, exclude_item_id=exclude_item_id)
+        busy: list[tuple[int, int]] = [(ps, pe) for ps, pe, _ in protected] + [(ts, te)]
+        overlapping: list[tuple[dict[str, Any], int, int]] = []
+
+        for it in existing_items:
+            if exclude_item_id is not None and it["id"] == exclude_item_id:
+                continue
+            if not it.get("start_time"):
+                continue
+            es = time_to_minutes(it["start_time"])
+            ee = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, es + int(it.get("duration_minutes") or 60))
+            if max(ts, es) < min(te, ee):
+                overlapping.append((it, es, ee))
+            else:
+                busy.append((es, ee))
+
+        if not overlapping:
+            return [], [], []
+
+        updated_items: list[dict[str, Any]] = []
+        created_items: list[dict[str, Any]] = []
+        notes: list[str] = []
+        now = utc_now_iso()
+
+        with self.db.session() as conn:
+            for it, es, ee in sorted(overlapping, key=lambda x: (x[1], x[2])):
+                orig_dur = max(15, ee - es)
+                prior = {
+                    "start_time": it["start_time"],
+                    "end_time": it.get("end_time") or minutes_to_time(ee),
+                    "duration_minutes": int(it.get("duration_minutes") or orig_dur),
+                }
+                remainders: list[tuple[int, int]] = []
+                if es < ts and (ts - es) >= 15:
+                    remainders.append((es, ts))
+                if te < ee and (ee - te) >= 15:
+                    remainders.append((te, ee))
+
+                if policy == "shift" or not remainders:
+                    slot = self._find_nearest_15m_free_slot(busy, orig_dur, preferred_start=te)
+                    if not slot:
+                        continue
+                    ns, ne = slot
+                    busy.append((ns, ne))
+                    ns_str, ne_str = minutes_to_time(ns), minutes_to_time(ne)
+                    new_fp = make_fingerprint(f"{it['title']}#r{it['id']}", target_date, ns_str)
+                    conn.execute(
+                        """
+                        UPDATE schedule_items
+                        SET start_time = ?, end_time = ?, duration_minutes = ?, fingerprint = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (ns_str, ne_str, ne - ns, new_fp, now, it["id"]),
+                    )
+                    updated_items.append(
+                        {
+                            "id": it["id"],
+                            "title": it["title"],
+                            "prior": prior,
+                            "new_start": ns_str,
+                            "new_end": ne_str,
+                        }
+                    )
+                    notes.append(f"dời '{it['title']}' → {ns_str}–{ne_str}")
+                elif len(remainders) == 1:
+                    rs, re_m = remainders[0]
+                    busy.append((rs, re_m))
+                    ns_str, ne_str = minutes_to_time(rs), minutes_to_time(re_m)
+                    new_fp = make_fingerprint(f"{it['title']}#c{it['id']}", target_date, ns_str)
+                    conn.execute(
+                        """
+                        UPDATE schedule_items
+                        SET start_time = ?, end_time = ?, duration_minutes = ?, fingerprint = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (ns_str, ne_str, re_m - rs, new_fp, now, it["id"]),
+                    )
+                    updated_items.append(
+                        {
+                            "id": it["id"],
+                            "title": it["title"],
+                            "prior": prior,
+                            "new_start": ns_str,
+                            "new_end": ne_str,
+                        }
+                    )
+                    notes.append(f"cắt '{it['title']}' còn {ns_str}–{ne_str}")
+                else:
+                    # Split cleanly into left remainder on existing item + right remainder as continuation item
+                    ls, le = remainders[0]
+                    rs, re_m = remainders[1]
+                    busy.extend([(ls, le), (rs, re_m)])
+                    ls_str, le_str = minutes_to_time(ls), minutes_to_time(le)
+                    rs_str, re_str = minutes_to_time(rs), minutes_to_time(re_m)
+                    left_fp = make_fingerprint(f"{it['title']}#l{it['id']}", target_date, ls_str)
+                    conn.execute(
+                        """
+                        UPDATE schedule_items
+                        SET start_time = ?, end_time = ?, duration_minutes = ?, fingerprint = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (ls_str, le_str, le - ls, left_fp, now, it["id"]),
+                    )
+                    updated_items.append(
+                        {
+                            "id": it["id"],
+                            "title": it["title"],
+                            "prior": prior,
+                            "new_start": ls_str,
+                            "new_end": le_str,
+                        }
+                    )
+                    tail_title = it["title"] if it["title"].endswith("(tiếp)") else f"{it['title']} (tiếp)"
+                    tail_fp = make_fingerprint(f"{tail_title}#s{it['id']}_{rs_str}", target_date, rs_str)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO schedule_items(
+                            title, item_type, target_date, start_time, end_time, duration_minutes,
+                            priority, status, source, goal_id, location, notes, fingerprint, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tail_title,
+                            it.get("item_type", "task"),
+                            target_date,
+                            rs_str,
+                            re_str,
+                            re_m - rs,
+                            int(it.get("priority") or 3),
+                            it.get("source", "manual"),
+                            it.get("goal_id"),
+                            it.get("location", ""),
+                            it.get("notes", ""),
+                            tail_fp,
+                            now,
+                            now,
+                        ),
+                    )
+                    created_items.append(
+                        {
+                            "id": int(cur.lastrowid),
+                            "title": tail_title,
+                            "start_time": rs_str,
+                            "end_time": re_str,
+                        }
+                    )
+                    notes.append(f"tách '{it['title']}' ({ls_str}–{le_str} & {rs_str}–{re_str})")
+
+        return updated_items, created_items, notes
+
+    def _resolve_all_conflicts_for_date(
+        self,
+        target_date: str,
+        task_start_min: int,
+        task_end_min: int,
+        exclude_item_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Unified Smart Conflict Auto-Resolver for routines/sleep AND existing scheduled tasks."""
+        prefs = self._get_preferences()
+        policy = str(prefs.get("conflict_policy") or "carve")
+        carved_routines = self._carve_conflicting_routines_for_date(target_date, task_start_min, task_end_min, policy=policy)
+        updated_items, created_items, task_notes = self._resolve_task_conflicts_for_date(
+            target_date=target_date,
+            task_start_min=task_start_min,
+            task_end_min=task_end_min,
+            exclude_item_id=exclude_item_id,
+            policy=policy,
+        )
+        summary_parts: list[str] = []
+        if carved_routines:
+            r_names = list(dict.fromkeys(r["title"] for r in carved_routines))
+            summary_parts.append(f"tự cắt {', '.join(r_names[:2])}")
+        summary_parts.extend(task_notes[:2])
+        return {
+            "policy": policy,
+            "routines": carved_routines,
+            "updated_items": updated_items,
+            "created_items": created_items,
+            "summary": "; ".join(summary_parts),
+        }
+
     def suggest_valid_free_slot(self, target_date: str, duration_minutes: int, exclude_item_id: int | None = None) -> dict[str, str] | None:
         """Find the nearest valid non-overlapping free window on target_date."""
         protected = self._protected_intervals_for_date(target_date, exclude_item_id=exclude_item_id)
@@ -448,8 +729,9 @@ class SchedulerService:
         skip_if_duplicate: bool = True,
         enforce_fixed_conflict: bool = True,
         allow_routine_override: bool = True,
+        auto_resolve_conflicts: bool = True,
     ) -> dict[str, Any]:
-        """Insert a schedule item, checking duplicates and auto-carving overlapping routine slices on target_date."""
+        """Insert a schedule item, checking duplicates and auto-resolving any routine or task overlap on target_date."""
         now = utc_now_iso()
         if start_time and not end_time:
             end_min = min(1440, time_to_minutes(start_time) + max(5, duration_minutes))
@@ -457,25 +739,7 @@ class SchedulerService:
         elif start_time and end_time:
             duration_minutes = max(5, time_to_minutes(end_time) - time_to_minutes(start_time))
 
-        shifted_routines: list[dict[str, Any]] = []
-        if enforce_fixed_conflict and start_time:
-            c_info = self.check_fixed_conflict(
-                target_date=target_date,
-                start_time=start_time,
-                end_time=end_time,
-                duration_minutes=duration_minutes,
-                item_type=item_type,
-            )
-            if c_info:
-                if allow_routine_override:
-                    s_m = time_to_minutes(start_time)
-                    e_m = time_to_minutes(end_time) if end_time else min(1440, s_m + duration_minutes)
-                    shifted_routines = self._carve_conflicting_routines_for_date(target_date, s_m, e_m)
-                else:
-                    raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
-
         fp = make_fingerprint(title, target_date, start_time)
-
         with self.db.session() as conn:
             existing = conn.execute(
                 "SELECT * FROM schedule_items WHERE fingerprint = ? AND status != 'cancelled'",
@@ -488,6 +752,26 @@ class SchedulerService:
                     return item
                 raise ValueError(f"Sự kiện '{title}' vào {target_date} {start_time or ''} đã tồn tại.")
 
+        shifted_routines: list[dict[str, Any]] = []
+        resolved_changes: dict[str, Any] = {"policy": "carve", "routines": [], "updated_items": [], "created_items": [], "summary": ""}
+        if start_time:
+            s_m = time_to_minutes(start_time)
+            e_m = time_to_minutes(end_time) if end_time else min(1440, s_m + duration_minutes)
+            if enforce_fixed_conflict and not allow_routine_override:
+                c_info = self.check_fixed_conflict(
+                    target_date=target_date,
+                    start_time=start_time,
+                    end_time=end_time,
+                    duration_minutes=duration_minutes,
+                    item_type=item_type,
+                )
+                if c_info:
+                    raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
+            elif auto_resolve_conflicts and item_type not in ("fixed_routine", "fixed_class"):
+                resolved_changes = self._resolve_all_conflicts_for_date(target_date, s_m, e_m)
+                shifted_routines = resolved_changes["routines"]
+
+        with self.db.session() as conn:
             # Reactivate a previously cancelled row in place (never DELETE schedule_items automatically)
             cancelled = conn.execute("SELECT id FROM schedule_items WHERE fingerprint = ?", (fp,)).fetchone()
             if cancelled:
@@ -549,8 +833,10 @@ class SchedulerService:
         result["duplicate_skipped"] = False
         if shifted_routines:
             result["shifted_routines"] = shifted_routines
+        if resolved_changes.get("routines") or resolved_changes.get("updated_items") or resolved_changes.get("created_items"):
+            result["resolved_changes"] = resolved_changes
         if self.ctx:
-            urg = classify_task_urgency(result["target_date"], result.get("item_type", "task"))
+            urg = classify_task_urgency(result["target_date"], result.get("item_type", "task"), prefs=self._get_preferences())
             self.ctx.emit_event(
                 "activity_recorded",
                 {
@@ -646,6 +932,7 @@ class SchedulerService:
         item_id: int,
         updates: dict[str, Any],
         allow_routine_override: bool = True,
+        auto_resolve_conflicts: bool = True,
     ) -> dict[str, Any] | None:
         allowed = {"title", "item_type", "target_date", "start_time", "end_time", "duration_minutes", "priority", "status", "location", "notes", "goal_id"}
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
@@ -661,6 +948,7 @@ class SchedulerService:
             existing_d = dict(existing_row)
 
         shifted_routines: list[dict[str, Any]] = []
+        resolved_changes: dict[str, Any] = {"policy": "carve", "routines": [], "updated_items": [], "created_items": [], "summary": ""}
         if any(k in fields for k in ("start_time", "end_time", "target_date")):
             eff_date = str(fields.get("target_date") or existing_d["target_date"])
             eff_start = fields.get("start_time", existing_d.get("start_time"))
@@ -670,21 +958,22 @@ class SchedulerService:
             eff_dur = int(fields.get("duration_minutes") or existing_d.get("duration_minutes") or 60)
             eff_type = str(fields.get("item_type") or existing_d.get("item_type") or "task")
             if eff_start:
-                c_info = self.check_fixed_conflict(
-                    target_date=eff_date,
-                    start_time=eff_start,
-                    end_time=eff_end,
-                    duration_minutes=eff_dur,
-                    item_type=eff_type,
-                    exclude_item_id=item_id,
-                )
-                if c_info:
-                    if allow_routine_override:
-                        s_m = time_to_minutes(eff_start)
-                        e_m = time_to_minutes(eff_end) if eff_end else min(1440, s_m + eff_dur)
-                        shifted_routines = self._carve_conflicting_routines_for_date(eff_date, s_m, e_m)
-                    else:
+                s_m = time_to_minutes(eff_start)
+                e_m = time_to_minutes(eff_end) if eff_end else min(1440, s_m + eff_dur)
+                if not allow_routine_override:
+                    c_info = self.check_fixed_conflict(
+                        target_date=eff_date,
+                        start_time=eff_start,
+                        end_time=eff_end,
+                        duration_minutes=eff_dur,
+                        item_type=eff_type,
+                        exclude_item_id=item_id,
+                    )
+                    if c_info:
                         raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
+                elif auto_resolve_conflicts and eff_type not in ("fixed_routine", "fixed_class"):
+                    resolved_changes = self._resolve_all_conflicts_for_date(eff_date, s_m, e_m, exclude_item_id=item_id)
+                    shifted_routines = resolved_changes["routines"]
 
         fields["updated_at"] = utc_now_iso()
         set_clause = ", ".join(f"{k} = ?" for k in fields)
@@ -700,9 +989,11 @@ class SchedulerService:
         res = dict(row)
         if shifted_routines:
             res["shifted_routines"] = shifted_routines
+        if resolved_changes.get("routines") or resolved_changes.get("updated_items") or resolved_changes.get("created_items"):
+            res["resolved_changes"] = resolved_changes
         if self.ctx:
             ev_type = "task_completed" if fields.get("status") == "done" else "task_updated"
-            urg = classify_task_urgency(res["target_date"], res.get("item_type", "task"))
+            urg = classify_task_urgency(res["target_date"], res.get("item_type", "task"), prefs=self._get_preferences())
             self.ctx.emit_event(
                 "activity_recorded",
                 {
@@ -953,8 +1244,9 @@ class SchedulerService:
         untimed_tasks: list[dict[str, Any]] = []
 
         ref_d = now.date()
+        prefs = self._get_preferences()
         for item in db_items:
-            urg = classify_task_urgency(item["target_date"], item.get("item_type", "task"), reference_date=ref_d)
+            urg = classify_task_urgency(item["target_date"], item.get("item_type", "task"), reference_date=ref_d, prefs=prefs)
             if item.get("start_time"):
                 s_min = time_to_minutes(item["start_time"])
                 e_min = (
@@ -1021,11 +1313,26 @@ class SchedulerService:
             goals_ctx=goals_ctx,
         )
 
+        with self.db.session() as conn:
+            overdue_rows = self.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT id, title, target_date, start_time, end_time, duration_minutes, item_type, priority, status
+                    FROM schedule_items
+                    WHERE target_date < ? AND status NOT IN ('done', 'cancelled')
+                    ORDER BY target_date DESC, COALESCE(start_time, '99:99') ASC
+                    LIMIT 30
+                    """,
+                    (now.strftime("%Y-%m-%d"),),
+                ).fetchall()
+            )
+
         return {
             "date": target_date_str,
             "onboarding_completed": goals_ctx.get("onboarding_completed", False),
             "timeline": timeline,
             "untimed_tasks": untimed_tasks,
+            "overdue_pending": overdue_rows,
             "conflicts": conflicts,
             "free_slots": optimized_free_blocks,
             "next_action": next_action,
@@ -1033,6 +1340,7 @@ class SchedulerService:
                 "total_tasks": len(db_items),
                 "done_tasks": sum(1 for i in db_items if i["status"] == "done"),
                 "pending_tasks": sum(1 for i in db_items if i["status"] != "done"),
+                "overdue_count": len(overdue_rows),
                 "conflict_count": len(conflicts),
                 "free_minutes": sum(b["duration_minutes"] for b in optimized_free_blocks),
             },

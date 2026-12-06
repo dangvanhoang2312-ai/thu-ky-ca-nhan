@@ -411,8 +411,13 @@ class JournalService:
             for m in range(max(0, s_m), min(1440, e_m)):
                 slots[m] = cat
 
-        # 8-8-8 Sleep: user-entered sleep_minutes or standard 8h (480m)
-        sleep_minutes = int(morning["sleep_minutes"]) if morning and morning["sleep_minutes"] is not None else 480
+        # 8-8-8 Sleep: user-entered sleep_minutes or custom 8-8-8 preference default (480m)
+        prefs_svc = self.ctx.get_service("preferences") if self.ctx else None
+        prefs = prefs_svc.get_all() if prefs_svc else {}
+        m888 = prefs.get("model_888") or {}
+        default_sleep_mins = max(60, min(960, round(float(m888.get("sleep_hours", 8.0)) * 60)))
+        target_work_mins = max(60, min(1200, round(float(m888.get("work_hours", 8.0)) * 60)))
+        sleep_minutes = int(morning["sleep_minutes"]) if morning and morning["sleep_minutes"] is not None else default_sleep_mins
         sleep_minutes = max(0, min(1440, sleep_minutes))
         work_offset_minutes = (
             int(morning["work_offset_minutes"])
@@ -651,7 +656,8 @@ class JournalService:
         pct_sleep = round(sleep_minutes * 100.0 / 1440.0, 1)
         pct_work = round(capped_work_minutes * 100.0 / 1440.0, 1)
         pct_free = round(max(0.0, 100.0 - pct_sleep - pct_work), 1)
-        work_vs_8h_pct = round(actual_work_minutes * 100.0 / 480.0, 1)
+        work_vs_8h_pct = round(actual_work_minutes * 100.0 / float(target_work_mins), 1)
+        ruler_step_minutes = int((prefs.get("ruler") or {}).get("step_minutes", 15))
 
         cutoff_min = (now_obj.hour * 60 + now_obj.minute) if resolved_date == today_str else (1440 if resolved_date < today_str else 0)
 
@@ -693,6 +699,8 @@ class JournalService:
                 "useful_tasks": round(capped_work_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
                 "leisure_tasks": round(free_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
             },
+            "ruler_step_minutes": ruler_step_minutes,
+            "target_work_hours": round(target_work_mins / 60.0, 1),
             "ruler_segments": ruler_segments,
             "ruler_blocks": sorted(ruler_blocks, key=lambda b: (b["start_min"], b["end_min"])),
         }
@@ -943,7 +951,7 @@ class JournalService:
                 f"Ứng dụng vào đâu: {clean_app}",
                 f"Điểm cần xem lại: {clean_rev}",
             ]
-            condensed_text = "\n".join(points)
+            condensed_text = f"- **Cốt lõi:** {clean_core}\n- **Ứng dụng:** {clean_app}\n- **Xem lại:** {clean_rev}"
             now = utc_now_iso()
             conn.execute(
                 """
@@ -1025,9 +1033,11 @@ class JournalService:
                 fmt_existing = self._format_knowledge_row(existing, conn=conn)
                 if fmt_existing["locked"]:
                     raise PermissionError("Bản review kiến thức ngày này đã quá 3 ngày và bị khóa vĩnh viễn.")
+        from modules.voice.parser import normalize_vietnamese_voice_text
+
         raw_parts: list[str] = []
         if (content or "").strip():
-            raw_parts.append(content.strip())
+            raw_parts.append(normalize_vietnamese_voice_text(content.strip()))
 
         # Supplement with today's notes & Q&A topics if input is empty or brief
         with self.ctx.db.session() as conn:
@@ -1109,9 +1119,14 @@ class JournalService:
             f"Ứng dụng vào đâu: {sections['application']}",
             f"Điểm cần xem lại: {sections['review_points']}",
         ]
-        condensed_text = "\n".join(points)
+        # Ultra-compact Markdown storage (never bloat SQLite with verbose raw transcript)
+        condensed_text = (
+            f"- **Cốt lõi:** {sections['core_5w1h']}\n"
+            f"- **Ứng dụng:** {sections['application']}\n"
+            f"- **Xem lại:** {sections['review_points']}"
+        )
         now = utc_now_iso()
-        compact_raw = re.sub(r"\s+", " ", combined)[:600]
+        compact_raw = ""
 
         with self.ctx.db.session() as conn:
             conn.execute(

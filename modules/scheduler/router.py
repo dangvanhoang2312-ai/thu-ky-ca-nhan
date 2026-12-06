@@ -23,6 +23,7 @@ class ScheduleCreatePayload(BaseModel):
     location: str = ""
     notes: str = ""
     allow_routine_override: bool = True
+    auto_resolve_conflicts: bool = True
 
 
 class ScheduleUpdatePayload(BaseModel):
@@ -38,6 +39,7 @@ class ScheduleUpdatePayload(BaseModel):
     notes: str | None = None
     goal_id: int | None = None
     allow_routine_override: bool = True
+    auto_resolve_conflicts: bool = True
 
 
 class RoutineOverridePayload(BaseModel):
@@ -72,7 +74,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
         try:
             data = payload.model_dump()
             allow_override = bool(data.pop("allow_routine_override", True))
-            return service.add_item(**data, skip_if_duplicate=False, allow_routine_override=allow_override)
+            auto_resolve = bool(data.pop("auto_resolve_conflicts", True))
+            return service.add_item(**data, skip_if_duplicate=False, allow_routine_override=allow_override, auto_resolve_conflicts=auto_resolve)
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
@@ -84,7 +87,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
         try:
             data = payload.model_dump(exclude_none=True)
             allow_override = bool(data.pop("allow_routine_override", True))
-            updated = service.update_item(item_id, data, allow_routine_override=allow_override)
+            auto_resolve = bool(data.pop("auto_resolve_conflicts", True))
+            updated = service.update_item(item_id, data, allow_routine_override=allow_override, auto_resolve_conflicts=auto_resolve)
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
