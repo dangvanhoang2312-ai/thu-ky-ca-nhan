@@ -2366,6 +2366,181 @@ body.density-comfortable .panel { padding: 16px 18px; }
   font-size: 0.77rem;
 }
 
+/* Marquee Selection & Word/Excel Quick Toolbar on 24h Ruler */
+.ruler-selection-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 7px;
+  font-size: 0.72rem;
+}
+.ruler-sel-label {
+  font-weight: 700;
+  color: #bae6fd;
+  font-variant-numeric: tabular-nums;
+}
+.ruler-sel-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.btn-xs {
+  padding: 2px 6px;
+  font-size: 0.69rem;
+  border-radius: 5px;
+}
+.ruler-marquee-box {
+  position: absolute;
+  left: 42px;
+  right: 2px;
+  background: rgba(56, 189, 248, 0.2);
+  border: 1.5px solid #38bdf8;
+  border-radius: 4px;
+  z-index: 3;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(186, 230, 253, 0.25);
+}
+.ruler-block-hit.is-selected {
+  border: 1.5px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.26);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+  z-index: 5;
+}
+
+/* Voice Multi-Task Proposal Approval Banner (Ôkê / Vứt) */
+.voice-approval-banner {
+  margin: 0 0 10px;
+  padding: 12px 14px;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(139, 92, 246, 0.1));
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.voice-approval-prompt {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: #e0f2fe;
+  line-height: 1.4;
+}
+.voice-approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.voice-approval-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(11, 15, 23, 0.68);
+  border: 1px solid var(--border-strong);
+}
+.voice-approval-title-input {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 4px 7px;
+  font-size: 0.82rem;
+}
+.voice-approval-time {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #7dd3fc;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.voice-approval-goal-sel {
+  max-width: 155px;
+  padding: 4px 6px;
+  font-size: 0.74rem;
+}
+.voice-approval-actions {
+  display: flex;
+  gap: 5px;
+  margin-left: auto;
+}
+.voice-approval-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+/* Weekly Goal Quantitative Progress & Task Goal Chip & Rich Past History */
+.qt-goal-select {
+  max-width: 148px;
+  font-size: 0.76rem;
+  padding: 5px 7px;
+}
+.tl-goal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.69rem;
+  color: #ddd6fe;
+  background: rgba(139, 92, 246, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  border-radius: 999px;
+  padding: 1px 7px;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wg-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: #ddd6fe;
+  margin-top: 2px;
+}
+.wg-progress-track {
+  height: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 4px 0 3px;
+}
+.wg-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #a78bfa, #38bdf8);
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+.hist-done-list {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  font-size: 0.71rem;
+  color: #cbd5e1;
+}
+.hist-done-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hist-goal-tag {
+  color: #c4b5fd;
+  font-weight: 600;
+}
+
 @media (max-width: 960px) {
   .analytics-tab-grid, .analytics-right-split, .ai-split-grid, .summary-layout, .cal-week-grid, .cal-month-grid { grid-template-columns: 1fr; }
 }

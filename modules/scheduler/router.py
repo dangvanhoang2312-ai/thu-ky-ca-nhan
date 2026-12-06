@@ -81,6 +81,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
                 status_code=409,
                 detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot, "can_override": True},
             ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.patch("/items/{item_id}")
     def update_item(item_id: int, payload: ScheduleUpdatePayload) -> dict[str, Any]:
@@ -94,6 +96,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
                 status_code=409,
                 detail={"message": str(exc), "conflict": exc.conflict, "suggested_slot": exc.suggested_slot, "can_override": True},
             ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Không tìm thấy mục lịch trình.")
         return updated

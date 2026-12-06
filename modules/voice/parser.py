@@ -334,6 +334,87 @@ class VoicePlannerService:
         self.ctx = ctx
         self.transport = transport
 
+    def list_lexicon(self, limit: int = 80) -> list[dict[str, Any]]:
+        """List learned personal voice spelling/vocabulary rules stored compactly in SQLite."""
+        with self.ctx.db.session() as conn:
+            rows = conn.execute(
+                "SELECT id, wrong_phrase, correct_phrase, category, hit_count, updated_at FROM voice_lexicon ORDER BY hit_count DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def lexicon_markdown(self, limit: int = 40) -> str:
+        """Render personal voice lexicon as ultra-compact Markdown for prompt injection or inspection."""
+        entries = self.list_lexicon(limit=limit)
+        if not entries:
+            return ""
+        return "\n".join(f"- {e['wrong_phrase']} => {e['correct_phrase']}" for e in entries)
+
+    def learn_lexicon_entry(self, wrong_phrase: str, correct_phrase: str, category: str = "general") -> dict[str, Any]:
+        """Store or increment a personal pronunciation/proper-noun correction in SQLite."""
+        from core.database import utc_now_iso
+
+        wrong = re.sub(r"\s+", " ", (wrong_phrase or "").strip())[:120]
+        correct = re.sub(r"\s+", " ", (correct_phrase or "").strip())[:120]
+        if len(wrong) < 2 or not correct or wrong.lower() == correct.lower():
+            raise ValueError("Cụm từ gốc và cụm từ sửa phải hợp lệ và khác nhau.")
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO voice_lexicon(wrong_phrase, correct_phrase, category, hit_count, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(wrong_phrase) DO UPDATE SET
+                    correct_phrase = excluded.correct_phrase,
+                    category = excluded.category,
+                    hit_count = voice_lexicon.hit_count + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (wrong.lower(), correct, (category or "general").strip()[:32], now),
+            )
+            row = conn.execute("SELECT * FROM voice_lexicon WHERE wrong_phrase = ?", (wrong.lower(),)).fetchone()
+        return dict(row)
+
+    def learn_from_correction_diff(self, original_text: str, corrected_text: str) -> list[dict[str, Any]]:
+        """Automatically detect differing phrases when user edits a voice transcript and learn them."""
+        orig_words = re.findall(r"[^\s,.;:!?]+", normalize_vietnamese_voice_text(original_text))
+        corr_words = re.findall(r"[^\s,.;:!?]+", normalize_vietnamese_voice_text(corrected_text))
+        if not orig_words or not corr_words or orig_words == corr_words:
+            return []
+        from difflib import SequenceMatcher
+
+        learned: list[dict[str, Any]] = []
+        sm = SequenceMatcher(a=orig_words, b=corr_words)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "replace" and 1 <= (i2 - i1) <= 4 and 1 <= (j2 - j1) <= 4:
+                wrong_p = " ".join(orig_words[i1:i2]).strip()
+                corr_p = " ".join(corr_words[j1:j2]).strip()
+                if len(wrong_p) >= 2 and wrong_p != corr_p:
+                    try:
+                        learned.append(self.learn_lexicon_entry(wrong_p, corr_p, category="user_edit"))
+                    except ValueError:
+                        continue
+        return learned
+
+    def delete_lexicon_entry(self, entry_id: int) -> bool:
+        with self.ctx.db.session() as conn:
+            cur = conn.execute("DELETE FROM voice_lexicon WHERE id = ?", (entry_id,))
+            return cur.rowcount > 0
+
+    def apply_personal_lexicon(self, text: str) -> str:
+        """Apply learned user-specific vocabulary fixes on top of base Vietnamese voice normalization."""
+        out = normalize_vietnamese_voice_text(text)
+        if not out:
+            return out
+        entries = self.list_lexicon(limit=100)
+        # Apply longer phrases first so multi-word proper nouns win over substrings
+        for e in sorted(entries, key=lambda x: -len(x["wrong_phrase"])):
+            wp = e["wrong_phrase"]
+            cp = e["correct_phrase"]
+            pat = re.compile(rf"(?<![A-Za-zÀ-ỹ0-9_]){re.escape(wp)}(?![A-Za-zÀ-ỹ0-9_])", re.IGNORECASE)
+            out = pat.sub(cp, out)
+        return re.sub(r"\s+", " ", out).strip()
+
     def transcribe_audio_in_ram(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
         """Transcribe Vietnamese speech strictly in RAM without ever writing an audio file to disk."""
         if not audio_bytes or len(audio_bytes) < 64:
@@ -348,6 +429,12 @@ class VoicePlannerService:
         import base64
         from modules.capture.gemini_client import post_generate_content_with_fallback
 
+        lex_md = self.lexicon_markdown(limit=30)
+        lex_hint = f"\nTừ điển cá nhân của ký chủ (ưu tiên viết đúng các từ sau):\n{lex_md}" if lex_md else ""
+        goals_svc = self.ctx.get_service("goals")
+        goal_titles = [g["title"] for g in (goals_svc.get_current_context().get("goals", []) if goals_svc else [])[:6]]
+        goal_hint = f"\nCác mục tiêu/môn học hiện tại: {', '.join(goal_titles)}." if goal_titles else ""
+
         b64_data = ""
         ram_buf = bytearray(audio_bytes)
         try:
@@ -360,9 +447,10 @@ class VoicePlannerService:
                             {"inlineData": {"mimeType": mime_type, "data": b64_data}},
                             {
                                 "text": (
-                                    "Nghe chính xác đoạn ghi âm tiếng Việt (kể cả nói nhanh hoặc giọng vùng miền), lọc bỏ tạp âm/khoảng lặng và chuyển thành văn bản tiếng Việt đúng chính tả, mạch lạc. "
-                                    "Tự nối các mảnh câu nếu người nói ngập ngừng, bỏ hoàn toàn tiếng đệm ('ừm', 'ờ', 'à'), và chuẩn hóa đúng tên riêng/thuật ngữ (ví dụ: 'Thư ký của Hoàng', 'deadline', 'Gemini', 'Pomodoro'). "
-                                    "Chỉ trả về đúng nội dung văn bản đã chuẩn hóa, không thêm giải thích hay dấu ngoặc kép."
+                                    "Nghe chính xác đoạn ghi âm tiếng Việt (có thể nói liền một mạch nhiều công việc/khung giờ, nói nhanh hoặc giọng vùng miền), lọc bỏ tạp âm/khoảng lặng và chuyển thành văn bản tiếng Việt rõ ràng, đúng chính tả. "
+                                    "Tự nối các mảnh câu nếu ngập ngừng, bỏ tiếng đệm ('ừm', 'ờ', 'à'), và chuẩn hóa đúng tên riêng/thuật ngữ (ví dụ: 'Thư ký của Hoàng', 'deadline', 'Gemini', 'Pomodoro'). "
+                                    f"{goal_hint}{lex_hint}\n"
+                                    "Chỉ trả về đúng nội dung văn bản đã chuẩn hóa, không thêm bình luận hay dấu ngoặc kép."
                                 )
                             },
                         ],
@@ -383,7 +471,7 @@ class VoicePlannerService:
             transcript = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
             if not transcript:
                 raise RuntimeError("Không nghe rõ nội dung giọng nói.")
-            return normalize_vietnamese_voice_text(transcript) or transcript
+            return self.apply_personal_lexicon(transcript) or transcript
         finally:
             # Zero and wipe in-memory audio buffers immediately after transcription (zero disk writes)
             for i in range(len(ram_buf)):
@@ -423,9 +511,47 @@ class VoicePlannerService:
         return today.isoformat()
 
     def _split_clauses(self, transcript: str) -> list[str]:
-        """One spoken/typed utterance maps strictly to ONE single task (no multi-task splitting)."""
+        """Intelligently split a long spoken stream into multiple distinct tasks when multiple times/clauses appear,
+        while keeping a single cohesive task (only 1 time window) intact."""
         cleaned = transcript.strip()
-        return [cleaned] if len(cleaned) >= 2 else []
+        if len(cleaned) < 2:
+            return []
+
+        # 1. Explicit hard breaks: semicolon, newline, or sentence boundary
+        raw_parts = [p.strip(" ,.;:-") for p in re.split(r"[\r\n;]+|(?<=[.!?])\s+", cleaned) if p.strip(" ,.;:-")]
+        time_cue = re.compile(
+            r"(?:từ\s+\d{1,2}|lúc\s+\d{1,2}|trước\s+\d{1,2}|\d{1,2}\s*(?:h|:|giờ)|\d+\s*(?:phút|tiếng)|"
+            r"\b(?:sáng|trưa|chiều|tối|đêm)\s+(?:nay|mai|\d|học|làm|họp|đọc|tập|chạy|nộp|ôn|ăn|viết|code))",
+            re.IGNORECASE,
+        )
+
+        # 2. Within each part, split on commas / transition connectors ONLY if multiple time cues or period transitions exist
+        final_clauses: list[str] = []
+        seq_split = re.compile(
+            r"(?:,\s*(?:sau đó|tiếp theo|tiếp đến|rồi|còn|và|xong rồi)?\s*|"
+            r"\s+(?:sau đó|tiếp theo|tiếp đến|xong rồi)\s+|"
+            r"\s+(?:rồi|và)\s+(?=(?:sáng|trưa|chiều|tối|đêm|lúc\s+\d|từ\s+\d|\d{1,2}\s*(?:h|:|giờ))))",
+            re.IGNORECASE,
+        )
+        for part in raw_parts:
+            candidates = [c.strip(" ,.;:-") for c in seq_split.split(part) if c and c.strip(" ,.;:-")]
+            if len(candidates) <= 1:
+                final_clauses.append(part)
+                continue
+            timed_count = sum(1 for c in candidates if time_cue.search(c))
+            if timed_count >= 2:
+                # Merge any tiny non-timed prefix/suffix cleanly, keep distinct task clauses
+                merged: list[str] = []
+                for c in candidates:
+                    if len(c) < 5 and merged:
+                        merged[-1] = f"{merged[-1]}, {c}"
+                    else:
+                        merged.append(c)
+                final_clauses.extend(merged)
+            else:
+                final_clauses.append(part)
+
+        return [c for c in final_clauses if len(c) >= 2]
 
     def plan_from_transcript(
         self,
@@ -433,10 +559,16 @@ class VoicePlannerService:
         target_date: str | None = None,
         now_dt: datetime | None = None,
     ) -> dict[str, Any]:
-        """Parse Vietnamese speech transcript, align with Current Goals, detect conflicts & allocate slots."""
-        cleaned_transcript = stitch_hesitation_transcript(transcript)
+        """Parse Vietnamese speech transcript into 1 or multiple task proposals (requiring explicit Ôkê/Vứt approval)."""
+        cleaned_transcript = self.apply_personal_lexicon(transcript)
         if not cleaned_transcript:
-            return {"error": "Nội dung giọng nói đang trống.", "proposed_items": [], "conflicts": [], "clarification_questions": []}
+            return {
+                "error": "Nội dung giọng nói đang trống.",
+                "proposed_items": [],
+                "conflicts": [],
+                "clarification_questions": [],
+                "pending_approval": False,
+            }
 
         now = now_dt or datetime.now()
         resolved_date = self._detect_target_date(cleaned_transcript, target_date)
@@ -623,6 +755,8 @@ class VoicePlannerService:
             "transcript": cleaned_transcript,
             "target_date": resolved_date,
             "onboarding_completed": goals_ctx.get("onboarding_completed", False),
+            "pending_approval": bool(proposed_items),
+            "confirmation_prompt": "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",
             "proposed_items": sorted(
                 proposed_items,
                 key=lambda x: (x["start_time"] or "99:99", -x["priority"]),

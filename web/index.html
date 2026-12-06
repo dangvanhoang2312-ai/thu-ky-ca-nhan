@@ -260,6 +260,18 @@
           </div>
           <div id="backup-status-msg" class="muted-xs" style="margin-top:4px;"></div>
         </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Từ điển giọng nói tự học (chống sai tên riêng / môn học)</h4>
+          <div class="inline-adder">
+            <input type="text" id="lex-wrong-input" placeholder="Từ hay nghe nhầm (VD: thư ký của Ho)..." />
+            <input type="text" id="lex-correct-input" placeholder="Viết đúng (VD: Thư ký của Hoàng)..." />
+            <button type="button" id="btn-add-lexicon" class="btn btn-secondary btn-sm">Học</button>
+          </div>
+          <div id="voice-lexicon-list" class="editor-list" style="max-height:110px;margin-top:6px;"></div>
+        </div>
       </div>
 
       <!-- TAB 3: Gemini API Key + PIN Security + Notifications -->
@@ -413,6 +425,9 @@
       </div>
     </section>
 
+    <!-- Voice Multi-Task Approval Banner (Always visible across tabs until user clicks Ôkê / Vứt) -->
+    <section id="voice-approval-banner" class="voice-approval-banner hidden" aria-live="polite"></section>
+
     <!-- 3. Single-Column 3-Tab Navigation -->
     <nav class="main-nav-tabs" id="main-view-tabs" aria-label="Điều hướng chính">
       <button type="button" class="main-nav-tab active" data-main-tab="schedule">Lịch trình</button>
@@ -502,6 +517,17 @@
                 <div class="ruler-header-right">
                   <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">15p</span>
                   <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
+                </div>
+              </div>
+              <div id="ruler-selection-toolbar" class="ruler-selection-toolbar hidden" role="toolbar" aria-label="Công cụ vùng chọn trục 24h">
+                <span id="ruler-sel-label" class="ruler-sel-label">09:00–10:00</span>
+                <div class="ruler-sel-btns">
+                  <button type="button" id="btn-rsel-copy" class="btn btn-ghost btn-xs" title="Sao chép (Ctrl+C)">Chép</button>
+                  <button type="button" id="btn-rsel-cut" class="btn btn-ghost btn-xs" title="Cắt (Ctrl+X)">Cắt</button>
+                  <button type="button" id="btn-rsel-paste" class="btn btn-ghost btn-xs" title="Dán vào mốc đang chọn (Ctrl+V)">Dán</button>
+                  <button type="button" id="btn-rsel-del" class="btn btn-ghost btn-xs" title="Xóa vùng chọn (Delete)">Xóa</button>
+                  <button type="button" id="btn-rsel-new" class="btn btn-primary btn-xs" title="Tạo việc tại khung đã quét">+ Việc</button>
+                  <button type="button" id="btn-rsel-clear" class="btn btn-ghost btn-xs" title="Bỏ chọn (Esc)">×</button>
                 </div>
               </div>
               <div class="ruler-scroll-wrap">
@@ -628,9 +654,12 @@
 
             <div id="timeline-list" class="timeline-grid"></div>
 
-            <!-- Compact Inline Task Adder (no type dropdown, clean time pickers) -->
+            <!-- Compact Inline Task Adder (with optional Weekly Goal linker & clean time pickers) -->
             <form id="quick-task-form" class="inline-task-form">
               <input type="text" id="qt-title" placeholder="+ Thêm việc nhanh..." required />
+              <select id="qt-goal-id" class="qt-goal-select" title="Gắn với Mục tiêu trong tuần">
+                <option value="">Không gắn mục tiêu</option>
+              </select>
               <label class="clean-time-field" title="Giờ bắt đầu">
                 <span class="clean-time-hint">Bắt đầu</span>
                 <input type="time" id="qt-start" class="clean-time is-empty-time" title="Bắt đầu" />

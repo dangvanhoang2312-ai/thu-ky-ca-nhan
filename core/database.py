@@ -203,6 +203,15 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     pref_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS voice_lexicon (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wrong_phrase TEXT NOT NULL UNIQUE,
+    correct_phrase TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
 """
 
 

@@ -26,23 +26,24 @@ local-personal-assistant/
 ├── main.py                     # Điểm khởi chạy chính (Server 127.0.0.1 + cửa sổ Desktop pywebview 1050x700 + Tray + Hotkey)
 ├── launch_silent.vbs           # Script chạy ngầm pythonw.exe (0 cửa sổ CMD)
 ├── create_shortcuts.py         # Script tự tạo shortcut "Thư ký của Hoàng" ngoài Desktop & Start Menu gắn assets/icon.ico
-├── start_assistant.bat         # Script khởi động ẩn console bằng pythonw.exe trên Windows
 ├── ThuKyCuaHoang.lnk           # Shortcut Windows "Thư ký của Hoàng" gắn icon assets/icon.ico
+├── Thư ký của Hoàng.lnk        # Shortcut Windows tên tiếng Việt gắn icon assets/icon.ico
 ├── requirements.txt            # Danh sách thư viện Python
 ├── ARCHITECTURE.md             # Tài liệu kiến trúc hệ thống (file này)
 ├── README.md                   # Hướng dẫn khởi động nhanh & tích hợp Gemini/Antigravity
 ├── .gitignore                  # Loại trừ venv, data/, __pycache__, logs
 ├── assets/                     # Biểu tượng tương lai tối giản (SVG/PNG/ICO, không có hình người)
-│   ├── generate_icon.py
 │   ├── icon.svg
 │   ├── icon.png
 │   └── icon.ico
 ├── core/
 │   ├── __init__.py
-│   ├── cleanup.py              # Dọn rác định kỳ (>3 ngày file tạm/log, >1 ngày dữ liệu cũ sau nâng cấp)
+│   ├── config.py               # Cấu hình cục bộ 127.0.0.1, đường dẫn DB & ngày sinh ứng dụng
 │   ├── database.py             # Quản lý SQLite, schema, migrations & kết nối an toàn
+│   ├── preferences.py          # Quản lý bảng user_preferences & Backup/Restore JSON an toàn
 │   ├── security.py             # Mã hóa PIN (PBKDF2), session token (HMAC), IP guard middleware
 │   ├── plugin_manager.py       # BaseModule interface & ModuleRegistry
+│   ├── win_icon.py             # Gắn AppUserModelID & icon.ico chuẩn Windows Taskbar/Window
 │   └── server.py               # FastAPI app shell, gắn router từ các module & static web UI
 ├── modules/
 │   ├── __init__.py             # Đăng ký danh sách module hoạt động (MODULES_REGISTRY)
@@ -237,6 +238,14 @@ erDiagram
         TEXT pref_json
         TEXT updated_at
     }
+    voice_lexicon {
+        INTEGER id PK
+        TEXT wrong_phrase UK
+        TEXT correct_phrase
+        TEXT category
+        INTEGER hit_count
+        TEXT updated_at
+    }
 
     goals ||--o{ free_time_activities : "links"
     goals ||--o{ schedule_items : "aligns_with"
@@ -274,15 +283,15 @@ class BaseModule(ABC):
 
 - `GET/PATCH /api/preferences`, `POST /api/preferences/reset`, `GET /api/backup/export`, `POST /api/backup/restore` (`core/preferences.py`, bảng `user_preferences`): Cho phép tùy chỉnh toàn diện và áp dụng trực tiếp không cần khởi động lại (tên/màu/ngưỡng ngày cho 4 mức gấp & 2 nhóm `Hàng ngày`/`Deadline`, quy chuẩn 8-8-8 mặc định, bậc chia trục 24h `15 / 30 / 60 phút`, chính sách giải quyết xung đột `carve / shift / split`, cỡ chữ, mật độ, ẩn/hiện khối phụ). Nút **Khôi phục cài đặt mặc định** chỉ đặt lại bảng `user_preferences`, tuyệt đối không xóa dữ liệu người dùng; Backup/Restore JSON gộp an toàn và loại trừ PIN/API Key.
 - `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/lock`, `POST /api/auth/disable`: Bảo mật mã PIN cục bộ (`boot_nonce` xoay vòng mỗi lần khởi động app; cấp session qua `HttpOnly` cookie lẫn `X-Session-Token` RAM cho WebView2; ẩn `#app-shell` cho tới khi mở khóa).
-- `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`: Xử lý âm thanh micro thuần trên **RAM** kèm lọc tạp âm/cắt khoảng lặng (RMS silence gate + chuẩn hóa đỉnh mềm trên RAM ở trình duyệt, zero-fill `bytearray` và xóa bộ nhớ ngay sau khi giải mã ở backend, tuyệt đối không lưu file audio xuống ổ cứng), chuẩn hóa chính tả ngữ cảnh tiếng Việt (`normalize_vietnamese_voice_text` — sửa tên riêng như `"Thư ký của Hoàng"`, `"deadline"`, `"Gemini"`, bỏ lặp/từ đệm) và nén nội dung thành Markdown siêu gọn (`compact_markdown`).
-- `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`, `POST/PATCH /api/scheduler/items`, `POST/DELETE /api/scheduler/routine-override`: Trả lịch trình thực tế trong ngày sắp xếp tăng dần liên tục từ `00:00` kèm ngăn kéo thu gọn `overdue_pending` (giữ nguyên 100% việc tồn đọng trước hôm nay, không gây rối mắt). Bộ **Smart Conflict Auto-Resolver** tự động xử lý êm ái mọi va chạm (việc đè lịch cố định/ngủ, việc mới đè việc cũ, kéo/co giãn đụng nhau) theo cấu hình `carve` / `shift` / `split` (tự cắt đoạn trùng, tách đôi tạo phần `(tiếp)`, hoặc đẩy sang ô trống bậc `15 phút` gần nhất — không bật popup cấm cứng), trả về gói `resolved_changes` để `Ctrl + Z` hoàn tác nguyên cụm tức thì. Hệ thống tuyệt đối **không tự ý xóa** bất kỳ dữ liệu hay tệp nào (`core/cleanup.py` vô hiệu hóa xóa tự động).
-- `POST/PATCH /api/goals/items`: Lưu danh sách mục tiêu (bao gồm `Mục tiêu trong tuần`).
-- `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`, `POST /api/journal/time-allocation`, `GET /api/journal/analytics-history`: Cập nhật cân đối tự động 24h cho cả 3 nhóm (**Cố định / Ngủ**, **Học tập & Làm việc**, **Sinh hoạt & Rảnh**) theo ngưỡng tùy chỉnh trong `user_preferences`, đồng bộ thời gian thực lên biểu đồ tròn, `Trục 00:00 – 24:00` bậc `15 phút` (`96 mốc/ngày`) và cột `Lịch sử hiệu suất các ngày` (liên kết 2 chiều trực tiếp với tab `Lịch trình`), hỗ trợ `Ctrl + Z` hoàn tác toàn diện.
+- `GET/POST /api/voice/plan`, `POST /api/voice/apply`, `POST /api/voice/transcribe-ram`, `GET/POST/DELETE /api/voice/lexicon`: Xử lý âm thanh micro thuần trên **RAM** kèm lọc tạp âm/cắt khoảng lặng (RMS silence gate + chuẩn hóa đỉnh mềm trên RAM ở trình duyệt, zero-fill `bytearray` và xóa bộ nhớ ngay sau khi giải mã ở backend, tuyệt đối không lưu file audio xuống ổ cứng). Hỗ trợ nói liền một mạch tách thành nhiều nhiệm vụ cụ thể, học từ điển cá nhân (`voice_lexicon`) khi người dùng sửa chính tả để nhúng vào prompt Gemini. Mọi nhiệm vụ nhận diện từ giọng nói đều chờ duyệt qua thẻ xác nhận (`Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?`) với 2 nút **`Ôkê`** / **`Vứt`** (và duyệt/hủy hàng loạt) — tuyệt đối không tự ý nhét thẳng vào lịch.
+- `GET/POST /api/scheduler/period` (`scope=week|month|year`), `GET /api/scheduler/timeline`, `POST/PATCH /api/scheduler/items`, `POST/DELETE /api/scheduler/routine-override`: Trả lịch trình thực tế trong ngày sắp xếp tăng dần liên tục từ `00:00` kèm ngăn kéo thu gọn `overdue_pending`. **Mở khóa hoàn toàn lịch Giờ ngủ cố định**: tự động hiển thị hàng ngày theo số giờ cài sẵn nhưng cho phép click sửa inline trên tab `Lịch trình`, kéo dịch chuyển, kéo giãn `ns-resize` và tự cắt/điều chỉnh linh hoạt khi trùng giờ (không bao giờ khóa cứng). Bộ **Smart Conflict Auto-Resolver** tự động xử lý êm ái mọi va chạm theo cấu hình `carve` / `shift` / `split` (kể cả khi `Ctrl+V` dán đè lên ô đang có việc), trả về gói `resolved_changes` hỗ trợ `Ctrl + Z` (Hoàn tác) và `Ctrl + Y` (Làm lại) nguyên cụm. Mã xóa tự động cũ (`core/cleanup.py`) đã bị gỡ bỏ hoàn toàn khỏi dự án.
+- `POST/PATCH /api/goals/items`, `GET /api/goals/context`: Lưu danh sách mục tiêu và tự động tổng hợp tiến độ định lượng (`done_tasks`, `total_tasks`, `done_minutes`, `progress_pct`) cho từng **Mục tiêu trong tuần** dựa trên các đầu việc đã gắn `goal_id`.
+- `POST /api/journal/checkin`, `DELETE /api/journal/checkin/{id}`, `POST /api/journal/sleep-hours`, `POST /api/journal/time-allocation`, `GET /api/journal/analytics-history`, `POST /api/journal/summary`: Đồng bộ 24h theo quy chuẩn tùy chỉnh, cung cấp lịch sử chi tiết từng ngày quá khứ (liệt kê rõ từng việc đã hoàn thành + thời lượng + mục tiêu tuần tương ứng) và thẻ **Đóng góp vào Mục tiêu** trong bảng Tổng kết ngày.
 - `GET /api/journal/knowledge-review`, `GET /api/journal/knowledge-reviews`, `POST/PATCH/DELETE /api/journal/knowledge-review*`, `POST /api/journal/knowledge-review/restore`: Hỗ trợ Mic RAM (chuẩn hóa chính tả trước khi lưu) + Gemini chắt lọc 3 ý 5W1H lưu **Markdown siêu gọn** (`- **Cốt lõi:**`, `- **Ứng dụng:**`, `- **Xem lại:**`) trong `daily_knowledge_reviews` (không lưu lặp transcript thô vào `raw_input` để tiết kiệm dung lượng SQLite); cho phép **Sửa** và **Xóa** (kèm `Ctrl+Z` hoàn tác) trong vòng 3 ngày, **tự khóa vĩnh viễn sau 3 ngày** (`is_locked=1`, HTTP `403`).
 - `POST /api/capture/upload` & `POST /api/qa/ask-with-image`: Hỗ trợ dán/gửi **nhiều ảnh (`Ctrl+V` nối tiếp)** qua `files`, xử lý thuần RAM / xóa tệp tạm tức thì, nén câu trả lời AI bằng `compact_markdown` trước khi lưu `qa_items`.
-- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`, responsive sạch trên màn hình hẹp `390px` cho mobile Android, bật `user-select: text`, Command Palette `Ctrl+K`, bộ đếm Tập trung 25p, ước tính giờ xong `Xong ~HH:MM`, nút `Xong → cuối`, phím tắt `1`/`2`/`3`/`T`):**
-  1. `Lịch trình` (mặc định): Khung trên cùng chia tỷ lệ **2/3 – 1/3** (`minmax(0, 2fr) minmax(0, 1fr)`) cân đối giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần**; ngăn kéo thu gọn `Việc tồn đọng trước hôm nay`; click trực tiếp khung giờ trên thẻ việc để sửa nhanh kèm `Ctrl+Z`.
-  2. `Hiệu suất`: Bên trái là Biểu đồ tròn 24h + bộ chọn số giờ cân đối 3 nhóm; ở giữa là `Trục 00:00 – 24:00` **bậc 15 phút (96 mốc, cao `576px` trong khung cuộn mượt, hỗ trợ Pointer Events cho cả chuột desktop lẫn cảm ứng mobile)** với tay nắm kéo-giãn cạnh trên/dưới (`.ruler-resize-handle` `ns-resize`) tách biệt khỏi thân kéo dời, nhãn giờ+tên rõ ngay cả với block 15p (`.is-short`), đồng bộ 2 chiều tức thì sang `Lịch trình` & `Sơ đồ Ziczac` + `Ctrl+Z`; bên phải là **Sơ đồ lộ trình Ziczac (CSS Grid 7 cột khóa thẳng hàng, mũi tên SVG đậm, Drag & Drop)** và **Lịch sử hiệu suất các ngày**.
+- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`, responsive sạch trên màn hình hẹp `390px` cho mobile Android, bật `user-select: text`, Command Palette `Ctrl+K`, bộ đếm Tập trung 25p, ước tính giờ xong `Xong ~HH:MM`, nút `Xong → cuối`, phím tắt `1`/`2`/`3`/`T`, hoàn tác `Ctrl+Z` & làm lại `Ctrl+Y`):**
+  1. `Lịch trình` (mặc định): Khung trên cùng chia tỷ lệ **2/3 – 1/3** giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần** (hiển thị tiến độ định lượng `xong/tổng việc`, số phút đã học và thanh tiến độ); ô thêm nhanh hỗ trợ chọn **Mục tiêu trong tuần**; ngăn kéo thu gọn `Việc tồn đọng trước hôm nay`; click trực tiếp khung giờ trên mọi thẻ việc lẫn khung `Giờ ngủ` để sửa nhanh kèm `Ctrl+Z`/`Ctrl+Y`.
+  2. `Hiệu suất`: Biểu đồ tròn 24h + bộ chọn số giờ cân đối 3 nhóm; `Trục 00:00 – 24:00` **bậc 15 phút (96 mốc, cao `576px`)** hỗ trợ **quét vùng chọn marquee kiểu Word/Excel** kèm thanh công cụ nhanh `#ruler-selection-toolbar` và đầy đủ phím tắt `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Delete`/`Backspace`, `Ctrl+Z`, `Ctrl+Y`, kéo-giãn cạnh trên/dưới (`ns-resize`) và Pointer Events; bên phải là **Sơ đồ lộ trình Ziczac** và **Lịch sử hiệu suất các ngày** (hiển thị cụ thể các việc đã làm + mục tiêu đóng góp).
   3. `Phản hồi AI`: Chia đôi 50/50 giữa **Phản hồi AI** (lưu Markdown gọn, hỗ trợ dán nhiều ảnh) và **Review kiến thức trong ngày** (5W1H Markdown gọn, Mic RAM chuẩn hóa chính tả, khóa vĩnh viễn sau 3 ngày). Sinh nhật Thư ký lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.

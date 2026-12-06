@@ -248,8 +248,20 @@ class SchedulerService:
                 protected.append({"start_min": 0, "end_min": me, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
                 protected.append({"start_min": ms, "end_min": 1440, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
         elif not has_sleep_routine and morning is None:
-            # Default 8-8-8 sleep protection (00:00 - 08:00)
-            protected.append({"start_min": 0, "end_min": 480, "title": "Giờ ngủ cố định (00:00 – 08:00)", "routine_key": "sleep-default", "category": "sleep"})
+            # Flexible recurring daily sleep window from user preferences (default 00:00 - 08:00, never hard-locked)
+            prefs = self._get_preferences()
+            m888 = prefs.get("model_888") or {}
+            s_start = str(m888.get("sleep_start") or "00:00")
+            s_end = str(m888.get("sleep_end") or "08:00")
+            ss_m = time_to_minutes(s_start)
+            se_m = time_to_minutes(s_end)
+            if se_m > ss_m:
+                protected.append({"start_min": ss_m, "end_min": se_m, "title": "Giờ ngủ", "routine_key": "sleep-default", "category": "sleep"})
+            elif se_m < ss_m:
+                if se_m > 0:
+                    protected.append({"start_min": 0, "end_min": se_m, "title": "Giờ ngủ", "routine_key": "sleep-default", "category": "sleep"})
+                if ss_m < 1440:
+                    protected.append({"start_min": ss_m, "end_min": 1440, "title": "Giờ ngủ", "routine_key": "sleep-default-pm", "category": "sleep"})
 
         for split_rk, split_ov in sorted(overrides.items()):
             if split_rk.startswith("sleep-default::"):
@@ -700,8 +712,12 @@ class SchedulerService:
         e_min = time_to_minutes(end_time) if end_time else min(1440, s_min + max(5, int(duration_minutes or 60)))
         if e_min <= s_min:
             e_min = min(1440, s_min + max(5, int(duration_minutes or 60)))
-        protected = self._protected_intervals_for_date(target_date, exclude_item_id=exclude_item_id)
-        for ps, pe, ptitle in protected:
+        protected = self._protected_intervals_detailed(target_date, exclude_item_id=exclude_item_id)
+        for p in protected:
+            # Sleep is NEVER hard-locked (flexible recurring block that auto-adjusts cleanly)
+            if p.get("category") == "sleep":
+                continue
+            ps, pe, ptitle = p["start_min"], p["end_min"], p["title"]
             if max(s_min, ps) < min(e_min, pe):
                 sug = self.suggest_valid_free_slot(target_date, e_min - s_min, exclude_item_id=exclude_item_id)
                 sug_txt = f" Gợi ý khung trống: {sug['start_time']}–{sug['end_time']}." if sug else ""
@@ -750,7 +766,11 @@ class SchedulerService:
                     item = dict(existing)
                     item["duplicate_skipped"] = True
                     return item
-                raise ValueError(f"Sự kiện '{title}' vào {target_date} {start_time or ''} đã tồn tại.")
+                if auto_resolve_conflicts:
+                    import time as _t
+                    fp = make_fingerprint(f"{title}#{_t.time_ns()}", target_date, start_time)
+                else:
+                    raise ValueError(f"Sự kiện '{title}' vào {target_date} {start_time or ''} đã tồn tại.")
 
         shifted_routines: list[dict[str, Any]] = []
         resolved_changes: dict[str, Any] = {"policy": "carve", "routines": [], "updated_items": [], "created_items": [], "summary": ""}
@@ -767,6 +787,10 @@ class SchedulerService:
                 )
                 if c_info:
                     raise FixedConflictError(c_info["message"], c_info, c_info.get("suggested_slot"))
+                if auto_resolve_conflicts and item_type not in ("fixed_routine", "fixed_class"):
+                    # Sleep is unlocked: still auto-carve overlapping sleep flexibly even when allow_routine_override=False
+                    resolved_changes = self._resolve_all_conflicts_for_date(target_date, s_m, e_m)
+                    shifted_routines = resolved_changes["routines"]
             elif auto_resolve_conflicts and item_type not in ("fixed_routine", "fixed_class"):
                 resolved_changes = self._resolve_all_conflicts_for_date(target_date, s_m, e_m)
                 shifted_routines = resolved_changes["routines"]
@@ -1188,6 +1212,12 @@ class SchedulerService:
 
         overrides = self._get_routine_overrides(target_date_str)
         routines_blocks = self._expand_routines_for_date(target_d, goals_ctx.get("fixed_routines", []), overrides=overrides)
+        has_custom_sleep = any(
+            "ngủ" in (b.get("title") or "").lower() or "sleep" in (b.get("title") or "").lower() or b.get("category") == "sleep"
+            for b in routines_blocks
+        )
+        prefs_for_sleep = self._get_preferences()
+        fixed_lbl = str(((prefs_for_sleep.get("groups") or {}).get("fixed") or {}).get("label") or "Hàng ngày")
         sleep_ov = overrides.get("sleep-default")
         if sleep_ov is not None:
             s_m = time_to_minutes(sleep_ov["start_time"])
@@ -1205,14 +1235,56 @@ class SchedulerService:
                         "end_min": e_m,
                         "item_type": "fixed_routine",
                         "color_group": "fixed",
-                        "urgency_label": "Hàng ngày",
+                        "urgency_label": fixed_lbl,
                         "urgency_level": 0,
                         "priority": 5,
                         "status": "fixed",
                         "category": "sleep",
                         "is_overridden": True,
+                        "is_unlocked_sleep": True,
                     }
                 )
+        elif not has_custom_sleep:
+            m888 = prefs_for_sleep.get("model_888") or {}
+            s_start = str(m888.get("sleep_start") or "00:00")
+            s_end = str(m888.get("sleep_end") or "08:00")
+            ss_m = time_to_minutes(s_start)
+            se_m = time_to_minutes(s_end)
+            sleep_segs: list[tuple[str, int, int]] = []
+            if se_m > ss_m:
+                sleep_segs.append(("sleep-default", ss_m, se_m))
+            elif se_m < ss_m:
+                if se_m > 0:
+                    sleep_segs.append(("sleep-default", 0, se_m))
+                if ss_m < 1440:
+                    sleep_segs.append(("sleep-default-pm", ss_m, 1440))
+            for rk_s, sm_s, em_s in sleep_segs:
+                ov_s = overrides.get(rk_s)
+                st_s = ov_s["start_time"] if ov_s else minutes_to_time(sm_s)
+                et_s = ov_s["end_time"] if ov_s else minutes_to_time(em_s)
+                sm_eff, em_eff = time_to_minutes(st_s), time_to_minutes(et_s)
+                if em_eff > sm_eff:
+                    routines_blocks.append(
+                        {
+                            "id": rk_s,
+                            "routine_id": None,
+                            "routine_key": rk_s,
+                            "title": ov_s["title"] if ov_s else "Giờ ngủ",
+                            "start_time": st_s,
+                            "end_time": et_s,
+                            "start_min": sm_eff,
+                            "end_min": em_eff,
+                            "item_type": "fixed_routine",
+                            "color_group": "fixed",
+                            "urgency_label": fixed_lbl,
+                            "urgency_level": 0,
+                            "priority": 5,
+                            "status": "fixed",
+                            "category": "sleep",
+                            "is_overridden": ov_s is not None,
+                            "is_unlocked_sleep": True,
+                        }
+                    )
         for split_rk, split_ov in sorted(overrides.items()):
             if split_rk.startswith("sleep-default::"):
                 s_m = time_to_minutes(split_ov["start_time"])

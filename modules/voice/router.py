@@ -36,6 +36,14 @@ class VoiceApplyPayload(BaseModel):
     items: list[VoiceApplyItem] = Field(..., min_length=1)
 
 
+class LexiconLearnPayload(BaseModel):
+    wrong_phrase: str | None = Field(default=None, max_length=120)
+    correct_phrase: str | None = Field(default=None, max_length=120)
+    original_text: str | None = Field(default=None, max_length=2000)
+    corrected_text: str | None = Field(default=None, max_length=2000)
+    category: str = Field(default="general", max_length=32)
+
+
 def create_voice_router(service: VoicePlannerService) -> APIRouter:
     router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -57,12 +65,36 @@ def create_voice_router(service: VoicePlannerService) -> APIRouter:
     def classify_intent(payload: IntentClassifyPayload) -> dict[str, Any]:
         return classify_user_intent(payload.transcript, has_image=payload.has_image)
 
+    @router.get("/lexicon")
+    def list_lexicon() -> dict[str, Any]:
+        return {"items": service.list_lexicon(), "markdown": service.lexicon_markdown()}
+
+    @router.post("/lexicon")
+    def learn_lexicon(payload: LexiconLearnPayload) -> dict[str, Any]:
+        if payload.original_text and payload.corrected_text:
+            learned = service.learn_from_correction_diff(payload.original_text, payload.corrected_text)
+            return {"ok": True, "learned": learned, "count": len(learned)}
+        if payload.wrong_phrase and payload.correct_phrase:
+            try:
+                entry = service.learn_lexicon_entry(payload.wrong_phrase, payload.correct_phrase, category=payload.category)
+                return {"ok": True, "learned": [entry], "count": 1}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail="Cần cung cấp cặp từ hoặc văn bản gốc/đã sửa.")
+
+    @router.delete("/lexicon/{entry_id}")
+    def delete_lexicon(entry_id: int) -> dict[str, Any]:
+        if not service.delete_lexicon_entry(entry_id):
+            raise HTTPException(status_code=404, detail="Không tìm thấy mục từ điển.")
+        return {"ok": True}
+
     @router.post("/transcribe-ram")
     async def transcribe_ram_only(
         request: Request,
         mode: str = Query(default="plan", pattern=r"^(auto|plan|text)$"),
         has_image: bool = Query(default=False),
         target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        auto_apply: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Read raw audio bytes strictly in RAM, transcribe to text, and never persist audio to disk."""
         raw_bytes = await request.body()
@@ -87,10 +119,16 @@ def create_voice_router(service: VoicePlannerService) -> APIRouter:
         plan = service.plan_from_transcript(transcript=transcript, target_date=target_date)
         if plan.get("error"):
             raise HTTPException(status_code=400, detail=plan["error"])
-        applied = service.apply_plan(plan["proposed_items"]) if plan.get("proposed_items") else {"saved_count": 0, "saved_items": []}
+        applied = (
+            service.apply_plan(plan["proposed_items"])
+            if (auto_apply and plan.get("proposed_items"))
+            else {"saved_count": 0, "saved_items": []}
+        )
         return {
             "intent": "schedule",
             "confident": True,
+            "pending_approval": not auto_apply and bool(plan.get("proposed_items")),
+            "confirmation_prompt": plan.get("confirmation_prompt", ""),
             "transcript": transcript,
             "plan": plan,
             "applied": applied,

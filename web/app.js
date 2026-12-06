@@ -76,6 +76,11 @@ const state = {
   pendingConflictRetry: null,
   prefs: null,
   overdueExpanded: false,
+  redoStack: [],
+  inlineRoutineEditKey: null,
+  rulerSelection: null,   // { startMin, endMin, blockIndices: [] }
+  rulerClipboard: null,   // { baseStartMin, items: [...] }
+  pendingVoiceApproval: null, // { target_date, confirmation_prompt, items: [...] }
 };
 
 function classifyUrgency(targetDateStr, itemType = "task") {
@@ -179,9 +184,82 @@ function requestConfirmDelete(triggerEl, confirmFn) {
   }
 }
 
-function pushUndoRecord(record) {
+function pushUndoRecord(record, fromRedo = false) {
   state.undoStack.push(record);
-  if (state.undoStack.length > 30) state.undoStack.shift();
+  if (state.undoStack.length > 40) state.undoStack.shift();
+  if (!fromRedo) state.redoStack = [];
+}
+
+function pushRedoRecord(record) {
+  state.redoStack.push(record);
+  if (state.redoStack.length > 40) state.redoStack.shift();
+}
+
+async function redoLastAction() {
+  const rec = state.redoStack.pop();
+  if (!rec) return;
+  try {
+    if (rec.kind === "schedule_patch" && rec.redo_patch) {
+      const prev = state.scheduleById[rec.id];
+      const invPatch = prev ? { title: prev.title, start_time: prev.start_time, end_time: prev.end_time, duration_minutes: prev.duration_minutes, status: prev.status } : rec.patch;
+      const patched = await api(`/api/scheduler/items/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ ...rec.redo_patch, allow_routine_override: true }),
+      });
+      pushUndoRecord({ kind: "schedule_patch", id: rec.id, patch: invPatch, redo_patch: rec.redo_patch, resolved_changes: patched?.resolved_changes || null, label: rec.label }, true);
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "schedule_recreate" && Array.isArray(rec.items)) {
+      const createdIds = [];
+      for (const it of rec.items) {
+        const c = await api("/api/scheduler/items", { method: "POST", body: JSON.stringify(it) });
+        if (c?.id) createdIds.push(c.id);
+      }
+      if (createdIds.length) {
+        pushUndoRecord({ kind: "schedule_created", ids: createdIds, items_backup: rec.items, label: rec.label }, true);
+      }
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "schedule_delete_ids" && Array.isArray(rec.ids)) {
+      const backups = [];
+      for (const id of rec.ids) {
+        const cur = state.scheduleById[id];
+        if (cur) backups.push({ ...cur });
+        await api(`/api/scheduler/items/${id}`, { method: "DELETE" }).catch(() => {});
+      }
+      if (backups.length) {
+        pushUndoRecord({ kind: "ruler_batch_restore", deleted_items: backups, routine_overrides: [], label: rec.label }, true);
+      }
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "routine_override" && rec.redo_override) {
+      const res = await api("/api/scheduler/routine-override", {
+        method: "POST",
+        body: JSON.stringify(rec.redo_override),
+      });
+      pushUndoRecord({ kind: "routine_override", override_date: rec.redo_override.override_date, routine_key: rec.redo_override.routine_key, prior_override: res?.previous_override || null, redo_override: rec.redo_override, label: rec.label }, true);
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "ruler_batch_apply") {
+      const createdIds = [];
+      const deletedBackups = [];
+      for (const it of rec.create_items || []) {
+        const c = await api("/api/scheduler/items", { method: "POST", body: JSON.stringify(it) });
+        if (c?.id) createdIds.push(c.id);
+      }
+      for (const id of rec.delete_ids || []) {
+        const cur = state.scheduleById[id];
+        if (cur) deletedBackups.push({ ...cur });
+        await api(`/api/scheduler/items/${id}`, { method: "DELETE" }).catch(() => {});
+      }
+      const roUndo = [];
+      for (const ro of rec.routine_overrides || []) {
+        const res = await api("/api/scheduler/routine-override", { method: "POST", body: JSON.stringify(ro) });
+        roUndo.push({ override_date: ro.override_date, routine_key: ro.routine_key, prior_override: res?.previous_override || null, new_override: ro });
+      }
+      pushUndoRecord({ kind: "ruler_batch_restore", created_ids: createdIds, deleted_items: deletedBackups, routine_overrides: roUndo, label: rec.label }, true);
+      await reloadCurrentScheduleScope();
+    }
+    showBanner(`Đã làm lại (Ctrl+Y): ${rec.label || "thao tác vừa hoàn tác"}`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
 }
 
 async function undoLastAction() {
@@ -219,20 +297,75 @@ async function undoLastAction() {
       if (res.analytics) renderTimeAnalytics(res.analytics);
       loadAnalyticsHistory();
     } else if (rec.kind === "schedule_patch") {
+      const curBeforeUndo = state.scheduleById[rec.id];
+      const redoPatch = rec.redo_patch || (curBeforeUndo ? { title: curBeforeUndo.title, start_time: curBeforeUndo.start_time, end_time: curBeforeUndo.end_time, duration_minutes: curBeforeUndo.duration_minutes, status: curBeforeUndo.status } : null);
       await api(`/api/scheduler/items/${rec.id}`, {
         method: "PATCH",
         body: JSON.stringify({ ...rec.patch, allow_routine_override: true, auto_resolve_conflicts: false }),
       });
       await revertResolvedChanges(rec.resolved_changes, rec.shifted_routines);
+      if (redoPatch) pushRedoRecord({ kind: "schedule_patch", id: rec.id, patch: rec.patch, redo_patch: redoPatch, label: rec.label });
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "schedule_created") {
       const ids = Array.isArray(rec.ids) ? rec.ids : [rec.id];
+      const redoItems = rec.items_backup || ids.map((id) => state.scheduleById[id]).filter(Boolean).map((it) => ({
+        title: it.title,
+        target_date: it.target_date || state.selectedDate,
+        start_time: it.start_time || null,
+        end_time: it.end_time || null,
+        duration_minutes: it.duration_minutes || 60,
+        item_type: it.item_type || "task",
+        priority: Math.max(1, Math.min(4, Number(it.priority) || 3)),
+        goal_id: it.goal_id || null,
+      }));
       for (const itemId of ids) {
         await api(`/api/scheduler/items/${itemId}`, { method: "DELETE" }).catch(() => {});
       }
       await revertResolvedChanges(rec.resolved_changes, rec.shifted_routines);
+      if (redoItems.length) pushRedoRecord({ kind: "schedule_recreate", items: redoItems, label: rec.label });
+      await reloadCurrentScheduleScope();
+    } else if (rec.kind === "ruler_batch_restore") {
+      const redoDeleteIds = [];
+      const redoCreateItems = [];
+      for (const cid of rec.created_ids || []) {
+        const cur = state.scheduleById[cid];
+        if (cur) {
+          redoCreateItems.push({
+            title: cur.title, target_date: cur.target_date || state.selectedDate,
+            start_time: cur.start_time || null, end_time: cur.end_time || null,
+            duration_minutes: cur.duration_minutes || 60, item_type: cur.item_type || "task",
+            priority: Math.max(1, Math.min(4, Number(cur.priority) || 3)), goal_id: cur.goal_id || null,
+          });
+        }
+        await api(`/api/scheduler/items/${cid}`, { method: "DELETE" }).catch(() => {});
+      }
+      for (const it of rec.deleted_items || []) {
+        const restored = await api("/api/scheduler/items", {
+          method: "POST",
+          body: JSON.stringify({
+            title: it.title, target_date: it.target_date || state.selectedDate,
+            start_time: it.start_time || null, end_time: it.end_time || null,
+            duration_minutes: it.duration_minutes || 60, item_type: it.item_type || "task",
+            priority: Math.max(1, Math.min(4, Number(it.priority) || 3)), goal_id: it.goal_id || null,
+            auto_resolve_conflicts: false,
+          }),
+        });
+        if (restored?.id) redoDeleteIds.push(restored.id);
+      }
+      const redoRoutines = [];
+      for (const ro of rec.routine_overrides || []) {
+        if (ro.new_override) redoRoutines.push(ro.new_override);
+        if (ro.prior_override) {
+          await api("/api/scheduler/routine-override", { method: "POST", body: JSON.stringify(ro.prior_override) }).catch(() => {});
+        } else {
+          await api(`/api/scheduler/routine-override?override_date=${encodeURIComponent(ro.override_date)}&routine_key=${encodeURIComponent(ro.routine_key)}`, { method: "DELETE" }).catch(() => {});
+        }
+      }
+      await revertResolvedChanges(rec.resolved_changes, []);
+      pushRedoRecord({ kind: "ruler_batch_apply", create_items: redoCreateItems, delete_ids: redoDeleteIds, routine_overrides: redoRoutines, label: rec.label });
       await reloadCurrentScheduleScope();
     } else if (rec.kind === "routine_override") {
+      if (rec.redo_override) pushRedoRecord({ kind: "routine_override", redo_override: rec.redo_override, label: rec.label });
       if (rec.prior_override) {
         await api("/api/scheduler/routine-override", {
           method: "POST",
@@ -631,6 +764,7 @@ function openSettingsModal(defaultTab = "customize") {
   document.getElementById("btn-disable-pin").classList.toggle("hidden", !state.pinEnabled);
   document.getElementById("pin-setup-msg").textContent = "";
   if (state.prefs) populatePreferencesForm(state.prefs);
+  loadVoiceLexicon();
   const tabName = typeof defaultTab === "string" && defaultTab ? defaultTab : "customize";
   switchSettingsTab(tabName);
   document.getElementById("settings-modal").classList.remove("hidden");
@@ -817,7 +951,25 @@ async function loadGoalsContext() {
   if (!ctx.onboarding_completed) openGoalsModal();
 }
 
+function populateQuickGoalSelector() {
+  const sel = document.getElementById("qt-goal-id");
+  if (!sel) return;
+  const prevVal = sel.value;
+  const weekGoals = state.goalsByScope?.week || [];
+  const otherGoals = Object.values(state.goalsById || {}).filter((g) => g.scope !== "week");
+  const opts = [`<option value="">Không gắn mục tiêu</option>`];
+  for (const g of weekGoals) {
+    opts.push(`<option value="${g.id}">[Tuần] ${esc(g.title)}</option>`);
+  }
+  for (const g of otherGoals) {
+    opts.push(`<option value="${g.id}">${esc(g.title)}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  if (prevVal && sel.querySelector(`option[value="${prevVal}"]`)) sel.value = prevVal;
+}
+
 function renderWeeklyGoalsCard() {
+  populateQuickGoalSelector();
   const listEl = document.getElementById("weekly-goals-card-list");
   const titleEl = document.getElementById("wg-hero-title");
   if (!listEl) return;
@@ -827,15 +979,34 @@ function renderWeeklyGoalsCard() {
     listEl.innerHTML = `<p class="muted">Thêm trong nút Mục tiêu hoặc tab Tuần này.</p>`;
     return;
   }
+  const first = weekGoals[0];
   if (titleEl) {
-    titleEl.textContent = weekGoals[0].title;
+    titleEl.textContent = first.title;
     titleEl.dataset.ctxType = "goal";
-    titleEl.dataset.ctxId = String(weekGoals[0].id);
+    titleEl.dataset.ctxId = String(first.id);
   }
+  const firstDone = Number(first.done_tasks || 0);
+  const firstTot = Number(first.total_tasks || 0);
+  const firstMins = Number(first.done_minutes || 0);
+  const firstPct = firstTot > 0 ? Math.min(100, Math.round((firstDone / firstTot) * 100)) : 0;
+  const progHtml = `
+    <div class="wg-progress-meta">
+      <span>${firstDone}/${firstTot} việc xong</span>
+      <span>${firstMins}p đã học/làm</span>
+    </div>
+    <div class="wg-progress-track"><div class="wg-progress-fill" style="width:${firstPct}%;"></div></div>
+  `;
   const rest = weekGoals.slice(1);
-  listEl.innerHTML = rest
-    .map((g) => `<div class="muted" data-ctx-type="goal" data-ctx-id="${g.id}">• ${esc(g.title)}</div>`)
+  const restHtml = rest
+    .map((g) => {
+      const dt = Number(g.done_tasks || 0);
+      const tt = Number(g.total_tasks || 0);
+      const dm = Number(g.done_minutes || 0);
+      const stat = tt > 0 ? ` (${dt}/${tt} • ${dm}p)` : "";
+      return `<div class="muted" data-ctx-type="goal" data-ctx-id="${g.id}">• ${esc(g.title)}${stat}</div>`;
+    })
     .join("");
+  listEl.innerHTML = progHtml + restHtml;
 }
 
 window.updateWeeklyGoalMinutes = async (goalId, minsRaw) => {
@@ -1365,6 +1536,17 @@ function renderAnalyticsHistory(rows) {
       const isSelected = r.date === state.selectedDate;
       const pct = Math.min(100, Math.max(0, Number(r.work_vs_8h || 0)));
       const dayTag = r.date === todayIso ? "Hôm nay" : formatDayMonth(r.date);
+      const doneList = Array.isArray(r.completed_tasks) ? r.completed_tasks : [];
+      const doneMins = Number(r.completed_minutes || 0);
+      const doneHtml = doneList.length
+        ? `<div class="hist-done-list">${doneList
+            .slice(0, 4)
+            .map(
+              (t) =>
+                `<div class="hist-done-item">✓ ${esc(t.title)} (${t.duration_minutes || 60}p)${t.goal_title ? ` <span class="hist-goal-tag">• ${esc(t.goal_title)}</span>` : ""}</div>`
+            )
+            .join("")}${doneList.length > 4 ? `<div class="muted-xs">+${doneList.length - 4} việc khác...</div>` : ""}</div>`
+        : "";
       return `
         <button type="button" class="perf-hist-card ${isSelected ? "active" : ""}" onclick="selectAnalyticsHistoryDate('${esc(r.date)}')">
           <div class="section-row">
@@ -1374,8 +1556,9 @@ function renderAnalyticsHistory(rows) {
           <div class="perf-hist-bar"><div class="perf-hist-fill" style="width:${pct}%;"></div></div>
           <div class="section-row muted-xs">
             <span>Học: ${r.work_hours}h • Ngủ: ${r.sleep_hours}h • Rảnh: ${r.free_hours}h</span>
-            <span>${r.completed_count}/${r.total_count}</span>
+            <span>${r.completed_count}/${r.total_count}${doneMins ? ` (${doneMins}p)` : ""}</span>
           </div>
+          ${doneHtml}
         </button>
       `;
     })
@@ -1473,8 +1656,9 @@ function renderTimeAnalytics(data) {
         const topPct = (blk.start_min / 1440) * 100;
         const hPct = Math.max(1.04, (durMin / 1440) * 100);
         const shortCls = durMin <= 20 ? "is-short" : "";
+        const selCls = (state.rulerSelection?.blockIndices || []).includes(idx) ? "is-selected" : "";
         return `
-          <div class="ruler-block-hit ${shortCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Kéo viền trên/dưới (${stepMin}p) để co giãn, kéo thân giữa để dời">
+          <div class="ruler-block-hit ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)}) • Click chọn (Ctrl+C/X/V/Del), kéo viền để co giãn (${stepMin}p), kéo giữa để dời">
             <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
             <span class="ruler-block-label">${esc(blk.start_time)} ${esc(blk.title)}</span>
             <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>
@@ -1501,7 +1685,12 @@ function renderTimeAnalytics(data) {
         <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
       </div>
     `;
-    ruler.innerHTML = segsHtml + ticksHtml + hitsHtml + nowBoxHtml;
+    const marqueeHtml =
+      state.rulerSelection && state.rulerSelection.endMin > state.rulerSelection.startMin
+        ? `<div class="ruler-marquee-box" style="top:${((state.rulerSelection.startMin / 1440) * 100).toFixed(2)}%;height:${Math.max(1.04, ((state.rulerSelection.endMin - state.rulerSelection.startMin) / 1440) * 100).toFixed(2)}%;"></div>`
+        : "";
+    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + nowBoxHtml;
+    renderRulerSelectionToolbar();
   }
 }
 
@@ -1688,8 +1877,9 @@ function setupInteractiveRuler() {
   };
 
   const openEditor = (lo, hi, clickedBlock = null) => {
-    const loClamped = Math.max(0, Math.min(1410, lo));
-    const hiClamped = Math.max(loClamped + 30, Math.min(1439, hi >= 1440 ? 1439 : hi));
+    const step = getRulerStep();
+    const loClamped = Math.max(0, Math.min(1440 - step, lo));
+    const hiClamped = Math.max(loClamped + step, Math.min(1439, hi >= 1440 ? 1439 : hi));
     state.rulerEditingItemId = null;
     state.rulerEditingRoutine = null;
 
@@ -1704,41 +1894,46 @@ function setupInteractiveRuler() {
 
     const existing = clickedBlock?.item_id
       ? (state.scheduleById[clickedBlock.item_id] || clickedBlock)
-      : Object.values(state.scheduleById || {}).find(
-          (it) => it.start_time && it.start_min <= lo && lo < (it.end_min || it.start_min + 60)
-        );
+      : null;
     state.rulerEditingItemId = existing ? (existing.item_id || existing.id) : null;
     document.getElementById("ruler-edit-start").value = existing ? existing.start_time : minToHHMM(loClamped);
     document.getElementById("ruler-edit-end").value = existing ? (existing.end_time || minToHHMM(hiClamped)) : minToHHMM(hiClamped);
     document.getElementById("ruler-edit-title").value = existing ? existing.title : "";
     editorBox.classList.remove("hidden");
   };
+  window.__openRulerEditor = openEditor;
 
   const applyRoutineTimeOverride = async (routineBlk, startVal, endVal, titleVal) => {
     const targetDate = state.selectedDate || getLocalDateStr();
+    const payload = {
+      override_date: targetDate,
+      routine_key: routineBlk.routine_key,
+      title: titleVal || routineBlk.title,
+      start_time: startVal,
+      end_time: endVal,
+      category: routineBlk.category || "routine",
+    };
     const res = await api("/api/scheduler/routine-override", {
       method: "POST",
-      body: JSON.stringify({
-        override_date: targetDate,
-        routine_key: routineBlk.routine_key,
-        title: titleVal || routineBlk.title,
-        start_time: startVal,
-        end_time: endVal,
-        category: routineBlk.category || "routine",
-      }),
+      body: JSON.stringify(payload),
     });
     pushUndoRecord({
       kind: "routine_override",
       override_date: targetDate,
       routine_key: routineBlk.routine_key,
       prior_override: res?.previous_override || null,
-      label: `Dời "${titleVal || routineBlk.title}" (${startVal}–${endVal})`,
+      redo_override: payload,
+      label: `Điều chỉnh "${titleVal || routineBlk.title}" (${startVal}–${endVal})`,
     });
     editorBox.classList.add("hidden");
     state.rulerEditingRoutine = null;
     await reloadCurrentScheduleScope();
-    showBanner(`Đã điều chỉnh lịch cố định ngày ${formatDayMonth(targetDate)}: ${startVal}–${endVal} (Ctrl+Z để hoàn tác)`);
+    showBanner(`Đã điều chỉnh "${titleVal || routineBlk.title}" ngày ${formatDayMonth(targetDate)}: ${startVal}–${endVal} (Ctrl+Z / Ctrl+Y)`);
   };
+
+  let dragStartShift = false;
+  let dragStartCtrl = false;
+  let dragBlkIdx = -1;
 
   const onDragStart = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
@@ -1746,11 +1941,15 @@ function setupInteractiveRuler() {
     const hitEl = e.target.closest?.(".ruler-block-hit");
     cachedRect = ruler.getBoundingClientRect();
     const step = getRulerStep();
+    dragStartShift = Boolean(e.shiftKey);
+    dragStartCtrl = Boolean(e.ctrlKey || e.metaKey);
+    dragBlkIdx = -1;
     dragging = true;
-    if (hitEl) {
+    if (hitEl && !dragStartShift) {
       const idx = Number(hitEl.dataset.ridx);
       const blk = (state.lastRulerBlocks || [])[idx];
       if (blk) {
+        dragBlkIdx = idx;
         startMin = snapFromY(e.clientY, step);
         endMin = handleEl ? (handleEl.dataset.edge === "top" ? blk.start_min : blk.end_min) : startMin;
         dragMode = handleEl ? (handleEl.dataset.edge === "top" ? "resize-top" : "resize-bottom") : "move";
@@ -1809,6 +2008,7 @@ function setupInteractiveRuler() {
               kind: "schedule_patch",
               id: blkUsed.item_id,
               patch: undoPrev,
+              redo_patch: patch,
               shifted_routines: patched?.shifted_routines || [],
               resolved_changes: patched?.resolved_changes || null,
               label: `${verb === "dời" ? "Dời" : "Co giãn"} "${blkUsed.title}"`,
@@ -1816,26 +2016,56 @@ function setupInteractiveRuler() {
             await reloadCurrentScheduleScope();
             const rSum = patched?.resolved_changes?.summary;
             const autoNote = rSum ? ` • ${rSum}` : "";
-            showBanner(`Đã ${verb} "${blkUsed.title}": ${newStart}–${newEnd}${autoNote} (Ctrl+Z để hoàn tác)`);
+            showBanner(`Đã ${verb} "${blkUsed.title}": ${newStart}–${newEnd}${autoNote} (Ctrl+Z / Ctrl+Y)`);
           } catch (err) {
             showBanner(err.message, true);
           }
         }
         return;
       }
-      openEditor(blkUsed.start_min, blkUsed.end_min, blkUsed);
+      // Simple click on block -> select block for Word/Excel shortcuts (Ctrl+C/X/V/Del)
+      const prevSel = state.rulerSelection?.blockIndices || [];
+      let nextIndices = [dragBlkIdx];
+      if (dragStartCtrl) {
+        nextIndices = prevSel.includes(dragBlkIdx)
+          ? prevSel.filter((x) => x !== dragBlkIdx)
+          : [...prevSel, dragBlkIdx];
+      }
+      if (nextIndices.length) {
+        const blks = nextIndices.map((i) => (state.lastRulerBlocks || [])[i]).filter(Boolean);
+        state.rulerSelection = {
+          startMin: Math.min(...blks.map((b) => b.start_min)),
+          endMin: Math.max(...blks.map((b) => b.end_min)),
+          blockIndices: nextIndices,
+        };
+      } else {
+        state.rulerSelection = null;
+      }
+      if (state.lastAnalytics) renderTimeAnalytics(state.lastAnalytics);
       return;
     }
 
+    // Marquee / range selection on empty area (or Shift+Drag across blocks)
     const step = getRulerStep();
     const lo = Math.min(startMin, endMin);
-    const hi = Math.max(startMin, endMin);
-    if (hi - lo < step) {
-      openEditor(lo, Math.min(1439, lo + Math.max(step, 30)));
-    } else {
+    const hi = Math.max(lo + step, Math.max(startMin, endMin));
+    const hits = [];
+    (state.lastRulerBlocks || []).forEach((b, i) => {
+      if (Math.max(lo, b.start_min) < Math.min(hi, b.end_min)) hits.push(i);
+    });
+    state.rulerSelection = { startMin: lo, endMin: hi, blockIndices: hits };
+    if (state.lastAnalytics) renderTimeAnalytics(state.lastAnalytics);
+    if (!hits.length && hi - lo >= step) {
       openEditor(lo, hi);
     }
   };
+
+  ruler.addEventListener("dblclick", (e) => {
+    const hitEl = e.target.closest?.(".ruler-block-hit");
+    if (!hitEl) return;
+    const blk = (state.lastRulerBlocks || [])[Number(hitEl.dataset.ridx)];
+    if (blk) openEditor(blk.start_min, blk.end_min, blk);
+  });
 
   if (window.PointerEvent) {
     ruler.addEventListener("pointerdown", onDragStart);
@@ -1847,6 +2077,16 @@ function setupInteractiveRuler() {
     window.addEventListener("mousemove", onDragMove);
     window.addEventListener("mouseup", onDragEnd);
   }
+
+  document.getElementById("btn-rsel-copy")?.addEventListener("click", rulerCopySelection);
+  document.getElementById("btn-rsel-cut")?.addEventListener("click", rulerCutSelection);
+  document.getElementById("btn-rsel-paste")?.addEventListener("click", rulerPasteAtSelection);
+  document.getElementById("btn-rsel-del")?.addEventListener("click", rulerDeleteSelection);
+  document.getElementById("btn-rsel-clear")?.addEventListener("click", clearRulerSelection);
+  document.getElementById("btn-rsel-new")?.addEventListener("click", () => {
+    const sel = state.rulerSelection;
+    if (sel) openEditor(sel.startMin, sel.endMin);
+  });
 
   document.getElementById("btn-ruler-close")?.addEventListener("click", () => {
     editorBox.classList.add("hidden");
@@ -2444,6 +2684,9 @@ function renderTimeline(blocks) {
       const urg = classifyUrgency(state.selectedDate, b.item_type);
       const isInlineEdit = isItem && state.inlineTimeEditId === b.item_id;
 
+      const isRoutine = !isItem && Boolean(b.routine_key);
+      const isInlineRoutineEdit = isRoutine && state.inlineRoutineEditKey === b.routine_key;
+
       const timeNode = isItem
         ? (isInlineEdit
             ? `<div class="tl-inline-time-edit" onclick="event.stopPropagation()">
@@ -2454,12 +2697,23 @@ function renderTimeline(blocks) {
                  <button type="button" class="btn btn-ghost btn-sm" onclick="cancelInlineTimeEdit()">Hủy</button>
                </div>`
             : `<button type="button" class="tl-est-time tl-time-btn" onclick="openInlineTimeEdit(${b.item_id}, event)" title="Click để sửa nhanh khung giờ">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</button>`)
-        : `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`;
+        : isRoutine
+          ? (isInlineRoutineEdit
+              ? `<div class="tl-inline-time-edit" onclick="event.stopPropagation()">
+                   <input type="time" id="tl-redit-start" value="${esc(b.start_time || "00:00")}" />
+                   <span>–</span>
+                   <input type="time" id="tl-redit-end" value="${esc(b.end_time === "24:00" ? "23:59" : (b.end_time || "08:00"))}" />
+                   <button type="button" class="btn btn-primary btn-sm" onclick="saveInlineRoutineTimeEdit('${esc(b.routine_key)}', '${esc(b.title).replace(/'/g, "&#39;")}', '${esc(b.category || "routine")}')">Lưu</button>
+                   <button type="button" class="btn btn-ghost btn-sm" onclick="cancelInlineRoutineTimeEdit()">Hủy</button>
+                 </div>`
+              : `<button type="button" class="tl-est-time tl-time-btn" onclick="openInlineRoutineTimeEdit('${esc(b.routine_key)}', event)" title="Click để điều chỉnh linh hoạt khung giờ hôm nay">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</button>`)
+          : `<span class="tl-est-time">${shortDate} • ${esc(b.start_time)} - ${esc(b.end_time)}</span>`;
 
       const subParts = [
         timeNode,
         `<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span>`,
-      ];
+        b.goal_title ? `<span class="tl-goal-chip" title="Mục tiêu: ${esc(b.goal_title)}">${svgIcon("target", true)} ${esc(b.goal_title)}</span>` : "",
+      ].filter(Boolean);
 
       let rightControls = "";
       if (isItem) {
@@ -2486,6 +2740,55 @@ function renderTimeline(blocks) {
     })
     .join("");
 }
+
+window.openInlineRoutineTimeEdit = (routineKey, e) => {
+  e?.stopPropagation();
+  state.inlineTimeEditId = null;
+  state.inlineRoutineEditKey = routineKey;
+  renderTimeline(state.lastTimelineBlocks || []);
+  setTimeout(() => document.getElementById("tl-redit-start")?.focus(), 20);
+};
+
+window.cancelInlineRoutineTimeEdit = () => {
+  state.inlineRoutineEditKey = null;
+  renderTimeline(state.lastTimelineBlocks || []);
+};
+
+window.saveInlineRoutineTimeEdit = async (routineKey, title, category = "routine") => {
+  const sEl = document.getElementById("tl-redit-start");
+  const eEl = document.getElementById("tl-redit-end");
+  if (!sEl || !eEl) return;
+  const startVal = sEl.value || "00:00";
+  const endVal = eEl.value || "08:00";
+  const targetDate = state.selectedDate || getLocalDateStr();
+  try {
+    const payload = {
+      override_date: targetDate,
+      routine_key: routineKey,
+      title: title || "Giờ ngủ",
+      start_time: startVal,
+      end_time: endVal,
+      category: category || "routine",
+    };
+    const res = await api("/api/scheduler/routine-override", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    pushUndoRecord({
+      kind: "routine_override",
+      override_date: targetDate,
+      routine_key: routineKey,
+      prior_override: res?.previous_override || null,
+      redo_override: payload,
+      label: `Chỉnh "${title}" (${startVal}–${endVal})`,
+    });
+    state.inlineRoutineEditKey = null;
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã điều chỉnh "${title}" hôm nay: ${startVal}–${endVal} (Ctrl+Z / Ctrl+Y)`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
 
 window.openInlineTimeEdit = (itemId, e) => {
   e?.stopPropagation();
@@ -2569,9 +2872,9 @@ window.markItemDone = async (id, status) => {
   const prevStatus = existing?.status || (status === "done" ? "pending" : "done");
   await api(`/api/scheduler/items/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
   if (prevStatus !== status) {
-    pushUndoRecord({ kind: "schedule_patch", id, patch: { status: prevStatus }, label: existing?.title || "Đổi trạng thái" });
+    pushUndoRecord({ kind: "schedule_patch", id, patch: { status: prevStatus }, redo_patch: { status }, label: existing?.title || "Đổi trạng thái" });
   }
-  await reloadCurrentScheduleScope();
+  await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
 };
 window.changeItemPriority = async (id, priority) => {
   const existing = state.scheduleById[id] || state.periodItemsById[id];
@@ -2774,12 +3077,14 @@ function setupTimelineHandlers() {
         }
       }
     }
+    const qtGoalRaw = document.getElementById("qt-goal-id")?.value || "";
     const payload = {
       title,
       target_date: state.selectedDate,
       start_time: qtStart,
       end_time: qtEnd,
       ...(parsedDur ? { duration_minutes: parsedDur } : {}),
+      ...(qtGoalRaw ? { goal_id: Number(qtGoalRaw) } : {}),
       item_type: "task",
       priority: 3,
     };
@@ -2803,7 +3108,7 @@ function setupTimelineHandlers() {
       });
     }
     clearQuickTaskInputs();
-    await loadTimeline();
+    await Promise.all([loadGoalsContext(), loadTimeline()]);
     if (saved?.resolved_changes?.summary) {
       showBanner(`Đã thêm "${title}" • ${saved.resolved_changes.summary} (Ctrl+Z để hoàn tác)`);
     }
@@ -3114,8 +3419,18 @@ function renderSummaryDetail(s, progressData = null) {
     : `<div class="muted-xs">Chưa có dữ liệu lặp lại.</div>`;
 
   const completedList = (d.completed_tasks || [])
-    .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)} (${t.duration_minutes || 60}p)</span></div>`)
+    .map((t) => `<div class="editor-row"><span class="icon-heading">${svgIcon("check", true)} ${esc(t.title)}${t.goal_title ? ` <span class="tl-goal-chip">${svgIcon("target", true)} ${esc(t.goal_title)}</span>` : ""}</span><span class="muted-xs">${esc(t.start_time || `${t.duration_minutes}p`)} (${t.duration_minutes || 60}p)</span></div>`)
     .join("");
+
+  const goalContribs = d.goal_contributions || [];
+  const goalContribHtml = goalContribs.length
+    ? `<div class="summary-chart-card"><strong>Đóng góp vào Mục tiêu (${goalContribs.length})</strong><div class="qa-items-stack">${goalContribs
+        .map(
+          (gc) =>
+            `<div class="editor-row"><span class="icon-heading">${svgIcon("target", true)} ${esc(gc.goal_title)}</span><span class="muted-xs">${gc.done_count} việc • ${gc.minutes}p</span></div>`
+        )
+        .join("")}</div></div>`
+    : "";
 
   const knowledgeHtml = krPts.length
     ? `<div class="summary-chart-card"><strong>Kiến thức cốt lõi đã học được (${krPts.length} ý)</strong>${krPts
@@ -3160,6 +3475,7 @@ function renderSummaryDetail(s, progressData = null) {
 
     ${commentaryHtml}
     ${completedList ? `<div class="summary-chart-card"><strong>Các việc đã làm (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
+    ${goalContribHtml}
     ${knowledgeHtml}
 
     <div class="summary-chart-card">
@@ -3421,10 +3737,8 @@ function setupQuickActionBar() {
     const text = (overrideText !== null ? overrideText : input.value).trim();
     if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
 
-    // Always schedule into today's local date automatically with zero extra confirmation clicks
     setTimelineDateToToday(false);
     const today = getLocalDateStr();
-    switchRightPane("feed");
 
     try {
       const proposal = await api("/api/voice/plan", {
@@ -3432,28 +3746,14 @@ function setupQuickActionBar() {
         body: JSON.stringify({ transcript: text, target_date: today }),
       });
       state.lastVoiceProposal = proposal;
-
-      let appliedIds = [];
       if (proposal.proposed_items?.length) {
-        const applyRes = await api("/api/voice/apply", {
-          method: "POST",
-          body: JSON.stringify({ items: proposal.proposed_items }),
-        });
-        appliedIds = (applyRes.saved_items || []).map((x) => x.id);
-        const carvedList = (applyRes.saved_items || []).flatMap((x) => x.shifted_routines || []);
-        if (appliedIds.length) {
-          pushUndoRecord({
-            kind: "schedule_created",
-            ids: appliedIds,
-            shifted_routines: carvedList,
-            label: proposal.proposed_items[0]?.title || "Lịch giọng nói",
-          });
-        }
-        await loadTimeline();
+        renderVoiceApprovalBanner(proposal);
         input.value = "";
-        showBanner(`Đã tự động xếp ${applyRes.saved_count} việc vào lịch hôm nay!`);
+        showBanner(`AI đã tách ${proposal.proposed_items.length} nhiệm vụ chờ ký chủ duyệt (Ôkê / Vứt).`);
+      } else {
+        showBanner("Chưa nhận diện được nhiệm vụ cụ thể từ câu nói.", true);
       }
-      renderVoiceProposalInFeed(proposal, appliedIds);
+      renderVoiceProposalInFeed(proposal, []);
     } catch (err) {
       showBanner(err.message, true);
     }
@@ -3587,15 +3887,13 @@ function setupQuickActionBar() {
         if (micStatus) micStatus.textContent = "";
         if (res.intent === "schedule" && res.plan) {
           setTimelineDateToToday(false);
-          switchRightPane("feed");
-          const appliedIds = (res.applied?.saved_items || []).map((x) => x.id);
-          if (appliedIds.length) {
-            pushUndoRecord({ kind: "schedule_created", ids: appliedIds, label: res.plan.proposed_items?.[0]?.title || "Lịch giọng nói" });
-            await loadTimeline();
+          state.lastVoiceProposal = res.plan;
+          if (res.plan.proposed_items?.length) {
+            renderVoiceApprovalBanner(res.plan);
             input.value = "";
-            showBanner(`Đã xếp ${res.applied.saved_count} việc vào lịch hôm nay!`);
+            showBanner(`AI đã tách ${res.plan.proposed_items.length} nhiệm vụ chờ ký chủ duyệt (Ôkê / Vứt).`);
           }
-          renderVoiceProposalInFeed(res.plan, appliedIds);
+          renderVoiceProposalInFeed(res.plan, []);
           return;
         }
         await executeClassifiedIntent(res, res.transcript || "", state.pendingQAImages.length > 0);
@@ -4846,7 +5144,399 @@ function setupPreferencesHandlers() {
       fileInp.value = "";
     }
   });
+  document.getElementById("btn-add-lexicon")?.addEventListener("click", async () => {
+    const wInp = document.getElementById("lex-wrong-input");
+    const cInp = document.getElementById("lex-correct-input");
+    const wrong_phrase = (wInp?.value || "").trim();
+    const correct_phrase = (cInp?.value || "").trim();
+    if (!wrong_phrase || !correct_phrase) return showBanner("Nhập đủ cụm từ hay nghe nhầm và từ đúng.", true);
+    try {
+      await api("/api/voice/lexicon", { method: "POST", body: JSON.stringify({ wrong_phrase, correct_phrase }) });
+      if (wInp) wInp.value = "";
+      if (cInp) cInp.value = "";
+      await loadVoiceLexicon();
+      showBanner(`Đã học từ điển: "${wrong_phrase}" → "${correct_phrase}"`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
 }
+
+/* ==================== RULER MARQUEE SELECTION & WORD/EXCEL CLIPBOARD ==================== */
+function clearRulerSelection() {
+  if (!state.rulerSelection) return;
+  state.rulerSelection = null;
+  if (state.lastAnalytics) renderTimeAnalytics(state.lastAnalytics);
+  else renderRulerSelectionToolbar();
+}
+
+function renderRulerSelectionToolbar() {
+  const bar = document.getElementById("ruler-selection-toolbar");
+  const lbl = document.getElementById("ruler-sel-label");
+  if (!bar) return;
+  const sel = state.rulerSelection;
+  if (!sel) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const cnt = (sel.blockIndices || []).length;
+  const rng = `${minToHHMM(sel.startMin)}–${sel.endMin >= 1440 ? "24:00" : minToHHMM(sel.endMin)}`;
+  if (lbl) lbl.textContent = cnt ? `${rng} • ${cnt} mục` : `${rng} • Trống`;
+  const hasBlocks = cnt > 0;
+  document.getElementById("btn-rsel-copy")?.classList.toggle("hidden", !hasBlocks);
+  document.getElementById("btn-rsel-cut")?.classList.toggle("hidden", !hasBlocks);
+  document.getElementById("btn-rsel-del")?.classList.toggle("hidden", !hasBlocks);
+  document.getElementById("btn-rsel-paste")?.classList.toggle("hidden", !state.rulerClipboard);
+}
+
+function rulerCopySelection() {
+  const sel = state.rulerSelection;
+  if (!sel?.blockIndices?.length) return showBanner("Chưa chọn block nào để sao chép.", true);
+  const blks = sel.blockIndices.map((i) => (state.lastRulerBlocks || [])[i]).filter(Boolean);
+  if (!blks.length) return;
+  const baseStartMin = Math.min(...blks.map((b) => b.start_min));
+  state.rulerClipboard = {
+    baseStartMin,
+    items: blks.map((b) => {
+      const full = b.item_id ? state.scheduleById[b.item_id] : null;
+      return {
+        title: b.title,
+        offsetMin: b.start_min - baseStartMin,
+        duration_minutes: Math.max(15, b.end_min - b.start_min),
+        item_type: full?.item_type || "task",
+        priority: full?.priority || 3,
+        goal_id: full?.goal_id || null,
+      };
+    }),
+  };
+  renderRulerSelectionToolbar();
+  showBanner(`Đã sao chép ${blks.length} mục (Ctrl+V để dán vào khung giờ đang chọn).`);
+}
+
+async function rulerDeleteSelection(fromCut = false) {
+  const sel = state.rulerSelection;
+  if (!sel?.blockIndices?.length) return;
+  const blks = sel.blockIndices.map((i) => (state.lastRulerBlocks || [])[i]).filter(Boolean);
+  if (!blks.length) return;
+
+  const targetDate = state.selectedDate || getLocalDateStr();
+  const deletedItems = [];
+  const routineOverrides = [];
+  for (const b of blks) {
+    if (b.kind === "task" && b.item_id) {
+      const prev = state.scheduleById[b.item_id] ? { ...state.scheduleById[b.item_id] } : {
+        title: b.title, target_date: targetDate, start_time: b.start_time, end_time: b.end_time,
+        duration_minutes: Math.max(15, b.end_min - b.start_min), item_type: "task", priority: 3,
+      };
+      await api(`/api/scheduler/items/${b.item_id}`, { method: "DELETE" }).catch(() => {});
+      deletedItems.push(prev);
+    } else if (b.kind === "routine" && b.routine_key) {
+      const payload = {
+        override_date: targetDate,
+        routine_key: b.routine_key,
+        title: b.title,
+        start_time: "00:00",
+        end_time: "00:00",
+        category: b.category || "routine",
+      };
+      const res = await api("/api/scheduler/routine-override", { method: "POST", body: JSON.stringify(payload) });
+      routineOverrides.push({
+        override_date: targetDate,
+        routine_key: b.routine_key,
+        prior_override: res?.previous_override || null,
+        new_override: payload,
+      });
+    }
+  }
+  pushUndoRecord({
+    kind: "ruler_batch_restore",
+    created_ids: [],
+    deleted_items: deletedItems,
+    routine_overrides: routineOverrides,
+    label: `${fromCut ? "Cắt" : "Xóa"} ${blks.length} mục trên trục 24h`,
+  });
+  state.rulerSelection = null;
+  await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+  showBanner(`Đã ${fromCut ? "cắt" : "xóa"} ${blks.length} mục (Ctrl+Z hoàn tác • Ctrl+Y làm lại).`);
+}
+
+async function rulerCutSelection() {
+  rulerCopySelection();
+  if (state.rulerClipboard) {
+    await rulerDeleteSelection(true);
+  }
+}
+
+async function rulerPasteAtSelection() {
+  const clip = state.rulerClipboard;
+  if (!clip?.items?.length) return showBanner("Bộ nhớ tạm trống — bấm Ctrl+C trước khi dán.", true);
+  const targetDate = state.selectedDate || getLocalDateStr();
+  const anchorMin = state.rulerSelection ? state.rulerSelection.startMin : 540;
+  const createdIds = [];
+  const combinedResolved = { routines: [], updated_items: [], created_items: [] };
+
+  try {
+    for (const ci of clip.items) {
+      const ns = Math.max(0, Math.min(1425, anchorMin + (ci.offsetMin || 0)));
+      const ne = Math.min(1440, ns + Math.max(15, ci.duration_minutes || 30));
+      const res = await api("/api/scheduler/items", {
+        method: "POST",
+        body: JSON.stringify({
+          title: ci.title,
+          target_date: targetDate,
+          start_time: minToHHMM(ns),
+          end_time: ne >= 1440 ? "23:59" : minToHHMM(ne),
+          duration_minutes: Math.max(15, ne - ns),
+          item_type: ci.item_type || "task",
+          priority: Math.max(1, Math.min(4, Number(ci.priority) || 3)),
+          goal_id: ci.goal_id || null,
+        }),
+      });
+      if (res?.id) createdIds.push(res.id);
+      if (res?.resolved_changes) {
+        combinedResolved.routines.push(...(res.resolved_changes.routines || []));
+        combinedResolved.updated_items.push(...(res.resolved_changes.updated_items || []));
+        combinedResolved.created_items.push(...(res.resolved_changes.created_items || []));
+      }
+    }
+    if (createdIds.length) {
+      pushUndoRecord({
+        kind: "ruler_batch_restore",
+        created_ids: createdIds,
+        deleted_items: [],
+        routine_overrides: [],
+        resolved_changes: combinedResolved,
+        label: `Dán ${createdIds.length} mục lúc ${minToHHMM(anchorMin)}`,
+      });
+    }
+    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner(`Đã dán ${createdIds.length} mục tại ${minToHHMM(anchorMin)} (Ctrl+Z / Ctrl+Y).`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+/* ==================== VOICE MULTI-TASK APPROVAL (ÔKÊ / VỨT) & LEXICON ==================== */
+function renderVoiceApprovalBanner(proposal) {
+  const box = document.getElementById("voice-approval-banner");
+  if (!box) return;
+  const items = (proposal?.proposed_items || []).map((it, i) => ({
+    ...it,
+    _origTitle: it.title,
+    _key: i,
+  }));
+  if (!items.length) {
+    state.pendingVoiceApproval = null;
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  state.pendingVoiceApproval = {
+    target_date: proposal.target_date || getLocalDateStr(),
+    confirmation_prompt:
+      proposal.confirmation_prompt ||
+      "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",
+    items,
+  };
+  paintVoiceApprovalBanner();
+}
+
+function paintVoiceApprovalBanner() {
+  const box = document.getElementById("voice-approval-banner");
+  const pend = state.pendingVoiceApproval;
+  if (!box || !pend || !pend.items.length) {
+    if (box) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+    }
+    state.pendingVoiceApproval = null;
+    return;
+  }
+  const allGoals = [
+    ...(state.goalsByScope?.week || []).map((g) => ({ ...g, _lbl: `[Tuần] ${g.title}` })),
+    ...Object.values(state.goalsById || {})
+      .filter((g) => g.scope !== "week")
+      .map((g) => ({ ...g, _lbl: g.title })),
+  ];
+  const rowsHtml = pend.items
+    .map((it, idx) => {
+      const win = it.start_time ? `${it.start_time}–${it.end_time || ""}` : `Linh hoạt (${it.duration_minutes || 60}p)`;
+      const goalOpts = [
+        `<option value="">Không gắn mục tiêu</option>`,
+        ...allGoals.map(
+          (g) => `<option value="${g.id}" ${Number(it.goal_id) === Number(g.id) ? "selected" : ""}>${esc(g._lbl)}</option>`
+        ),
+      ].join("");
+      return `
+        <div class="voice-approval-row" data-va-idx="${idx}">
+          <span class="voice-approval-time">${esc(win)}</span>
+          <input type="text" class="voice-approval-title-input" id="va-title-${idx}" value="${esc(it.title)}" title="Có thể sửa chính tả trước khi bấm Ôkê — AI sẽ tự học" />
+          <select class="voice-approval-goal-sel" id="va-goal-${idx}" title="Mục tiêu liên quan">${goalOpts}</select>
+          <div class="voice-approval-actions">
+            <button type="button" class="btn btn-success btn-sm" onclick="approveVoiceProposalItem(${idx})">Ôkê</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="discardVoiceProposalItem(${idx})">Vứt</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const batchHtml =
+    pend.items.length > 1
+      ? `<div class="row-actions" style="margin:0;">
+           <button type="button" class="btn btn-success btn-sm" onclick="approveAllVoiceProposals()">Ôkê tất cả (${pend.items.length})</button>
+           <button type="button" class="btn btn-ghost btn-sm" onclick="discardAllVoiceProposals()">Vứt tất cả</button>
+         </div>`
+      : "";
+
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="voice-approval-list">${rowsHtml}</div>
+    <div class="voice-approval-footer">
+      <div class="voice-approval-prompt">${esc(pend.confirmation_prompt)}</div>
+      ${batchHtml}
+    </div>
+  `;
+}
+
+window.approveVoiceProposalItem = async (idx) => {
+  const pend = state.pendingVoiceApproval;
+  if (!pend || !pend.items[idx]) return;
+  const it = pend.items[idx];
+  const editedTitle = (document.getElementById(`va-title-${idx}`)?.value || it.title).trim() || it.title;
+  const goalVal = document.getElementById(`va-goal-${idx}`)?.value || "";
+  const chosenGoalId = goalVal ? Number(goalVal) : (it.goal_id || null);
+
+  // Auto-learn spelling/phrase correction if user refined the recognized text
+  if (it._origTitle && editedTitle !== it._origTitle) {
+    api("/api/voice/lexicon", {
+      method: "POST",
+      body: JSON.stringify({ original_text: it._origTitle, corrected_text: editedTitle }),
+    }).catch(() => {});
+  }
+
+  try {
+    const res = await api("/api/voice/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        items: [
+          {
+            title: editedTitle,
+            target_date: it.target_date || pend.target_date,
+            start_time: it.start_time || null,
+            end_time: it.end_time || null,
+            duration_minutes: Number(it.duration_minutes) || 60,
+            item_type: it.item_type || "voice_plan",
+            priority: Math.max(1, Math.min(4, Number(it.priority) || 3)),
+            goal_id: chosenGoalId,
+            notes: it.notes || "",
+          },
+        ],
+      }),
+    });
+    const saved = res?.saved_items || [];
+    const savedIds = saved.map((x) => x.id);
+    if (savedIds.length) {
+      pushUndoRecord({
+        kind: "schedule_created",
+        ids: savedIds,
+        resolved_changes: saved[0]?.resolved_changes || null,
+        shifted_routines: saved.flatMap((x) => x.shifted_routines || []),
+        label: editedTitle,
+      });
+    }
+    pend.items.splice(idx, 1);
+    paintVoiceApprovalBanner();
+    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner(`Ôkê! Đã đưa "${editedTitle}" vào lịch trình (Ctrl+Z để hoàn tác).`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.discardVoiceProposalItem = (idx) => {
+  const pend = state.pendingVoiceApproval;
+  if (!pend || !pend.items[idx]) return;
+  const removed = pend.items.splice(idx, 1)[0];
+  paintVoiceApprovalBanner();
+  showBanner(`Đã bỏ qua đề xuất "${removed.title}".`);
+};
+
+window.approveAllVoiceProposals = async () => {
+  const pend = state.pendingVoiceApproval;
+  if (!pend || !pend.items.length) return;
+  const itemsPayload = pend.items.map((it, idx) => {
+    const editedTitle = (document.getElementById(`va-title-${idx}`)?.value || it.title).trim() || it.title;
+    const goalVal = document.getElementById(`va-goal-${idx}`)?.value || "";
+    if (it._origTitle && editedTitle !== it._origTitle) {
+      api("/api/voice/lexicon", {
+        method: "POST",
+        body: JSON.stringify({ original_text: it._origTitle, corrected_text: editedTitle }),
+      }).catch(() => {});
+    }
+    return {
+      title: editedTitle,
+      target_date: it.target_date || pend.target_date,
+      start_time: it.start_time || null,
+      end_time: it.end_time || null,
+      duration_minutes: Number(it.duration_minutes) || 60,
+      item_type: it.item_type || "voice_plan",
+      priority: Math.max(1, Math.min(4, Number(it.priority) || 3)),
+      goal_id: goalVal ? Number(goalVal) : (it.goal_id || null),
+      notes: it.notes || "",
+    };
+  });
+  try {
+    const res = await api("/api/voice/apply", { method: "POST", body: JSON.stringify({ items: itemsPayload }) });
+    const saved = res?.saved_items || [];
+    const savedIds = saved.map((x) => x.id);
+    if (savedIds.length) {
+      pushUndoRecord({
+        kind: "schedule_created",
+        ids: savedIds,
+        shifted_routines: saved.flatMap((x) => x.shifted_routines || []),
+        label: `${savedIds.length} nhiệm vụ giọng nói`,
+      });
+    }
+    state.pendingVoiceApproval = null;
+    paintVoiceApprovalBanner();
+    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner(`Ôkê! Đã thêm ${res.saved_count} nhiệm vụ vào lịch trình (Ctrl+Z để hoàn tác).`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.discardAllVoiceProposals = () => {
+  state.pendingVoiceApproval = null;
+  paintVoiceApprovalBanner();
+  showBanner("Đã vứt toàn bộ đề xuất chờ duyệt.");
+};
+
+async function loadVoiceLexicon() {
+  const el = document.getElementById("voice-lexicon-list");
+  if (!el) return;
+  try {
+    const data = await api("/api/voice/lexicon");
+    const items = data.items || [];
+    if (!items.length) {
+      el.innerHTML = `<div class="muted-xs">Chưa có từ điển cá nhân — AI sẽ tự học khi bạn sửa chữ nhận sai.</div>`;
+      return;
+    }
+    el.innerHTML = items
+      .map(
+        (e) =>
+          `<div class="editor-row"><span><code>${esc(e.wrong_phrase)}</code> → <strong>${esc(e.correct_phrase)}</strong></span><button type="button" class="btn-icon" onclick="deleteLexiconItem(${e.id})" title="Xóa">${svgIcon("x", true)}</button></div>`
+      )
+      .join("");
+  } catch (_) {}
+}
+
+window.deleteLexiconItem = async (id) => {
+  await api(`/api/voice/lexicon/${id}`, { method: "DELETE" }).catch(() => {});
+  await loadVoiceLexicon();
+};
 
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
@@ -4897,6 +5587,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeQuickEditModal();
       closeCommandPalette();
       closeConflictModal();
+      clearRulerSelection();
       document.getElementById("custom-cal-popover")?.classList.add("hidden");
       return;
     }
@@ -4911,6 +5602,32 @@ document.addEventListener("DOMContentLoaded", async () => {
     const isTyping =
       active &&
       (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT");
+    const isAnalyticsActive = Boolean(document.querySelector('[data-tab-panel="analytics"].active'));
+    const hasNativeTextSel = Boolean(window.getSelection && window.getSelection().toString().trim());
+
+    if (!isTyping && isAnalyticsActive && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "c" && state.rulerSelection && !hasNativeTextSel) {
+        e.preventDefault();
+        rulerCopySelection();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "x" && state.rulerSelection && !hasNativeTextSel) {
+        e.preventDefault();
+        await rulerCutSelection();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "v" && state.rulerClipboard) {
+        e.preventDefault();
+        await rulerPasteAtSelection();
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && (e.key === "Delete" || e.key === "Backspace") && state.rulerSelection?.blockIndices?.length) {
+        e.preventDefault();
+        await rulerDeleteSelection();
+        return;
+      }
+    }
     if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (e.key === "1") return switchMainTab("schedule");
       if (e.key === "2") return switchMainTab("analytics");
@@ -4922,8 +5639,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
     }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+      if (isTyping && active.value) return;
+      if (!state.redoStack.length) return;
+      e.preventDefault();
+      await redoLastAction();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
-      const active = document.activeElement;
       const isEditingText =
         active &&
         (active.tagName === "TEXTAREA" ||

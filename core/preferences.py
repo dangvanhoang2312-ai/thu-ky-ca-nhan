@@ -59,6 +59,7 @@ BACKUP_TABLES: tuple[str, ...] = (
     "daily_morning_logs",
     "time_checkins",
     "user_preferences",
+    "voice_lexicon",
 )
 
 

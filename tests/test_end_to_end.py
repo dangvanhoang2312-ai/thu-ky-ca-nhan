@@ -840,7 +840,7 @@ def test_voice_evening_today_system_time_and_ram_only_audio(client_and_ctx):
     assert slot["start_time"] >= "18:30"
     assert slot["end_time"] <= "23:00"
 
-    # 2. Verify /api/voice/transcribe-ram processes raw WAV bytes strictly in RAM, auto-schedules, and leaves ZERO audio files on disk
+    # 2. Verify /api/voice/transcribe-ram processes raw WAV bytes strictly in RAM, returns pending_approval (never inserts unasked), and leaves ZERO audio files on disk
     fake_wav = b"RIFF" + b"\x00" * 4 + b"WAVEfmt " + b"\x00" * 28 + b"data" + b"\x01\x02" * 512
     ram_res = client.post(
         f"/api/voice/transcribe-ram?mode=plan&target_date={date.today().isoformat()}",
@@ -850,7 +850,9 @@ def test_voice_evening_today_system_time_and_ram_only_audio(client_and_ctx):
     assert ram_res.status_code == 200
     body = ram_res.json()
     assert body["transcript"] == "tối hôm nay đọc sách 45 phút"
-    assert body["applied"]["saved_count"] == 1
+    assert body["pending_approval"] is True
+    assert body["applied"]["saved_count"] == 0
+    assert len(body["plan"]["proposed_items"]) == 1
 
     # Confirm ZERO audio files written anywhere in tmp workspace
     audio_exts = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".aac"}
@@ -1101,32 +1103,10 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert "type_percentages" in summary["details"]
     assert "time_analytics" in summary["details"]
 
-    # 7. Auto-deletion is strictly disabled: run_periodic_cleanup preserves ALL files, DB, logs, and Gemini key
-    import os
-    import time
-    from core.cleanup import run_periodic_cleanup
-
-    tmp_cfg = ctx.config
-    tmp_cfg.gemini_secret_path.write_text('{"api_key":"KEEP_ME"}', encoding="utf-8")
-    old_log = tmp_cfg.db_path.parent / "old_debug.log"
-    old_log.write_text("keep log", encoding="utf-8")
-    old_ts = time.time() - (4 * 86400)
-    os.utime(old_log, (old_ts, old_ts))
-
-    old_bak = tmp_cfg.db_path.parent / "legacy.bak"
-    old_bak.write_text("keep backup", encoding="utf-8")
-    bak_ts = time.time() - (2 * 86400)
-    os.utime(old_bak, (bak_ts, bak_ts))
-
-    clean_res = run_periodic_cleanup(tmp_cfg, db=ctx.db)
-    assert clean_res["auto_delete_disabled"] is True
-    assert clean_res["removed_temp_files"] == []
-    assert clean_res["removed_superseded_files"] == []
-    assert clean_res["purged_capture_rows"] == 0
-    assert old_log.exists()
-    assert old_bak.exists()
-    assert tmp_cfg.db_path.exists()
-    assert tmp_cfg.gemini_secret_path.exists()
+    # 7. Auto-deletion code has been physically removed (dead file core/cleanup.py deleted) and DB/secrets stay 100% intact
+    root_dir_chk = Path(__file__).resolve().parent.parent
+    assert not (root_dir_chk / "core" / "cleanup.py").exists()
+    assert ctx.config.db_path.exists()
 
     # 8. Verify analytics layout, 3-group 24h controls, 3 scope tabs, right-click menu (and no morning/corner nag popups)
     html = client.get("/").text
@@ -1436,9 +1416,9 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     client, ctx, _tmp = client_and_ctx
     journal_svc = ctx.get_service("journal")
 
-    # 1. Explicit allow_routine_override=False still guards fixed/sleep windows with HTTP 409 + suggested slot,
-    # while default calls (quick add / voice apply) auto-carve ONLY the overlapping slice without popups!
-    blocked = client.post(
+    # 1. Sleep is UNLOCKED (flexible recurring daily block that auto-carves cleanly without HTTP 409),
+    # while explicit allow_routine_override=False still guards non-sleep fixed routines if requested!
+    sleep_flex = client.post(
         "/api/scheduler/items",
         json={
             "title": "Làm bài lúc nửa đêm",
@@ -1449,10 +1429,8 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
             "allow_routine_override": False,
         },
     )
-    assert blocked.status_code == 409
-    detail = blocked.json()["detail"]
-    assert "trùng" in detail["message"].lower()
-    assert detail["suggested_slot"] and detail["suggested_slot"]["start_time"] >= "08:00"
+    assert sleep_flex.status_code == 200
+    assert len(sleep_flex.json().get("shifted_routines") or []) >= 1
 
     # Voice apply auto-carves overlapping routine slice cleanly without blocking
     r_sleep = client.post(
@@ -2169,3 +2147,111 @@ def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown
     assert 'id="ruler-step-badge"' in index_html and 'id="overdue-drawer"' in index_html
     assert "height: 576px;" in styles_css and ".ruler-block-label" in styles_css and "touch-action: none;" in styles_css
     assert "revertResolvedChanges" in app_js and "loadPreferences" in app_js and "pointerdown" in app_js
+
+
+def test_v213_marquee_shortcuts_unlocked_sleep_multitask_voice_approval_and_goal_history(client_and_ctx):
+    client, ctx, tmp_dir = client_and_ctx
+    from datetime import date as _date
+
+    today_iso = _date.today().isoformat()
+
+    # 1. Unlocked Sleep appears automatically in daily timeline & can be edited/carved freely without hard-lock
+    tl0 = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    sleep_blk = next((b for b in tl0["timeline"] if b.get("routine_key") == "sleep-default"), None)
+    assert sleep_blk is not None
+    assert sleep_blk["is_unlocked_sleep"] is True
+    assert sleep_blk["start_time"] == "00:00" and sleep_blk["end_time"] == "08:00"
+
+    # Edit sleep directly for today via routine-override -> succeeds cleanly
+    ov = client.post(
+        "/api/scheduler/routine-override",
+        json={
+            "override_date": today_iso,
+            "routine_key": "sleep-default",
+            "title": "Giờ ngủ",
+            "start_time": "00:30",
+            "end_time": "07:00",
+            "category": "sleep",
+        },
+    )
+    assert ov.status_code == 200
+    tl1 = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    sleep_after = next(b for b in tl1["timeline"] if b.get("routine_key") == "sleep-default")
+    assert sleep_after["start_time"] == "00:30" and sleep_after["end_time"] == "07:00"
+
+    # 2. Weekly Goal + Multi-Task Voice Extraction + Self-Learning Lexicon + Explicit Approval Prompt (Ôkê / Vứt)
+    wg = client.post(
+        "/api/goals/items",
+        json={"title": "Hoàn thành đồ án Hàng hải", "priority": 4, "scope": "week"},
+    ).json()
+    assert wg["id"] > 0
+
+    # Teach personal lexicon via diff & direct phrase
+    lex_res = client.post(
+        "/api/voice/lexicon",
+        json={"original_text": "học môn hàng hãi", "corrected_text": "học môn Hàng hải"},
+    ).json()
+    assert lex_res["ok"] is True and lex_res["count"] >= 1
+    lex_list = client.get("/api/voice/lexicon").json()
+    assert "Hàng hải" in lex_list["markdown"]
+
+    # Speak a single continuous multi-task stream -> AI splits into 3 separate tasks waiting for approval!
+    multi_plan = client.post(
+        "/api/voice/plan",
+        json={
+            "transcript": "Sáng 9h đến 10h30 học môn hàng hãi, chiều 14h đến 15h họp nhóm đồ án, tối 20h đến 21h tập thể dục",
+            "target_date": today_iso,
+        },
+    ).json()
+    assert multi_plan["pending_approval"] is True
+    assert (
+        multi_plan["confirmation_prompt"]
+        == "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?"
+    )
+    assert len(multi_plan["proposed_items"]) == 3
+    assert any("Hàng hải" in it["title"] for it in multi_plan["proposed_items"])
+    # Auto-matched to Weekly Goal
+    assert any(it.get("goal_id") == wg["id"] for it in multi_plan["proposed_items"])
+
+    # Approve ONLY 2 of the 3 tasks ("Ôkê"), discard the 3rd ("Vứt") -> mark 1st done -> check Goal Progress & Past History!
+    approved = client.post("/api/voice/apply", json={"items": multi_plan["proposed_items"][:2]}).json()
+    assert approved["saved_count"] == 2
+    first_id = approved["saved_items"][0]["id"]
+    client.patch(f"/api/scheduler/items/{first_id}", json={"status": "done", "goal_id": wg["id"]})
+
+    # 3. Quantitative Weekly Goal progress + Rich History & Daily Summary showing concrete completed tasks + linked goals
+    goals_ctx = client.get("/api/goals/context").json()
+    wg_after = next(g for g in goals_ctx["goals_by_scope"]["week"] if g["id"] == wg["id"])
+    assert wg_after["done_tasks"] >= 1
+    assert wg_after["done_minutes"] >= 60
+
+    hist = client.get("/api/journal/analytics-history?limit=7").json()
+    today_hist = next(h for h in hist if h["date"] == today_iso)
+    assert today_hist["completed_count"] >= 1
+    assert today_hist["completed_minutes"] >= 60
+    assert any(t["goal_title"] == "Hoàn thành đồ án Hàng hải" for t in today_hist["completed_tasks"])
+
+    summary = client.post("/api/journal/summary", json={"target_date": today_iso}).json()
+    assert "Đóng góp vào Mục tiêu:" in summary["summary_text"]
+    assert "Hoàn thành đồ án Hàng hải" in summary["summary_text"]
+    assert len(summary["details"]["goal_contributions"]) >= 1
+
+    # 4. Zero audio files on disk & dead files removed & UI marquee/shortcuts/approval assets present
+    assert list(tmp_dir.rglob("*.wav")) == []
+    root_dir = Path(__file__).resolve().parent.parent
+    assert not (root_dir / "core" / "cleanup.py").exists()
+    assert not (root_dir / "start_assistant.bat").exists()
+    assert not (root_dir / "assets" / "generate_icon.py").exists()
+
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="ruler-selection-toolbar"' in index_html
+    assert 'id="voice-approval-banner"' in index_html
+    assert 'id="qt-goal-id"' in index_html
+    assert 'id="voice-lexicon-list"' in index_html
+    assert ".ruler-marquee-box" in styles_css and ".voice-approval-banner" in styles_css
+    assert "redoLastAction" in app_js and "rulerCopySelection" in app_js and "rulerPasteAtSelection" in app_js
+    assert "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?" in app_js
+    assert ">Ôkê</button>" in app_js and ">Vứt</button>" in app_js

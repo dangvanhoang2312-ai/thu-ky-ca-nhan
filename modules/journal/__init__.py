@@ -328,17 +328,42 @@ class JournalService:
                         candidate_dates.add(str(row["d"])[:10])
             task_rows = self.ctx.db.rows_to_dicts(
                 conn.execute(
-                    "SELECT target_date, status FROM schedule_items WHERE status != 'cancelled'"
+                    """
+                    SELECT s.id, s.target_date, s.title, s.status, s.start_time, s.end_time,
+                           s.duration_minutes, s.goal_id, g.title AS goal_title
+                    FROM schedule_items s
+                    LEFT JOIN goals g ON s.goal_id = g.id
+                    WHERE s.status != 'cancelled'
+                    ORDER BY s.target_date DESC, COALESCE(s.start_time, '99:99') ASC
+                    """
                 ).fetchall()
             )
 
-        counts_by_date: dict[str, dict[str, int]] = {}
+        counts_by_date: dict[str, dict[str, Any]] = {}
         for tr in task_rows:
             d = str(tr["target_date"])
-            entry = counts_by_date.setdefault(d, {"completed": 0, "total": 0})
+            entry = counts_by_date.setdefault(
+                d, {"completed": 0, "total": 0, "completed_minutes": 0, "completed_tasks": [], "goal_map": {}}
+            )
             entry["total"] += 1
             if tr["status"] == "done":
+                dur = max(5, int(tr.get("duration_minutes") or 60))
                 entry["completed"] += 1
+                entry["completed_minutes"] += dur
+                entry["completed_tasks"].append(
+                    {
+                        "id": tr["id"],
+                        "title": tr["title"],
+                        "start_time": tr.get("start_time") or "",
+                        "end_time": tr.get("end_time") or "",
+                        "duration_minutes": dur,
+                        "goal_title": tr.get("goal_title") or "",
+                    }
+                )
+                g_key = tr.get("goal_title") or "Học tập & Làm việc chung"
+                gm = entry["goal_map"].setdefault(g_key, {"goal_title": g_key, "done_count": 0, "minutes": 0})
+                gm["done_count"] += 1
+                gm["minutes"] += dur
 
         ordered = sorted(
             [d for d in candidate_dates if re.match(r"^\d{4}-\d{2}-\d{2}$", d) and d <= today.isoformat()],
@@ -352,7 +377,9 @@ class JournalService:
                 d_str,
                 now_dt=datetime.now() if d_str == today.isoformat() else datetime.combine(d_obj, datetime.max.time()),
             )
-            c = counts_by_date.get(d_str, {"completed": 0, "total": 0})
+            c = counts_by_date.get(
+                d_str, {"completed": 0, "total": 0, "completed_minutes": 0, "completed_tasks": [], "goal_map": {}}
+            )
             out.append(
                 {
                     "date": d_str,
@@ -362,6 +389,9 @@ class JournalService:
                     "work_vs_8h": da["percentages"]["work_vs_8h"],
                     "completed_count": c["completed"],
                     "total_count": c["total"],
+                    "completed_minutes": c["completed_minutes"],
+                    "completed_tasks": c["completed_tasks"][:12],
+                    "goal_contributions": list(c["goal_map"].values()),
                 }
             )
         return out
@@ -1282,9 +1312,11 @@ class JournalService:
             schedule_rows = self.ctx.db.rows_to_dicts(
                 conn.execute(
                     """
-                    SELECT * FROM schedule_items
-                    WHERE target_date = ? AND status != 'cancelled'
-                    ORDER BY COALESCE(start_time, '99:99') ASC, priority DESC
+                    SELECT s.*, g.title AS goal_title
+                    FROM schedule_items s
+                    LEFT JOIN goals g ON s.goal_id = g.id
+                    WHERE s.target_date = ? AND s.status != 'cancelled'
+                    ORDER BY COALESCE(s.start_time, '99:99') ASC, s.priority DESC
                     """,
                     (resolved_date,),
                 ).fetchall()
@@ -1357,11 +1389,23 @@ class JournalService:
             type_str = " | ".join(f"{k}: {v}%" for k, v in type_percentages.items())
             lines.append(f"• Theo loại việc: {type_str}")
 
+        goal_contrib: dict[str, dict[str, Any]] = {}
         if completed_tasks:
             lines.append("\nViệc đã hoàn thành:")
             for t in completed_tasks:
-                win = f"{t['start_time']}–{t['end_time']}" if t.get("start_time") else f"~{t.get('duration_minutes', 60)}p"
-                lines.append(f"  ✓ {t['title']} ({win})")
+                dur = max(5, int(t.get("duration_minutes") or 60))
+                win = f"{t['start_time']}–{t['end_time']}" if t.get("start_time") else f"~{dur}p"
+                g_lbl = f" • Mục tiêu: {t['goal_title']}" if t.get("goal_title") else ""
+                lines.append(f"  ✓ {t['title']} ({win} • {dur}p{g_lbl})")
+                g_key = t.get("goal_title") or "Học tập & Làm việc chung"
+                gc = goal_contrib.setdefault(g_key, {"goal_title": g_key, "done_count": 0, "minutes": 0})
+                gc["done_count"] += 1
+                gc["minutes"] += dur
+
+        if goal_contrib:
+            lines.append("\nĐóng góp vào Mục tiêu:")
+            for gc in goal_contrib.values():
+                lines.append(f"  • {gc['goal_title']}: {gc['done_count']} việc ({gc['minutes']}p)")
 
         if pending_tasks:
             lines.append("\nViệc còn dang dở / cần tiếp tục:")
@@ -1409,9 +1453,12 @@ class JournalService:
                     "start_time": t.get("start_time"),
                     "end_time": t.get("end_time"),
                     "duration_minutes": t.get("duration_minutes", 60),
+                    "goal_id": t.get("goal_id"),
+                    "goal_title": t.get("goal_title") or "",
                 }
                 for t in completed_tasks
             ],
+            "goal_contributions": list(goal_contrib.values()),
             "pending_tasks": [
                 {
                     "id": t["id"],

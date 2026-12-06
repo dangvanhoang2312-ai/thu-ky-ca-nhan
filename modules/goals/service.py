@@ -64,6 +64,15 @@ class GoalsService:
             all_active_goals = self.db.rows_to_dicts(
                 conn.execute("SELECT * FROM goals WHERE is_active = 1 ORDER BY priority DESC, id ASC").fetchall()
             )
+            linked_rows = self.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT goal_id, status, duration_minutes
+                    FROM schedule_items
+                    WHERE goal_id IS NOT NULL AND status != 'cancelled'
+                    """
+                ).fetchall()
+            )
             routines = self.db.rows_to_dicts(
                 conn.execute(
                     "SELECT * FROM fixed_routines WHERE is_active = 1 ORDER BY start_time ASC, id ASC"
@@ -80,6 +89,26 @@ class GoalsService:
                     """
                 ).fetchall()
             )
+        prog_by_goal: dict[int, dict[str, int]] = {}
+        for lr in linked_rows:
+            gid = int(lr["goal_id"])
+            st = prog_by_goal.setdefault(gid, {"done_tasks": 0, "total_tasks": 0, "done_minutes": 0, "planned_minutes": 0})
+            dur = max(5, int(lr.get("duration_minutes") or 60))
+            st["total_tasks"] += 1
+            st["planned_minutes"] += dur
+            if lr.get("status") == "done":
+                st["done_tasks"] += 1
+                st["done_minutes"] += dur
+
+        for g_list in (goals, all_active_goals):
+            for g in g_list:
+                st = prog_by_goal.get(int(g["id"]), {"done_tasks": 0, "total_tasks": 0, "done_minutes": 0, "planned_minutes": 0})
+                g["done_tasks"] = st["done_tasks"]
+                g["total_tasks"] = st["total_tasks"]
+                g["done_minutes"] = st["done_minutes"]
+                g["planned_minutes"] = st["planned_minutes"]
+                g["progress_pct"] = round(st["done_tasks"] * 100.0 / st["total_tasks"]) if st["total_tasks"] > 0 else 0
+
         by_scope = {
             "day": [g for g in all_active_goals if (g.get("scope") or "day") == "day"],
             "week": [g for g in all_active_goals if g.get("scope") == "week"],
