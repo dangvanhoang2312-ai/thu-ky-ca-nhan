@@ -928,7 +928,7 @@ class JournalService:
         pct_work = round(capped_work_minutes * 100.0 / 1440.0, 1)
         pct_free = round(max(0.0, 100.0 - pct_sleep - pct_work), 1)
         work_vs_8h_pct = round(actual_work_minutes * 100.0 / float(target_work_mins), 1)
-        ruler_step_minutes = int((prefs.get("ruler") or {}).get("step_minutes", 15))
+        ruler_step_minutes = int((prefs.get("ruler") or {}).get("step_minutes", 5))
 
         # Default flexible 15-min Summary & Tomorrow Planning block (visible on ruler, never inflates phantom work)
         sum_ov = routine_overrides.get("daily-summary-15m")
@@ -1002,6 +1002,9 @@ class JournalService:
         if cur_cat is not None:
             ruler_segments.append({"start_min": seg_start, "end_min": 1440, "category": cur_cat})
 
+        proactive_svc = self.ctx.get_service("proactive")
+        wake_anchor = proactive_svc.compute_tomorrow_wake_anchor(now_dt=now_obj) if proactive_svc else None
+
         return {
             "date": resolved_date,
             "model": "8-8-8",
@@ -1040,6 +1043,7 @@ class JournalService:
             "ruler_segments": ruler_segments,
             "ruler_blocks": sorted(ruler_blocks, key=lambda b: (b["start_min"], b["end_min"])),
             "actual_blocks": actual_log_rows,
+            "wake_anchor": wake_anchor,
         }
 
     def record_event(

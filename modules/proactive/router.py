@@ -56,6 +56,21 @@ class PersonalQAPayload(BaseModel):
     question: str = Field(..., min_length=2, max_length=1000)
 
 
+class ActualLogCreatePayload(BaseModel):
+    log_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    start_time: str = Field(..., pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_time: str = Field(..., pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+    category: str = Field(..., pattern=r"^(sleep|work|free)$")
+    note: str = Field(default="", max_length=240)
+
+
+class ActualLogUpdatePayload(BaseModel):
+    start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+    category: str | None = Field(default=None, pattern=r"^(sleep|work|free)$")
+    note: str | None = Field(default=None, max_length=240)
+
+
 def create_proactive_router(service: ProactiveService) -> APIRouter:
     router = APIRouter(prefix="/api/proactive", tags=["proactive"])
 
@@ -176,5 +191,42 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
     @router.post("/ask-self")
     def ask_self(payload: PersonalQAPayload) -> dict[str, Any]:
         return service.answer_personal_question(payload.question)
+
+    @router.get("/wake-anchor")
+    def get_wake_anchor() -> dict[str, Any]:
+        return service.compute_tomorrow_wake_anchor()
+
+    @router.post("/actual")
+    def create_actual(payload: ActualLogCreatePayload) -> dict[str, Any]:
+        try:
+            return service.create_actual_log(
+                log_date=payload.log_date,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                category=payload.category,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/actual/{log_id}")
+    def patch_actual(log_id: int, payload: ActualLogUpdatePayload) -> dict[str, Any]:
+        try:
+            return service.update_actual_log(
+                log_id=log_id,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                category=payload.category,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/actual/{log_id}")
+    def remove_actual(log_id: int) -> dict[str, Any]:
+        try:
+            return service.delete_actual_log(log_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return router

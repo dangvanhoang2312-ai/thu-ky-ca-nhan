@@ -216,7 +216,8 @@
             <label class="pref-field">
               <span class="muted-xs">Bậc chia trục 24h</span>
               <select id="pref-ruler-step">
-                <option value="15" selected>15 phút (96 mốc/ngày)</option>
+                <option value="5" selected>5 phút (288 mốc/ngày)</option>
+                <option value="15">15 phút (96 mốc/ngày)</option>
                 <option value="30">30 phút (48 mốc/ngày)</option>
                 <option value="60">60 phút (24 mốc/ngày)</option>
               </select>
@@ -267,10 +268,21 @@
             </label>
           </div>
           <div class="muted-xs" style="margin-top:4px;">Học/Làm → giảm tần suất 1 nửa (giữ Flow) • Chơi/Rảnh → tăng tần suất 1.2 lần.</div>
+          <div class="pref-inline-grid" style="margin-top:8px;">
+            <label class="pref-field">
+              <span class="muted-xs">Vệ sinh &amp; chuẩn bị buổi sáng (phút)</span>
+              <input type="number" id="pref-causal-prep" value="15" min="0" max="120" step="5" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Di chuyển tới trường / địa điểm (phút)</span>
+              <input type="number" id="pref-causal-commute" value="25" min="0" max="180" step="5" />
+            </label>
+          </div>
+          <div id="settings-wake-anchor-preview" class="wake-anchor-pill hidden" style="margin-top:6px;"></div>
           <div class="settings-actions" style="margin-top:6px;">
             <button type="button" id="btn-ask-proactive-now" class="btn btn-secondary btn-sm">Hỏi ngay trong app</button>
             <button type="button" id="btn-trigger-proactive-toast" class="btn btn-secondary btn-sm">Thử Toast 3 nút</button>
-            <button type="button" id="btn-save-prefs-proactive" class="btn btn-primary btn-sm">Lưu nhịp Flow</button>
+            <button type="button" id="btn-save-prefs-proactive" class="btn btn-primary btn-sm">Lưu nhịp Flow &amp; Neo dậy</button>
           </div>
         </div>
 
@@ -509,6 +521,8 @@
                 <div id="perf-goal-summary-line" class="muted-xs"></div>
               </div>
 
+              <div id="wake-anchor-pill" class="wake-anchor-pill hidden" title="Tư duy nhân quả: Neo dậy ngày mai & giờ đi ngủ khuyên dùng để đủ 8h"></div>
+
               <div class="donut-wrap">
                 <svg id="time-donut-svg" viewBox="0 0 120 120" class="time-donut-svg"></svg>
                 <div class="donut-center">
@@ -562,7 +576,7 @@
               <div class="ruler-header">
                 <span class="muted-xs">Trục 00:00 – 24:00 <em class="ruler-pa-tag" title="Kế hoạch là khung nền, vạch sáng bên phải là Thực tế quét theo sau">(Kế hoạch | Thực tế)</em></span>
                 <div class="ruler-header-right">
-                  <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">15p</span>
+                  <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">5p</span>
                   <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
                 </div>
               </div>
@@ -582,7 +596,7 @@
                 </div>
               </div>
               <div class="ruler-scroll-wrap">
-                <div id="day-ruler-track" class="day-ruler-track" title="Click hoặc kéo (bậc 15p) để thêm, dời hoặc co giãn khung giờ"></div>
+                <div id="day-ruler-track" class="day-ruler-track" title="Click hoặc kéo (bậc 5p, vạch mỗi 30p) để thêm, dời hoặc co giãn khung giờ"></div>
               </div>
               <div id="ruler-editor-box" class="ruler-editor-box hidden">
                 <div class="ruler-editor-row">
@@ -860,6 +874,7 @@
     <span id="proactive-mini-label">Thư ký</span>
   </button>
 
+  <div id="zoom-toast-badge" class="zoom-toast-badge hidden" aria-live="polite">100%</div>
   <div id="toast-banner" class="toast-banner hidden"></div>
   <script src="/static/app.js"></script>
 </body>

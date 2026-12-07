@@ -162,6 +162,7 @@ def main() -> None:
         width=1050,
         height=700,
         min_size=(860, 560),
+        maximized=True,
         background_color="#0b0f17",
     )
     state["window"] = window
@@ -274,8 +275,15 @@ def main() -> None:
                 return True
         return True
 
+    def _ensure_maximized(*_args) -> None:
+        try:
+            window.maximize()
+        except Exception:
+            pass
+
     window.events.closing += _on_closing
     window.events.shown += _apply_native_icon
+    window.events.shown += _ensure_maximized
     if hasattr(window.events, "loaded"):
         window.events.loaded += _apply_native_icon
 

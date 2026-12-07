@@ -31,17 +31,23 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         "sleep_end": "08:00",
     },
     "ruler": {
-        "step_minutes": 15,
+        "step_minutes": 5,
     },
     "conflict_policy": "carve",  # "carve" | "shift" | "split"
     "display": {
         "font_scale": "normal",     # "compact" | "normal" | "large"
         "density": "normal",        # "compact" | "normal" | "comfortable"
+        "zoom_pct": 100,            # 75..150 (%) via Ctrl + Scroll / Ctrl + +/-/0
         "show_weekly_goals": True,
         "show_zigzag": True,
         "show_history": True,
         "show_knowledge_review": True,
         "show_finish_estimate": True,
+    },
+    "sleep_causal": {
+        "prep_minutes": 15,         # Vệ sinh cá nhân & chuẩn bị buổi sáng
+        "commute_minutes": 25,      # Thời gian di chuyển tới trường / địa điểm
+        "target_sleep_hours": 8.0,  # Chuẩn ngủ mục tiêu cho Neo dậy ngày mai
     },
     "proactive": {
         "enabled": True,
@@ -148,14 +154,14 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "sleep_end": _sanitize_hhmm(m888.get("sleep_end"), "08:00"),
     }
 
-    # 4. Ruler step (15 / 30 / 60 minutes)
-    step = merged.get("ruler", {}).get("step_minutes", 15)
+    # 4. Ruler step (5 / 15 / 30 / 60 minutes)
+    step = merged.get("ruler", {}).get("step_minutes", 5)
     try:
         step = int(step)
     except (TypeError, ValueError):
-        step = 15
-    if step not in (15, 30, 60):
-        step = 15
+        step = 5
+    if step not in (5, 15, 30, 60):
+        step = 5
     merged["ruler"] = {"step_minutes": step}
 
     # 5. Conflict policy
@@ -166,9 +172,15 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
     disp = merged.get("display") if isinstance(merged.get("display"), dict) else {}
     fs = str(disp.get("font_scale") or "normal").strip().lower()
     dens = str(disp.get("density") or "normal").strip().lower()
+    try:
+        zoom_raw = int(round(float(disp.get("zoom_pct", 100)) / 5.0) * 5)
+    except (TypeError, ValueError):
+        zoom_raw = 100
+    zoom_pct = max(75, min(150, zoom_raw))
     merged["display"] = {
         "font_scale": fs if fs in ("compact", "normal", "large") else "normal",
         "density": dens if dens in ("compact", "normal", "comfortable") else "normal",
+        "zoom_pct": zoom_pct,
         "show_weekly_goals": bool(disp.get("show_weekly_goals", True)),
         "show_zigzag": bool(disp.get("show_zigzag", True)),
         "show_history": bool(disp.get("show_history", True)),
@@ -176,8 +188,8 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "show_finish_estimate": bool(disp.get("show_finish_estimate", True)),
     }
 
-    # 7. Proactive Assistant & Flow Cadence
-    pro = merged.get("proactive") if isinstance(merged.get("proactive"), dict) else {}
+    # 7. Causal Sleep / Tomorrow Wake Anchor preferences
+    sc = merged.get("sleep_causal") if isinstance(merged.get("sleep_causal"), dict) else {}
     def _clamp_f(val: Any, lo: float, hi: float, default: float) -> float:
         try:
             return round(max(lo, min(hi, float(val))), 2)
@@ -188,6 +200,14 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
             return max(lo, min(hi, int(val)))
         except (TypeError, ValueError):
             return default
+    merged["sleep_causal"] = {
+        "prep_minutes": _clamp_i(sc.get("prep_minutes", 15), 0, 120, 15),
+        "commute_minutes": _clamp_i(sc.get("commute_minutes", 25), 0, 180, 25),
+        "target_sleep_hours": round(_clamp_f(sc.get("target_sleep_hours", 8.0), 4.0, 12.0, 8.0), 1),
+    }
+
+    # 8. Proactive Assistant & Flow Cadence
+    pro = merged.get("proactive") if isinstance(merged.get("proactive"), dict) else {}
     merged["proactive"] = {
         "enabled": bool(pro.get("enabled", True)),
         "base_interval_minutes": _clamp_i(pro.get("base_interval_minutes", 10), 1, 60, 10),

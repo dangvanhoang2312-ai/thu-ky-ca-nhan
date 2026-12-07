@@ -118,6 +118,16 @@ class NotifierService:
                             dispatched.append({"type": "summary_reminder", "title": "Nhắc tổng kết ngày", "message": rem["message"]})
             except Exception:
                 pass
+            try:
+                hb_sw = proactive_svc.heartbeat(now_dt=now)
+                if not hb_sw.get("is_idle"):
+                    sw = proactive_svc.check_causal_sleep_warning(now_dt=now, consume=False)
+                    if sw:
+                        dedup_key = f"sleepwarn:{sw['night_key']}"
+                        if self.notify(sw["title"], sw["message"], dedup_key=dedup_key):
+                            dispatched.append({"type": "sleep_warning", "title": sw["title"], "message": sw["message"]})
+            except Exception:
+                pass
 
         return dispatched
 

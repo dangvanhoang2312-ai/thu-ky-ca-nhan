@@ -1498,7 +1498,7 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     assert 'id="weekly-goals-card"' in index_html
     assert 'id="weekly-goal-form"' not in index_html
     assert 'id="btn-kr-mic"' in index_html
-    assert "width: 64px;\n  height: 64px;" in styles_css
+    assert "max-width: 64px;" in styles_css and "min-width: 44px;" in styles_css
     assert ".purple-mark-btn" not in index_html
     assert "onZigzagDrop" in app_js
     assert "MỤC TIÊU TRONG TUẦN" in index_html
@@ -1656,7 +1656,7 @@ def test_knowledge_review_crud_3day_lock_multi_image_and_ui_refinements(client_a
     app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
 
     assert "user-select: text;" in styles_css
-    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in styles_css
+    assert "grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);" in styles_css
     assert "filter: brightness(0) invert(1)" in styles_css
     assert "is-empty-time" in index_html and "is-empty-time" in styles_css
     assert 'id="qt-type"' not in index_html
@@ -2024,7 +2024,7 @@ def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown
 
     # 1. Full Customization Preferences + Live Effect + Non-Destructive Reset + Safe Backup/Restore
     prefs_default = client.get("/api/preferences").json()
-    assert prefs_default["ruler"]["step_minutes"] == 15
+    assert prefs_default["ruler"]["step_minutes"] == 5
     assert prefs_default["conflict_policy"] == "carve"
 
     updated_prefs = client.patch(
@@ -2058,7 +2058,7 @@ def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown
         json={"title": "Việc cũ tồn đọng hôm qua", "target_date": yesterday_iso, "start_time": "10:00", "end_time": "10:30"},
     ).json()
     reset_prefs = client.post("/api/preferences/reset").json()
-    assert reset_prefs["ruler"]["step_minutes"] == 15
+    assert reset_prefs["ruler"]["step_minutes"] == 5
     assert reset_prefs["conflict_policy"] == "carve"
     assert reset_prefs["urgency_tiers"]["tier_4"]["label"] == "Em nhắc anh"
 
@@ -2110,10 +2110,10 @@ def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown
     assert urgent_14["resolved_changes"]["updated_items"][0]["new_start"] == "14:45"
     assert urgent_14["resolved_changes"]["updated_items"][0]["new_end"] == "15:00"
 
-    # Reset back to default 'carve' & verify 15-min block in 24h ruler analytics
+    # Reset back to default 'carve' & verify 5-min default step and 15-min block in 24h ruler analytics
     client.post("/api/preferences/reset")
     an_15 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
-    assert an_15["ruler_step_minutes"] == 15
+    assert an_15["ruler_step_minutes"] == 5
     assert any(rb["title"] == "Check mail 15p" and rb["start_time"] == "14:45" and rb["end_time"] == "15:00" for rb in an_15["ruler_blocks"])
 
     # 3. RAM-only Voice Normalization & Compact Markdown SQLite Storage
@@ -2690,16 +2690,16 @@ def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(c
     assert an_w["work_hours"] >= 0.5
     assert an_w["actual_real_work_hours"] >= 0.5
 
-    # Consecutive 'work' at 14:00 then 14:20 merges seamlessly into [14:00, 14:30] (0.5h)!
+    # Consecutive 'work' at 14:00 then 14:20 merges seamlessly at 5m precision into [14:00, 14:20]!
     r_a = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 14, 0))
     assert r_a["confirmed_interval"]["start_time"] == "14:00"
     assert r_a["confirmed_interval"]["end_time"] == "14:15"
     r_b = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 14, 20))
     assert r_b["confirmed_interval"]["start_time"] == "14:00"
-    assert r_b["confirmed_interval"]["end_time"] == "14:30"
+    assert r_b["confirmed_interval"]["end_time"] == "14:20"
     # Verify merged into single row in ruler_blocks (not duplicated as 2 blocks)
     matched_14 = [rb for rb in r_b["analytics"]["ruler_blocks"] if rb["kind"] == "actual" and rb["start_min"] >= 840 and rb["end_min"] <= 870]
-    assert len(matched_14) == 1 and matched_14[0]["end_time"] == "14:30"
+    assert len(matched_14) == 1 and matched_14[0]["end_time"] == "14:20"
 
     # Frontend regression check: single timer + client_idle_seconds + applyProactiveDayRefresh
     root_dir = Path(__file__).resolve().parent.parent
@@ -2708,6 +2708,165 @@ def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(c
     assert "rescheduleProactivePoll" in app_js
     assert "applyProactiveDayRefresh" in app_js
     assert "is-actual-blk" in app_js
+
+
+def test_v216_maximized_zoom_4col_5m_ruler_actual_carve_and_causal_sleep_anchor(client_and_ctx) -> None:
+    """Verify v2.16.0: maximized startup, zoom 75..150 prefs, 20-30-30-20 CSS grid, 5m rounding/snap
+    with 30m grid lines, Actual overlap carve & same-cat merge, no re-asking covered slots,
+    and Causal Tomorrow Wake Anchor + 4-tier evening/night sleep warnings."""
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+
+    client, ctx, _tmp_dir = client_and_ctx
+    proactive = ctx.get_service("proactive")
+    proactive.send_os_toast = False
+
+    today_d = _date.today()
+    today_iso = today_d.isoformat()
+    tomorrow_iso = (today_d + _td(days=1)).isoformat()
+
+    # 1. Preferences schema & bounds: step_minutes=5 default, zoom_pct 75..150, sleep_causal 15/25
+    prefs = client.get("/api/preferences").json()
+    assert prefs["ruler"]["step_minutes"] == 5
+    assert prefs["display"]["zoom_pct"] == 100
+    assert prefs["sleep_causal"]["prep_minutes"] == 15
+    assert prefs["sleep_causal"]["commute_minutes"] == 25
+
+    patched_zoom = client.patch("/api/preferences", json={"display": {"zoom_pct": 188}}).json()
+    assert patched_zoom["display"]["zoom_pct"] == 150
+    patched_zoom_low = client.patch("/api/preferences", json={"display": {"zoom_pct": 40}}).json()
+    assert patched_zoom_low["display"]["zoom_pct"] == 75
+    client.patch("/api/preferences", json={"display": {"zoom_pct": 100}})
+
+    # 2. 5-min rounding on idle gaps (12:08 - 13:06 -> 12:05 - 13:05) & zero re-asking covered slots
+    hb_idle = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 6), idle_seconds=3480)
+    assert hb_idle["is_idle"] is True
+    assert hb_idle["idle_started_time"] == "12:08"
+
+    hb_ret = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 6), idle_seconds=0)
+    pg = hb_ret["pending_gap"]
+    assert pg is not None
+    assert pg["start_time"] == "12:05"
+    assert pg["end_time"] == "13:05"
+    assert all(ch["start_min"] % 5 == 0 and ch["end_min"] % 5 == 0 for ch in pg["suggested_chunks"])
+
+    # Resolve [12:05, 13:05] -> then verify an idle gap inside [12:15, 12:45] NEVER triggers again!
+    res_gap = proactive.resolve_gap_segments(
+        segments=[{"start_time": "12:05", "end_time": "13:05", "category": "work"}],
+        target_date=today_iso,
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 6),
+    )
+    assert res_gap["ok"] is True
+
+    # Simulate partial overlap: Actual logged 12:05-13:05, new idle 12:30-13:30 -> asks ONLY 13:05-13:30!
+    proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 30), idle_seconds=3600)
+    hb_partial = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 30), idle_seconds=0)
+    assert hb_partial["pending_gap"] is not None
+    assert hb_partial["pending_gap"]["start_time"] == "13:05"
+    assert hb_partial["pending_gap"]["end_time"] == "13:30"
+
+    # Poll during already-logged 12:20 slot (no force) -> NEVER asks status_check for 12:20!
+    proactive._upsert_or_merge_actual_log(today_iso, 725, 785, "work", source="checkin")
+    yesterday_iso = (today_d - _td(days=1)).isoformat()
+    sum_res = client.post("/api/journal/summary", json={"target_date": yesterday_iso})
+    assert sum_res.status_code == 200
+    st_clr = proactive._load_state()
+    st_clr["pending_gap"] = None
+    st_clr["next_inapp_prompt_at"] = None
+    proactive._save_state(st_clr)
+    p_covered = proactive.poll_next_prompt(now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 20), idle_seconds=0)
+    assert p_covered["should_prompt"] is False
+    assert p_covered["prompt"] is None
+
+    # 3. Actual overlap carving & seamless adjacent same-category merging
+    client.post("/api/proactive/actual", json={"log_date": today_iso, "start_time": "08:00", "end_time": "10:00", "category": "work"})
+    # Carve middle [08:30, 09:15] with 'free' -> cleanly splits into 3 non-overlapping blocks!
+    carved = client.post("/api/proactive/actual", json={"log_date": today_iso, "start_time": "08:30", "end_time": "09:15", "category": "free"}).json()
+    blocks_8_10 = [ab for ab in carved["analytics"]["actual_blocks"] if 480 <= ab["start_min"] and ab["end_min"] <= 600]
+    assert [(b["start_time"], b["end_time"], b["category"]) for b in blocks_8_10] == [
+        ("08:00", "08:30", "work"),
+        ("08:30", "09:15", "free"),
+        ("09:15", "10:00", "work"),
+    ]
+    mid_id = blocks_8_10[1]["id"]
+    # Edit middle back to 'work' via PATCH -> merges all 3 back into one 08:00-10:00 block & returns all 3 in affected_previous for full Ctrl+Z undo!
+    merged_res = client.patch(f"/api/proactive/actual/{mid_id}", json={"category": "work"}).json()
+    assert merged_res["ok"] is True
+    assert len(merged_res["affected_previous"]) == 3
+    blocks_merged = [ab for ab in merged_res["analytics"]["actual_blocks"] if 480 <= ab["start_min"] and ab["end_min"] <= 600]
+    assert [(b["start_time"], b["end_time"], b["category"]) for b in blocks_merged] == [("08:00", "10:00", "work")]
+
+    # Delete Actual block via DELETE endpoint
+    del_id = blocks_merged[0]["id"]
+    del_res = client.delete(f"/api/proactive/actual/{del_id}").json()
+    assert del_res["deleted"] is True
+
+    # 4. Causal Thinking: Tomorrow Wake Anchor & 4-Tier Sleep Warnings
+    client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Đi học Toán trên trường",
+            "target_date": tomorrow_iso,
+            "start_time": "06:45",
+            "end_time": "09:15",
+            "item_type": "fixed_class",
+        },
+    )
+    anchor_res = client.get("/api/proactive/wake-anchor").json()
+    # 06:45 - 15m prep - 25m commute = 06:05; 8h sleep -> bedtime 22:05
+    assert anchor_res["earliest_start_time"] == "06:45"
+    assert anchor_res["needs_commute"] is True
+    assert anchor_res["wake_anchor_time"] == "06:05"
+    assert anchor_res["recommended_bedtime_8h"] == "22:05"
+
+    # Custom prep=20, commute=30 -> 06:45 - 50m = 05:55
+    client.patch("/api/preferences", json={"sleep_causal": {"prep_minutes": 20, "commute_minutes": 30}})
+    anchor_custom = proactive.compute_tomorrow_wake_anchor(now_dt=_dt(today_d.year, today_d.month, today_d.day, 20, 0))
+    assert anchor_custom["wake_anchor_time"] == "05:55"
+    client.patch("/api/preferences", json={"sleep_causal": {"prep_minutes": 15, "commute_minutes": 25}})
+
+    # Test all 4 tiers & strict once-per-tier-per-night guarantee
+    t1 = proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 21, 55), consume=True)
+    assert t1 is not None and t1["tier"] == 1 and "đủ 8 tiếng" in t1["message"] and "06:05" in t1["message"]
+    assert proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 22, 0), consume=True) is None
+
+    t2 = proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 22, 40), consume=True)
+    assert t2 is not None and t2["tier"] == 2 and "khoảng 7 tiếng" in t2["message"]
+    assert proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 22, 50), consume=True) is None
+
+    t3 = proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 23, 45), consume=True)
+    assert t3 is not None and t3["tier"] == 3 and "không ổn rồi nha anh" in t3["message"] and "06:05" in t3["message"]
+    assert proactive.check_causal_sleep_warning(now_dt=_dt(today_d.year, today_d.month, today_d.day, 23, 55), consume=True) is None
+
+    # Past midnight (next morning at 00:50 -> ~5.25h remaining to 06:05!) -> Tier 4 red alert
+    t4 = proactive.check_causal_sleep_warning(
+        now_dt=_dt((today_d + _td(days=1)).year, (today_d + _td(days=1)).month, (today_d + _td(days=1)).day, 0, 50),
+        consume=True,
+    )
+    assert t4 is not None and t4["tier"] == 4 and "báo động đỏ" in t4["message"]
+    assert proactive.check_causal_sleep_warning(
+        now_dt=_dt((today_d + _td(days=1)).year, (today_d + _td(days=1)).month, (today_d + _td(days=1)).day, 1, 5),
+        consume=True,
+    ) is None
+
+    # 5. Static frontend & main.py checks (maximized, zoom, 4-col 20-30-30-20, 30m grid lines, zero raw emojis)
+    root_dir = Path(__file__).resolve().parent.parent
+    main_py = (root_dir / "main.py").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert "maximized=True" in main_py
+    assert "window.maximize()" in main_py
+    assert "fullscreen=True" not in main_py
+    assert "minmax(0, 2fr) minmax(0, 3fr) minmax(0, 5fr)" in styles_css
+    assert "minmax(0, 3fr) minmax(0, 2fr)" in styles_css
+    assert "m += 30" in app_js
+    assert "applyUiZoom" in app_js
+    assert "zoom-toast-badge" in index_html and "wake-anchor-pill" in index_html
+    emoji_re = __import__("re").compile(r"[\U0001F300-\U0001FAFF\u2600-\u26FF]")
+    assert not emoji_re.search(index_html)
+    assert not emoji_re.search(app_js)
+
 
 
 
