@@ -92,6 +92,8 @@ const state = {
   proactiveCollapsed: false,
   proactiveGapSplitMode: false,
   proactivePendingTomorrowTaskId: null,
+  proactivePollTimerId: null,
+  proactiveStatusNote: "",
   lastUserActivityAt: Date.now(),
 };
 
@@ -1746,12 +1748,19 @@ function renderTimeAnalytics(data) {
         const hPct = Math.max(1.04, (durMin / 1440) * 100);
         const shortCls = durMin <= 20 ? "is-short" : "";
         const catCls = `cat-${esc(blk.category || "work")}`;
+        const actualCls = blk.kind === "actual" ? "is-actual-blk" : "";
         const selCls = (state.rulerSelection?.blockIndices || []).includes(idx) ? "is-selected" : "";
+        const handlesHtml = blk.kind === "actual"
+          ? ""
+          : `<div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
+             <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>`;
+        const hint = blk.kind === "actual"
+          ? `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)})`
+          : `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)}) • Click chọn (Sửa/Chép/Cắt/Dán/Xóa), double-click sửa chữ, kéo viền co giãn (${stepMin}p)`;
         return `
-          <div class="ruler-block-hit ${catCls} ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(blk.title)} (${esc(blk.start_time)}–${esc(blk.end_time)} • ${esc(timeGroupLabel(blk.category))}) • Click chọn (Sửa/Chép/Cắt/Dán/Xóa), double-click sửa chữ, kéo viền co giãn (${stepMin}p)">
-            <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
+          <div class="ruler-block-hit ${catCls} ${actualCls} ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(hint)}">
+            ${handlesHtml}
             <span class="ruler-block-label">${esc(blk.start_time)} ${esc(blk.title)}</span>
-            <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>
           </div>`;
       })
       .join("");
@@ -2067,7 +2076,7 @@ function setupInteractiveRuler() {
     if (hitEl && !dragStartShift) {
       const idx = Number(hitEl.dataset.ridx);
       const blk = (state.lastRulerBlocks || [])[idx];
-      if (blk) {
+      if (blk && blk.kind !== "actual") {
         dragBlkIdx = idx;
         startMin = snapFromY(e.clientY, step);
         endMin = handleEl ? (handleEl.dataset.edge === "top" ? blk.start_min : blk.end_min) : startMin;
@@ -6029,14 +6038,26 @@ function renderProactiveCornerCard() {
 
   const flowBadge = cad.flow_mode === "deep_flow"
     ? `Flow ${cad.in_app_interval_minutes}p`
-    : cad.flow_mode === "nudge_back"
-      ? `Nhắc ${cad.in_app_interval_minutes}p`
-      : `${cad.in_app_interval_minutes || 10}p`;
+    : cad.flow_mode === "sleep_quiet"
+      ? `Nghỉ ${cad.in_app_interval_minutes}p`
+      : cad.flow_mode === "nudge_back"
+        ? `Nhắc ${cad.in_app_interval_minutes}p`
+        : `${cad.in_app_interval_minutes || 10}p`;
 
   if (!prompt || state.proactiveCollapsed) {
     card.classList.add("hidden");
     mini.classList.remove("hidden");
-    if (miniLbl) miniLbl.textContent = prompt ? "Thư ký đang hỏi..." : `Thư ký • ${flowBadge}`;
+    if (miniLbl) {
+      if (prompt) {
+        miniLbl.textContent = "Thư ký đang hỏi...";
+      } else if (state.proactiveStatusNote) {
+        miniLbl.textContent = state.proactiveStatusNote;
+      } else if (cad.next_prompt_hhmm && cad.last_category) {
+        miniLbl.textContent = `Đã ghi nhận ${timeGroupLabel(cad.last_category)} • Hỏi lại lúc ${cad.next_prompt_hhmm}`;
+      } else {
+        miniLbl.textContent = `Thư ký • ${flowBadge}`;
+      }
+    }
     return;
   }
 
@@ -6159,6 +6180,48 @@ window.toggleProactiveGapSplit = (flag) => {
   renderProactiveCornerCard();
 };
 
+function applyProactiveDayRefresh(res) {
+  if (res?.analytics) renderTimeAnalytics(res.analytics);
+  if (res?.performance && state.perfScope === "day") {
+    renderPeriodPerformance(res.performance);
+  }
+  if (res?.timeline) {
+    const tl = res.timeline;
+    state.scheduleById = {};
+    for (const b of tl.timeline || []) {
+      if (b.item_id) {
+        state.scheduleById[b.item_id] = {
+          ...b,
+          target_date: tl.date,
+          duration_minutes: Math.max(5, (b.end_min || 0) - (b.start_min || 0) || 60),
+        };
+      }
+    }
+    for (const u of tl.untimed_tasks || []) {
+      state.scheduleById[u.id] = { ...u, item_id: u.id };
+    }
+    state.lastUntimedItems = tl.untimed_tasks || [];
+    if (tl.next_action) renderNextAction(tl.next_action);
+    if (tl.conflicts) renderConflicts(tl.conflicts);
+    if (tl.overdue_pending) renderOverdueDrawer(tl.overdue_pending);
+    if (tl.timeline) renderTimeline(tl.timeline);
+    if (tl.untimed_tasks) renderUntimed(tl.untimed_tasks);
+  }
+  // Background sync for Week/Month summary + History cards (never blocks instant UI re-render)
+  loadPeriodPerformance(state.perfScope || "day");
+  if ((state.perfScope || "day") === "day") loadAnalyticsHistory();
+}
+
+function rescheduleProactivePoll() {
+  if (state.proactivePollTimerId) {
+    clearInterval(state.proactivePollTimerId);
+    state.proactivePollTimerId = null;
+  }
+  state.proactivePollTimerId = setInterval(() => {
+    if (!document.hidden) pollProactivePrompt(false);
+  }, 60000);
+}
+
 window.submitProactiveStatus = async (category) => {
   try {
     const res = await api("/api/proactive/respond", {
@@ -6166,22 +6229,24 @@ window.submitProactiveStatus = async (category) => {
       body: JSON.stringify({ category, channel: "in_app" }),
     });
     state.proactiveCadence = res.cadence || state.proactiveCadence;
+    state.lastUserActivityAt = Date.now();
     if (res.needs_split && res.conflict_gap) {
       state.proactivePrompt = { type: "idle_gap", ...res.conflict_gap };
       state.proactiveGapSplitMode = true;
     } else {
       state.proactivePrompt = null;
       state.proactiveGapSplitMode = false;
+      state.proactiveCollapsed = false;
+      state.proactiveStatusNote = res.status_message || `Đã ghi nhận ${timeGroupLabel(category)}`;
     }
     renderProactiveCornerCard();
-    if (res.analytics) renderTimeAnalytics(res.analytics);
-    await reloadCurrentScheduleScope();
+    applyProactiveDayRefresh(res);
+    rescheduleProactivePoll();
     const pushed = res.plan_conflict?.pushed_tasks || [];
     if (pushed.length) {
-      showBanner(`Ghi nhận Thực tế: ${timeGroupLabel(category)} • Tự đẩy ${pushed.length} việc chưa làm sang khung rảnh sau.`);
+      showBanner(`${res.status_message || timeGroupLabel(category)} • Tự đẩy ${pushed.length} việc chưa làm sang khung rảnh sau.`);
     } else {
-      const nxtM = res.cadence?.in_app_interval_minutes || 10;
-      showBanner(`Đã ghi nhận: ${timeGroupLabel(category)} (nhịp hỏi tiếp theo: ${nxtM}p).`);
+      showBanner(res.status_message || `Đã ghi nhận: ${timeGroupLabel(category)}`);
     }
   } catch (err) {
     showBanner(err.message, true);
@@ -6201,11 +6266,14 @@ window.submitProactiveGapWhole = async (category) => {
     });
     state.proactivePrompt = null;
     state.proactiveGapSplitMode = false;
+    state.proactiveCollapsed = false;
+    state.lastUserActivityAt = Date.now();
     state.proactiveCadence = res.cadence || state.proactiveCadence;
+    state.proactiveStatusNote = res.status_message || `Đã cập nhật ${p.start_time}–${p.end_time}`;
     renderProactiveCornerCard();
-    if (res.analytics) renderTimeAnalytics(res.analytics);
-    await reloadCurrentScheduleScope();
-    showBanner(`Đã cập nhật khoảng ${p.start_time}–${p.end_time} vào nhóm ${timeGroupLabel(category)}.`);
+    applyProactiveDayRefresh(res);
+    rescheduleProactivePoll();
+    showBanner(res.status_message || `Đã cập nhật khoảng ${p.start_time}–${p.end_time} vào nhóm ${timeGroupLabel(category)}.`);
   } catch (err) {
     showBanner(err.message, true);
   }
@@ -6230,11 +6298,14 @@ window.submitProactiveGapChunks = async () => {
     });
     state.proactivePrompt = null;
     state.proactiveGapSplitMode = false;
+    state.proactiveCollapsed = false;
+    state.lastUserActivityAt = Date.now();
     state.proactiveCadence = res.cadence || state.proactiveCadence;
+    state.proactiveStatusNote = res.status_message || `Đã lưu ${res.logged_count || segments.length} khung thực tế`;
     renderProactiveCornerCard();
-    if (res.analytics) renderTimeAnalytics(res.analytics);
-    await reloadCurrentScheduleScope();
-    showBanner(`Đã lưu đồng loạt ${res.logged_count || segments.length} khung thời gian thực tế!`);
+    applyProactiveDayRefresh(res);
+    rescheduleProactivePoll();
+    showBanner(res.status_message || `Đã lưu đồng loạt ${res.logged_count || segments.length} khung thời gian thực tế!`);
   } catch (err) {
     showBanner(err.message, true);
   }
@@ -6315,12 +6386,17 @@ window.submitProactiveMood = async (moodLabel) => {
 async function pollProactivePrompt(forceStatus = false) {
   try {
     const idleSec = Math.max(0, Math.floor((Date.now() - (state.lastUserActivityAt || Date.now())) / 1000));
-    const url = `/api/proactive/poll?idle_seconds=${idleSec}${forceStatus ? "&force_status=true" : ""}`;
+    const url = `/api/proactive/poll?client_idle_seconds=${idleSec}${forceStatus ? "&force_status=true" : ""}`;
     const res = await api(url);
     state.proactiveCadence = res.cadence || state.proactiveCadence;
-    if (res.prompt) {
+    if (res.should_prompt && res.prompt) {
       state.proactivePrompt = res.prompt;
       if (forceStatus) state.proactiveCollapsed = false;
+    } else {
+      state.proactivePrompt = null;
+      if (res.cadence?.next_prompt_hhmm && res.cadence?.last_category && !state.proactiveStatusNote) {
+        state.proactiveStatusNote = `Đã ghi nhận ${timeGroupLabel(res.cadence.last_category)} • Hỏi lại lúc ${res.cadence.next_prompt_hhmm}`;
+      }
     }
     renderProactiveCornerCard();
   } catch (_) {}
@@ -6337,11 +6413,7 @@ function setupProactiveAssistant() {
 
   document.getElementById("proactive-corner-mini")?.addEventListener("click", async () => {
     state.proactiveCollapsed = false;
-    if (!state.proactivePrompt) {
-      await pollProactivePrompt(true);
-    } else {
-      renderProactiveCornerCard();
-    }
+    await pollProactivePrompt(true);
   });
 
   const markActivity = () => {
@@ -6351,11 +6423,9 @@ function setupProactiveAssistant() {
     window.addEventListener(ev, markActivity, { passive: true });
   });
 
-  // Initial lightweight cadence fetch + periodic poll every 60s
+  // Single Source of Truth polling (1 clean timer only, never duplicates)
   setTimeout(() => pollProactivePrompt(false), 1800);
-  setInterval(() => {
-    if (!document.hidden) pollProactivePrompt(false);
-  }, 60000);
+  rescheduleProactivePoll();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

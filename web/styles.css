@@ -1339,6 +1339,23 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
 .ruler-actual-bar.is-conflict {
   box-shadow: 0 0 0 1.5px #f59e0b;
 }
+.ruler-block-hit.is-actual-blk {
+  cursor: default;
+  border-left-width: 3px;
+  border-style: solid;
+}
+.ruler-block-hit.is-actual-blk.cat-work {
+  border-left-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.25);
+}
+.ruler-block-hit.is-actual-blk.cat-free {
+  border-left-color: #34d399;
+  background: rgba(52, 211, 153, 0.25);
+}
+.ruler-block-hit.is-actual-blk.cat-sleep {
+  border-left-color: #a78bfa;
+  background: rgba(167, 139, 250, 0.25);
+}
 .ruler-block-hit:active {
   cursor: grabbing;
 }
@@ -2735,6 +2752,10 @@ body.density-comfortable .panel { padding: 16px 18px; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: min(360px, calc(100vw - 28px));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 6px 10px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.92);

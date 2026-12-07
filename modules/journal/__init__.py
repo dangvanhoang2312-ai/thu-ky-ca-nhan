@@ -854,6 +854,43 @@ class JournalService:
                 c_m = time_to_minutes(ck["checkin_time"])
                 _fill_range(c_m - dur, c_m, "work")
 
+        # Reflect Actual check-in/toast/idle_split blocks immediately onto 24h Donut slots & 24h ruler blocks
+        existing_task_spans = {
+            (int(rb["start_min"]), int(rb["end_min"]), str(rb.get("category") or ""))
+            for rb in ruler_blocks
+            if rb.get("kind") == "task"
+        }
+        for al in actual_log_rows:
+            al_s = int(al["start_min"])
+            al_e = int(al["end_min"])
+            al_cat = str(al.get("category") or "work")
+            if al_e <= al_s:
+                continue
+            _fill_range(al_s, al_e, _slot_cat(al_cat))
+            if al.get("source") in ("checkin", "toast", "idle_split"):
+                if (al_s, al_e, al_cat) not in existing_task_spans:
+                    cat_lbl = (
+                        "Ngủ / Cố định"
+                        if al_cat == "sleep"
+                        else "Rảnh / Sinh hoạt"
+                        if al_cat == "free"
+                        else "Học / Làm"
+                    )
+                    ruler_blocks.append(
+                        {
+                            "kind": "actual",
+                            "actual_id": al["id"],
+                            "title": f"Thực tế: {cat_lbl}",
+                            "start_time": al["start_time"],
+                            "end_time": al["end_time"],
+                            "start_min": al_s,
+                            "end_min": al_e,
+                            "category": al_cat,
+                            "is_actual": True,
+                            "plan_conflict": int(al.get("plan_conflict") or 0),
+                        }
+                    )
+
         # Real-time non-overlapping totals directly from the 1440-minute 24h ruler slots (always sums to 24.0h)
         sleep_minutes = sum(1 for x in slots if x == "hygiene")
         slot_work_minutes = sum(1 for x in slots if x == "work")

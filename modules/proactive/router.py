@@ -70,9 +70,14 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
     @router.get("/poll")
     def poll_prompt(
         idle_seconds: float | None = Query(default=None, ge=0),
+        client_idle_seconds: float | None = Query(default=None, ge=0),
         force_status: bool = Query(default=False),
     ) -> dict[str, Any]:
-        return service.poll_next_prompt(idle_seconds=idle_seconds, force_status=force_status)
+        return service.poll_next_prompt(
+            idle_seconds=idle_seconds,
+            client_idle_seconds=client_idle_seconds,
+            force_status=force_status,
+        )
 
     @router.post("/respond")
     def respond_status(payload: StatusResponsePayload) -> dict[str, Any]:

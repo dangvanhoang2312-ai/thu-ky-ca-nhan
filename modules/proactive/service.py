@@ -120,6 +120,23 @@ def _build_15m_chunks(start_min: int, end_min: int, default_category: str = "fre
     return chunks
 
 
+def _parse_iso_dt(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    try:
+        return datetime.fromisoformat(str(val))
+    except Exception:
+        return None
+
+
+def _snap_15_floor(m: int) -> int:
+    return max(0, min(1425, (int(m) // 15) * 15))
+
+
+def _snap_15_ceil(m: int, min_val: int = 15) -> int:
+    return max(min_val, min(1440, ((int(m) + 14) // 15) * 15))
+
+
 class ProactiveService:
     """Orchestrates dynamic Flow check-ins, idle gap recovery, Plan vs Actual sync, task prompts & self Q&A."""
 
@@ -153,23 +170,25 @@ class ProactiveService:
     def _save_state(self, st: dict[str, Any]) -> None:
         self.ctx.db.set_setting(self.STATE_KEY, json.dumps(st, ensure_ascii=False))
 
-    # ==================== 1. DYNAMIC FLOW CADENCE ====================
-    def compute_cadence(self, now_dt: datetime | None = None) -> dict[str, Any]:
-        """Compute current dynamic in-app & Windows Toast intervals based on Flow state."""
+    def _compute_intervals_for_category(self, category: str) -> tuple[float, float, str, float]:
+        """Return (raw_in_app_minutes, toast_minutes, flow_mode, frequency_factor) for a category."""
         prefs = self._get_prefs()
-        st = self._load_state()
         base = max(1.0, float(prefs.get("base_interval_minutes", 10)))
         toast_mult = max(1.0, float(prefs.get("toast_multiplier", 2.0)))
         work_mult = max(1.0, float(prefs.get("work_flow_multiplier", 2.0)))
         free_mult = max(1.0, float(prefs.get("free_nudge_multiplier", 1.2)))
-        last_cat = str(st.get("last_category") or "")
+        cat = (category or "").strip().lower()
 
-        if last_cat == "work":
-            raw_in_app = base * work_mult  # Frequency halved (0.5x -> interval 2x) to preserve Flow
+        if cat == "work":
+            raw_in_app = base * work_mult  # Halve frequency (2x interval) to protect Flow
             flow_mode = "deep_flow"
             freq_factor = round(1.0 / work_mult, 2)
-        elif last_cat == "free":
-            raw_in_app = base / free_mult  # Frequency 1.2x higher to gently nudge back
+        elif cat == "sleep":
+            raw_in_app = base * work_mult  # Halve frequency (2x interval) during Sleep/Fixed
+            flow_mode = "sleep_quiet"
+            freq_factor = round(1.0 / work_mult, 2)
+        elif cat == "free":
+            raw_in_app = base / free_mult  # 1.2x higher frequency to gently nudge back
             flow_mode = "nudge_back"
             freq_factor = round(free_mult, 2)
         else:
@@ -177,8 +196,33 @@ class ProactiveService:
             flow_mode = "baseline"
             freq_factor = 1.0
 
+        return raw_in_app, raw_in_app * toast_mult, flow_mode, freq_factor
+
+    def _schedule_next_prompts(self, st: dict[str, Any], category: str, now: datetime) -> dict[str, Any]:
+        """Persist Single Source of Truth next prompt timestamps into SQLite runtime state."""
+        raw_in_app, raw_toast, _mode, _factor = self._compute_intervals_for_category(category)
+        next_inapp_dt = now + timedelta(minutes=raw_in_app)
+        next_toast_dt = now + timedelta(minutes=raw_toast)
+        st["last_checkin_at"] = now.isoformat(timespec="seconds")
+        st["last_activity_at"] = now.isoformat(timespec="seconds")
+        st["next_inapp_prompt_at"] = next_inapp_dt.isoformat(timespec="seconds")
+        st["next_toast_prompt_at"] = next_toast_dt.isoformat(timespec="seconds")
+        return st
+
+    # ==================== 1. DYNAMIC FLOW CADENCE ====================
+    def compute_cadence(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        """Compute current dynamic in-app & Windows Toast intervals + persisted next prompt timestamps."""
+        prefs = self._get_prefs()
+        st = self._load_state()
+        base = max(1.0, float(prefs.get("base_interval_minutes", 10)))
+        last_cat = str(st.get("last_category") or "")
+        raw_in_app, raw_toast, flow_mode, freq_factor = self._compute_intervals_for_category(last_cat)
+
         in_app = round(raw_in_app, 2)
-        toast_interval = round(raw_in_app * toast_mult, 2)  # Windows Toast always half frequency (2x interval) of in-app
+        toast_interval = round(raw_toast, 2)
+        next_inapp_iso = st.get("next_inapp_prompt_at")
+        next_toast_iso = st.get("next_toast_prompt_at")
+        next_inapp_dt = _parse_iso_dt(next_inapp_iso)
         return {
             "enabled": bool(prefs.get("enabled", True)),
             "base_interval_minutes": base,
@@ -188,6 +232,10 @@ class ProactiveService:
             "flow_mode": flow_mode,
             "frequency_factor": freq_factor,
             "idle_threshold_minutes": int(prefs.get("idle_threshold_minutes", 5)),
+            "last_checkin_at": st.get("last_checkin_at"),
+            "next_inapp_prompt_at": next_inapp_iso,
+            "next_toast_prompt_at": next_toast_iso,
+            "next_prompt_hhmm": next_inapp_dt.strftime("%H:%M") if next_inapp_dt else None,
         }
 
     # ==================== 2. HEARTBEAT & IDLE / ABSENCE DETECTION ====================
@@ -195,29 +243,52 @@ class ProactiveService:
         self,
         now_dt: datetime | None = None,
         idle_seconds: float | None = None,
+        client_idle_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Update active/idle state. Pauses hour tracking while idle; opens gap prompt upon return."""
+        """Single Source of Truth active/idle detector. Never regenerates an already-resolved gap."""
         now = now_dt or datetime.now()
         today_str = now.strftime("%Y-%m-%d")
         now_min = now.hour * 60 + now.minute
         prefs = self._get_prefs()
         idle_thresh_sec = int(prefs.get("idle_threshold_minutes", 5)) * 60
-        eff_idle = float(idle_seconds) if idle_seconds is not None else get_windows_idle_seconds()
+
+        if idle_seconds is not None:
+            eff_idle = float(idle_seconds)
+        elif client_idle_seconds is not None:
+            os_idle = get_windows_idle_seconds()
+            # If Windows OS reports recent keyboard/mouse input (user working in another app), PC is active!
+            eff_idle = min(float(client_idle_seconds), os_idle) if sys.platform == "win32" else float(client_idle_seconds)
+        else:
+            eff_idle = get_windows_idle_seconds()
 
         st = self._load_state()
         if st.get("active_date") != today_str:
             st["active_date"] = today_str
             st["paused_for_idle"] = False
             st["idle_started_min"] = None
+            st["idle_started_at"] = None
             st["pending_gap"] = None
+            st["resolved_gap_until"] = None
+            st["resolved_gap_ids"] = []
             st["last_active_min"] = now_min
+            st["last_activity_at"] = now.isoformat(timespec="seconds")
 
         if eff_idle >= idle_thresh_sec:
             if not st.get("paused_for_idle"):
                 st["paused_for_idle"] = True
-                approx_start = max(0, now_min - int(eff_idle // 60))
+                approx_start_dt = now - timedelta(seconds=eff_idle)
+                approx_start_min = max(0, now_min - int(eff_idle // 60))
                 prev_active = st.get("last_active_min")
-                st["idle_started_min"] = min(prev_active, approx_start) if prev_active is not None else approx_start
+                gap_start_min = min(prev_active, approx_start_min) if prev_active is not None else approx_start_min
+                # Never extend a new idle window backward into an already-resolved gap or prior check-in
+                res_until = _parse_iso_dt(st.get("resolved_gap_until")) or _parse_iso_dt(st.get("last_checkin_at"))
+                if res_until and res_until.strftime("%Y-%m-%d") == today_str and res_until <= now:
+                    res_min = res_until.hour * 60 + res_until.minute
+                    gap_start_min = max(gap_start_min, res_min)
+                    if approx_start_dt < res_until:
+                        approx_start_dt = res_until
+                st["idle_started_min"] = gap_start_min
+                st["idle_started_at"] = approx_start_dt.isoformat(timespec="seconds")
             self._save_state(st)
             return {
                 "is_idle": True,
@@ -226,30 +297,48 @@ class ProactiveService:
                 "idle_started_time": minutes_to_time(int(st.get("idle_started_min") or now_min)),
             }
 
-        # User is active! Check if returning from an idle pause or an ignored ping
-        returned_gap = None
+        # User is active! Check if returning from an idle pause (respecting resolved_gap_until & resolved_gap_ids)
+        resolved_until_dt = _parse_iso_dt(st.get("resolved_gap_until"))
+        resolved_ids = set(st.get("resolved_gap_ids") or [])
         if st.get("paused_for_idle") and st.get("idle_started_min") is not None:
             gap_s = int(st["idle_started_min"])
-            gap_e = max(gap_s + 15, now_min)
+            same_day_res = bool(resolved_until_dt and resolved_until_dt.strftime("%Y-%m-%d") == today_str and resolved_until_dt <= now)
+            if same_day_res and resolved_until_dt is not None:
+                gap_s = max(gap_s, resolved_until_dt.hour * 60 + resolved_until_dt.minute)
+            gap_e = min(1440, max(gap_s + 15, now_min))
             st["paused_for_idle"] = False
             st["idle_started_min"] = None
-            returned_gap = {
-                "date": today_str,
-                "start_min": gap_s,
-                "end_min": min(1440, gap_e),
-                "start_time": minutes_to_time(gap_s),
-                "end_time": "24:00" if gap_e >= 1440 else minutes_to_time(gap_e),
-                "reason": "idle_return",
-                "message": (
-                    f"Nãy giờ anh làm gì mà không trả lời em? "
-                    f"Từ {minutes_to_time(gap_s)}–{'24:00' if gap_e >= 1440 else minutes_to_time(gap_e)} "
-                    f"anh vắng mặt, tính vào nhóm nào?"
-                ),
-                "suggested_chunks": _build_15m_chunks(gap_s, min(1440, gap_e)),
-            }
-            st["pending_gap"] = returned_gap
+            st["idle_started_at"] = None
+
+            gap_id = f"idle:{today_str}:{gap_s}:{gap_e}"
+            already_covered = bool(same_day_res and resolved_until_dt is not None and (gap_e <= (resolved_until_dt.hour * 60 + resolved_until_dt.minute)))
+            if not already_covered and gap_id not in resolved_ids and gap_e > gap_s:
+                returned_gap = {
+                    "gap_id": gap_id,
+                    "date": today_str,
+                    "start_min": gap_s,
+                    "end_min": gap_e,
+                    "start_time": minutes_to_time(gap_s),
+                    "end_time": "24:00" if gap_e >= 1440 else minutes_to_time(gap_e),
+                    "reason": "idle_return",
+                    "message": (
+                        f"Nãy giờ anh làm gì mà không trả lời em? "
+                        f"Từ {minutes_to_time(gap_s)}–{'24:00' if gap_e >= 1440 else minutes_to_time(gap_e)} "
+                        f"anh vắng mặt, tính vào nhóm nào?"
+                    ),
+                    "suggested_chunks": _build_15m_chunks(gap_s, gap_e),
+                }
+                st["pending_gap"] = returned_gap
+
+        # Guard: if an existing pending_gap was already resolved by ID or time, clear it defensively
+        cur_gap = st.get("pending_gap")
+        if cur_gap:
+            cg_id = cur_gap.get("gap_id")
+            if cg_id and cg_id in resolved_ids:
+                st["pending_gap"] = None
 
         st["last_active_min"] = now_min
+        st["last_activity_at"] = now.isoformat(timespec="seconds")
         self._save_state(st)
         return {
             "is_idle": False,
@@ -275,8 +364,10 @@ class ProactiveService:
         e_min = min(1440, max(s_min + 15, e_min))
         s_str = minutes_to_time(s_min)
         e_str = "24:00" if e_min >= 1440 else minutes_to_time(e_min)
+        gap_id = f"ignored:{today_str}:{s_min}:{e_min}"
 
         gap = {
+            "gap_id": gap_id,
             "date": today_str,
             "start_min": s_min,
             "end_min": e_min,
@@ -289,6 +380,7 @@ class ProactiveService:
         st["active_date"] = today_str
         st["paused_for_idle"] = True
         st["idle_started_min"] = s_min
+        st["idle_started_at"] = now.isoformat(timespec="seconds")
         st["pending_gap"] = gap
         self._save_state(st)
 
@@ -303,6 +395,64 @@ class ProactiveService:
         return {"ok": True, "paused": True, "pending_gap": gap}
 
     # ==================== 3. ACTUAL TIME LOGGING & PLAN VS ACTUAL CONFLICT ====================
+    def _upsert_or_merge_actual_log(
+        self,
+        log_date: str,
+        start_min: int,
+        end_min: int,
+        category: str,
+        source: str = "checkin",
+        task_id: int | None = None,
+        plan_conflict: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Insert an Actual 15m block or seamlessly merge with an adjacent/overlapping same-category block."""
+        s_m = max(0, min(1425, int(start_min)))
+        e_m = max(s_m + 15, min(1440, int(end_min)))
+        s_str = minutes_to_time(s_m)
+        e_str = "24:00" if e_m >= 1440 else minutes_to_time(e_m)
+        now = utc_now_iso()
+
+        with self.ctx.db.session() as conn:
+            # Find any existing same-category checkin/toast/idle_split block that touches or overlaps [s_m, e_m]
+            adj = conn.execute(
+                """
+                SELECT * FROM actual_time_logs
+                WHERE log_date = ? AND category = ? AND source IN ('checkin', 'toast', 'idle_split')
+                  AND start_min <= ? AND end_min >= ?
+                ORDER BY start_min ASC LIMIT 1
+                """,
+                (log_date, category, e_m, s_m),
+            ).fetchone()
+            if adj is not None and source in ("checkin", "toast"):
+                ns = min(int(adj["start_min"]), s_m)
+                ne = max(int(adj["end_min"]), e_m)
+                ns_str = minutes_to_time(ns)
+                ne_str = "24:00" if ne >= 1440 else minutes_to_time(ne)
+                conn.execute(
+                    """
+                    UPDATE actual_time_logs
+                    SET start_time = ?, end_time = ?, start_min = ?, end_min = ?,
+                        plan_conflict = MAX(plan_conflict, ?), note = ?
+                    WHERE id = ?
+                    """,
+                    (ns_str, ne_str, ns, ne, int(plan_conflict), (note or adj["note"])[:240], adj["id"]),
+                )
+                row = conn.execute("SELECT * FROM actual_time_logs WHERE id = ?", (adj["id"],)).fetchone()
+                return dict(row)
+
+            cur = conn.execute(
+                """
+                INSERT INTO actual_time_logs(
+                    log_date, start_time, end_time, start_min, end_min,
+                    category, source, task_id, plan_conflict, note, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (log_date, s_str, e_str, s_m, e_m, category, source, task_id, plan_conflict, note.strip()[:240], now),
+            )
+            row = conn.execute("SELECT * FROM actual_time_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
     def _insert_actual_log(
         self,
         log_date: str,
@@ -495,7 +645,12 @@ class ProactiveService:
         ping_id: int | None = None,
         note: str = "",
     ) -> dict[str, Any]:
-        """Handle a status answer (sleep/work/free) from either bottom-left card or Windows Toast callback."""
+        """Handle a status answer (sleep/work/free):
+        1) Immediately log/merge 15-min Actual block on 00:00-24:00 ruler (first click logs current 15m slot;
+           subsequent same-category clicks seamlessly extend/merge from last_checkin_at to now)
+        2) Resolve any pending gap cleanly so it NEVER repeats
+        3) Persist hard next_inapp_prompt_at & next_toast_prompt_at timestamps in SQLite
+        4) Return full refreshed day analytics, timeline, and period performance for instant UI re-render."""
         cat = (category or "").strip().lower()
         if cat not in ("sleep", "work", "free"):
             raise ValueError("Nhóm phải là 'sleep', 'work' hoặc 'free'.")
@@ -531,79 +686,83 @@ class ProactiveService:
         confirmed_log = None
         conflict_split_gap = None
         plan_conflict_res: dict[str, Any] = {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+        src = "toast" if channel == "toast" else "checkin"
 
-        # Consecutive same-state confirmation -> log exact interval [prev_min, now_min] into Actual!
+        slot_s = _snap_15_floor(now_min)
+        slot_e = min(1440, slot_s + 15)
+
         if (
             not was_paused
             and prev_date == today_str
             and prev_min is not None
             and now_min > int(prev_min)
+            and prev_cat == cat
         ):
-            p_min = int(prev_min)
-            if prev_cat == cat:
-                confirmed_log = self._insert_actual_log(
-                    log_date=today_str,
-                    start_min=p_min,
-                    end_min=now_min,
-                    category=cat,
-                    source="toast" if channel == "toast" else "checkin",
-                    note=note or f"Xác nhận liên tiếp ({minutes_to_time(p_min)}–{hhmm})",
-                )
-                if cat in ("free", "sleep"):
-                    plan_conflict_res = self.handle_plan_vs_actual_conflict(
-                        target_date=today_str,
-                        actual_start_min=p_min,
-                        actual_end_min=now_min,
-                        actual_category=cat,
-                        now_dt=now,
-                    )
-            elif now_min - p_min >= 15:
-                # Conflicting consecutive answers -> offer multi-chunk split option
-                conflict_split_gap = {
-                    "date": today_str,
-                    "start_min": p_min,
-                    "end_min": now_min,
-                    "start_time": minutes_to_time(p_min),
-                    "end_time": hhmm,
-                    "prev_category": prev_cat,
-                    "new_category": cat,
-                    "reason": "state_conflict",
-                    "message": (
-                        f"Lúc {minutes_to_time(p_min)} là {_cat_vi(prev_cat)} còn lúc {hhmm} là {_cat_vi(cat)}. "
-                        f"Anh muốn chia khoảng {minutes_to_time(p_min)}–{hhmm} thành các khung 15p để ghi nhận chuẩn không?"
-                    ),
-                    "suggested_chunks": _build_15m_chunks(p_min, now_min, default_category=cat),
-                }
-        elif cat in ("free", "sleep"):
-            # Even on first ping, check if user is playing right in the middle of a planned work slot!
-            chk_end = min(1440, now_min + 15)
+            # Consecutive same-category answer -> extend/merge seamlessly from last_checkin_at to now (15m step)
+            p_min = _snap_15_floor(int(prev_min))
+            end_m = _snap_15_ceil(now_min, min_val=p_min + 15)
+            confirmed_log = self._upsert_or_merge_actual_log(
+                log_date=today_str,
+                start_min=p_min,
+                end_min=end_m,
+                category=cat,
+                source=src,
+                note=note or f"Thực tế: {_cat_vi(cat)} ({minutes_to_time(p_min)}–{'24:00' if end_m >= 1440 else minutes_to_time(end_m)})",
+            )
+            block_s, block_e = int(confirmed_log["start_min"]), int(confirmed_log["end_min"])
+        else:
+            # First answer in session OR category switched -> immediately record current 15-min Actual block!
+            confirmed_log = self._upsert_or_merge_actual_log(
+                log_date=today_str,
+                start_min=slot_s,
+                end_min=slot_e,
+                category=cat,
+                source=src,
+                note=note or f"Thực tế: {_cat_vi(cat)} ({minutes_to_time(slot_s)}–{'24:00' if slot_e >= 1440 else minutes_to_time(slot_e)})",
+            )
+            block_s, block_e = int(confirmed_log["start_min"]), int(confirmed_log["end_min"])
+
+        # Plan vs. Actual conflict check (auto-push conflicting unfinished planned work tasks later today)
+        if cat in ("free", "sleep"):
             plan_conflict_res = self.handle_plan_vs_actual_conflict(
                 target_date=today_str,
-                actual_start_min=now_min,
-                actual_end_min=chk_end,
+                actual_start_min=block_s,
+                actual_end_min=block_e,
                 actual_category=cat,
                 now_dt=now,
             )
 
-        # Update runtime state & dynamic cadence
+        # Resolve any active pending gap cleanly & lock out re-asking for this period
+        resolved_ids = list(st.get("resolved_gap_ids") or [])
+        if st.get("pending_gap") and st["pending_gap"].get("gap_id"):
+            gid = st["pending_gap"]["gap_id"]
+            if gid not in resolved_ids:
+                resolved_ids.append(gid)
+        st["resolved_gap_ids"] = resolved_ids[-30:]
+        st["resolved_gap_until"] = now.isoformat(timespec="seconds")
+        st["pending_gap"] = None
+        st["paused_for_idle"] = False
+        st["idle_started_min"] = None
+        st["idle_started_at"] = None
+
+        # Update Single Source of Truth runtime state & hard next_prompt timestamps
         st["active_date"] = today_str
         st["last_answered_date"] = today_str
         st["last_answered_min"] = now_min
         st["last_category"] = cat
         st["last_active_min"] = now_min
-        st["paused_for_idle"] = False
-        st["idle_started_min"] = None
-        if not conflict_split_gap:
-            st["pending_gap"] = None
-        else:
-            st["pending_gap"] = conflict_split_gap
         st["pings_since_mood"] = int(st.get("pings_since_mood") or 0) + 1
+        self._schedule_next_prompts(st, cat, now)
         self._save_state(st)
 
         cadence = self.compute_cadence(now_dt=now)
         journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
         analytics = journal_svc.compute_daily_time_analytics(today_str, now_dt=now) if journal_svc else None
+        performance = journal_svc.compute_period_performance(scope="day", target_date=today_str, now_dt=now) if journal_svc else None
+        timeline = scheduler_svc.build_daily_timeline(target_date_str=today_str, now_dt=now) if scheduler_svc else None
 
+        next_hhmm = cadence.get("next_prompt_hhmm") or ""
         return {
             "ok": True,
             "category": cat,
@@ -613,7 +772,12 @@ class ProactiveService:
             "conflict_gap": conflict_split_gap,
             "plan_conflict": plan_conflict_res,
             "cadence": cadence,
+            "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
+            "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
+            "status_message": f"Đã ghi nhận {_cat_vi(cat)} • Hỏi lại lúc {next_hhmm}" if next_hhmm else f"Đã ghi nhận {_cat_vi(cat)}",
             "analytics": analytics,
+            "performance": performance,
+            "timeline": timeline,
         }
 
     def resolve_gap_segments(
@@ -622,7 +786,8 @@ class ProactiveService:
         target_date: str | None = None,
         now_dt: datetime | None = None,
     ) -> dict[str, Any]:
-        """Batch-assign an idle/absent or conflicting gap (1 or many 15-min chunks at once)."""
+        """Batch-assign an idle/absent or conflicting gap (1 or many 15-min chunks at once),
+        permanently marking the gap resolved and setting hard next_inapp_prompt_at."""
         now = now_dt or datetime.now()
         resolved_date = target_date or now.strftime("%Y-%m-%d")
         logged: list[dict[str, Any]] = []
@@ -638,13 +803,13 @@ class ProactiveService:
             e_min = time_to_minutes(str(seg.get("end_time") or "09:15"))
             if e_min <= s_min:
                 continue
-            row = self._insert_actual_log(
+            row = self._upsert_or_merge_actual_log(
                 log_date=resolved_date,
                 start_min=s_min,
                 end_min=e_min,
                 category=cat,
                 source="idle_split",
-                note=str(seg.get("note") or "Phân bổ lại khoảng vắng mặt / xung đột"),
+                note=str(seg.get("note") or f"Thực tế (bổ sung): {_cat_vi(cat)}"),
             )
             logged.append(row)
             last_cat = cat
@@ -660,24 +825,45 @@ class ProactiveService:
                 all_pushed.extend(c_res.get("pushed_tasks") or [])
 
         st = self._load_state()
+        resolved_ids = list(st.get("resolved_gap_ids") or [])
+        if st.get("pending_gap") and st["pending_gap"].get("gap_id"):
+            gid = st["pending_gap"]["gap_id"]
+            if gid not in resolved_ids:
+                resolved_ids.append(gid)
+        st["resolved_gap_ids"] = resolved_ids[-30:]
+        st["resolved_gap_until"] = now.isoformat(timespec="seconds")
         st["paused_for_idle"] = False
         st["idle_started_min"] = None
+        st["idle_started_at"] = None
         st["pending_gap"] = None
-        if last_cat:
-            st["last_category"] = last_cat
-            st["last_answered_date"] = resolved_date
-            st["last_answered_min"] = last_end_min if last_end_min is not None else (now.hour * 60 + now.minute)
+        st["active_date"] = resolved_date
+        st["last_active_min"] = now.hour * 60 + now.minute
+        eff_cat = last_cat or str(st.get("last_category") or "work")
+        st["last_category"] = eff_cat
+        st["last_answered_date"] = resolved_date
+        st["last_answered_min"] = last_end_min if last_end_min is not None else (now.hour * 60 + now.minute)
+        self._schedule_next_prompts(st, eff_cat, now)
         self._save_state(st)
 
+        cadence = self.compute_cadence(now_dt=now)
         journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
         analytics = journal_svc.compute_daily_time_analytics(resolved_date, now_dt=now) if journal_svc else None
+        performance = journal_svc.compute_period_performance(scope="day", target_date=resolved_date, now_dt=now) if journal_svc else None
+        timeline = scheduler_svc.build_daily_timeline(target_date_str=resolved_date, now_dt=now) if scheduler_svc else None
+        next_hhmm = cadence.get("next_prompt_hhmm") or ""
         return {
             "ok": True,
             "logged_count": len(logged),
             "logged_segments": logged,
             "pushed_tasks": all_pushed,
-            "cadence": self.compute_cadence(now_dt=now),
+            "cadence": cadence,
+            "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
+            "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
+            "status_message": f"Đã cập nhật Thực tế • Hỏi lại lúc {next_hhmm}" if next_hhmm else "Đã cập nhật Thực tế",
             "analytics": analytics,
+            "performance": performance,
+            "timeline": timeline,
         }
 
     # ==================== 4. PROACTIVE TASK VERIFICATION (3 CHOICES) ====================
@@ -946,31 +1132,47 @@ class ProactiveService:
         self,
         now_dt: datetime | None = None,
         idle_seconds: float | None = None,
+        client_idle_seconds: float | None = None,
         force_status: bool = False,
     ) -> dict[str, Any]:
-        """Return the active bottom-left assistant prompt (if computer is active and prompt is due)."""
+        """Return the active bottom-left assistant prompt strictly respecting Single Source of Truth cooldowns."""
         now = now_dt or datetime.now()
         today_str = now.strftime("%Y-%m-%d")
         now_min = now.hour * 60 + now.minute
-        hb = self.heartbeat(now_dt=now, idle_seconds=idle_seconds)
+        hb = self.heartbeat(now_dt=now, idle_seconds=idle_seconds, client_idle_seconds=client_idle_seconds)
         cadence = self.compute_cadence(now_dt=now)
 
-        if hb.get("is_idle") or not cadence.get("enabled"):
-            return {"active": False, "is_idle": bool(hb.get("is_idle")), "cadence": cadence, "prompt": None}
+        base_resp = {
+            "active": not bool(hb.get("is_idle")) and bool(cadence.get("enabled")),
+            "is_idle": bool(hb.get("is_idle")),
+            "should_prompt": False,
+            "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
+            "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
+            "next_prompt_hhmm": cadence.get("next_prompt_hhmm"),
+            "cadence": cadence,
+            "prompt": None,
+        }
 
-        # Priority 1: Pending Idle / Conflict Gap Recovery
+        if hb.get("is_idle") or not cadence.get("enabled"):
+            return base_resp
+
+        # Priority 1: Genuinely unresolved Idle / Absence Gap Recovery
         if hb.get("pending_gap"):
             return {
-                "active": True,
-                "is_idle": False,
-                "cadence": cadence,
+                **base_resp,
+                "should_prompt": True,
                 "prompt": {"type": "idle_gap", **hb["pending_gap"]},
             }
 
+        # HARD COOLDOWN GATE: before next_inapp_prompt_at, strictly FORBID popping up another prompt unless forced!
+        st = self._load_state()
+        next_inapp_dt = _parse_iso_dt(st.get("next_inapp_prompt_at"))
+        if not force_status and next_inapp_dt is not None and now < next_inapp_dt:
+            return base_resp
+
         # Priority 2: Summary Reminder (Evening >=21:00 or Morning next day, max 2x each)
         sum_rem = self.check_summary_reminder(now_dt=now, consume=False)
-        if sum_rem:
-            st = self._load_state()
+        if sum_rem and not force_status:
             last_rem_min = st.get("last_summary_rem_min")
             if last_rem_min is None or abs(now_min - int(last_rem_min)) >= 30:
                 sum_rem = self.check_summary_reminder(now_dt=now, consume=True)
@@ -978,22 +1180,20 @@ class ProactiveService:
                     st = self._load_state()
                     st["last_summary_rem_min"] = now_min
                     self._save_state(st)
-                    return {"active": True, "is_idle": False, "cadence": cadence, "prompt": sum_rem}
+                    return {**base_resp, "should_prompt": True, "prompt": sum_rem}
 
         # Priority 3: Due / Past-end pending task verification ("Công việc '...' anh đã làm chưa?")
         scheduler_svc = self.ctx.get_service("scheduler")
-        st = self._load_state()
         asked_map = dict(st.get("asked_tasks") or {})
-        if scheduler_svc:
+        if scheduler_svc and not force_status:
             pending = scheduler_svc.list_items(target_date=today_str, include_done=False)
             for it in pending:
                 if str(it["id"]) in asked_map:
                     continue
                 if it.get("end_time") and time_to_minutes(it["end_time"]) <= now_min:
                     return {
-                        "active": True,
-                        "is_idle": False,
-                        "cadence": cadence,
+                        **base_resp,
+                        "should_prompt": True,
                         "prompt": {
                             "type": "task_check",
                             "task_id": it["id"],
@@ -1008,28 +1208,22 @@ class ProactiveService:
         # Priority 4: Periodic brief Mood / Emotion check-in
         prefs = self._get_prefs()
         mood_every = int(prefs.get("mood_every_n_pings", 4))
-        if int(st.get("pings_since_mood") or 0) >= mood_every:
+        if not force_status and int(st.get("pings_since_mood") or 0) >= mood_every:
             return {
-                "active": True,
-                "is_idle": False,
-                "cadence": cadence,
+                **base_resp,
+                "should_prompt": True,
                 "prompt": {
                     "type": "mood_check",
                     "message": "Lúc này trạng thái và cảm xúc của anh thế nào?",
                 },
             }
 
-        # Priority 5: Dynamic Flow Status Ping (when interval elapsed or forced)
-        last_min = st.get("last_answered_min")
-        last_date = st.get("last_answered_date")
-        due_status = force_status or (last_date != today_str) or (last_min is None) or (
-            (now_min - int(last_min)) >= cadence["in_app_interval_minutes"]
-        )
+        # Priority 5: Dynamic Flow Status Ping (when next_inapp_prompt_at elapsed, first prompt today, or forced)
+        due_status = force_status or (next_inapp_dt is None) or (now >= next_inapp_dt)
         if due_status:
             return {
-                "active": True,
-                "is_idle": False,
-                "cadence": cadence,
+                **base_resp,
+                "should_prompt": True,
                 "prompt": {
                     "type": "status_check",
                     "message": "Hiện tại anh đang làm gì?",
@@ -1038,7 +1232,7 @@ class ProactiveService:
                 },
             }
 
-        return {"active": True, "is_idle": False, "cadence": cadence, "prompt": None}
+        return base_resp
 
     def dispatch_windows_toast_checkin(
         self,
@@ -1046,7 +1240,7 @@ class ProactiveService:
         force: bool = False,
         idle_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Send a 3-button Windows Toast check-in at half the in-app frequency (only when PC is active)."""
+        """Send a 3-button Windows Toast check-in strictly honoring next_toast_prompt_at (2x in-app interval)."""
         now = now_dt or datetime.now()
         today_str = now.strftime("%Y-%m-%d")
         now_min = now.hour * 60 + now.minute
@@ -1057,11 +1251,14 @@ class ProactiveService:
             return {"sent": False, "reason": "idle", "cadence": cadence}
 
         st = self._load_state()
-        last_toast_date = st.get("last_toast_date")
-        last_toast_min = st.get("last_toast_min")
-        if not force and last_toast_date == today_str and last_toast_min is not None:
-            if (now_min - int(last_toast_min)) < cadence["toast_interval_minutes"]:
-                return {"sent": False, "reason": "interval_not_elapsed", "cadence": cadence}
+        next_toast_dt = _parse_iso_dt(st.get("next_toast_prompt_at"))
+        if not force and next_toast_dt is not None and now < next_toast_dt:
+            return {
+                "sent": False,
+                "reason": "cooldown_active",
+                "next_toast_prompt_at": st.get("next_toast_prompt_at"),
+                "cadence": cadence,
+            }
 
         with self.ctx.db.session() as conn:
             cur = conn.execute(
@@ -1094,13 +1291,14 @@ class ProactiveService:
 
         st["last_toast_date"] = today_str
         st["last_toast_min"] = now_min
+        st["next_toast_prompt_at"] = (now + timedelta(minutes=cadence["toast_interval_minutes"])).isoformat(timespec="seconds")
         self._save_state(st)
         return {
             "sent": True,
             "os_toast_dispatched": os_sent,
             "ping_id": ping_id,
             "payload": payload,
-            "cadence": cadence,
+            "cadence": self.compute_cadence(now_dt=now),
         }
 
     # ==================== 8. SELF-REFLECTION PERSONAL Q&A (GROUNDED IN SQLITE) ====================

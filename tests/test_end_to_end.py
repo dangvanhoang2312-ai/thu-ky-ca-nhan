@@ -2607,3 +2607,107 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     assert "submitProactiveTaskCheck" in app_js and "submitProactiveGapChunks" in app_js
 
 
+def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    from datetime import date as _date, datetime as _dt
+
+    today_d = _date.today()
+    today_iso = today_d.isoformat()
+    proactive = ctx.get_service("proactive")
+    assert proactive is not None
+
+    client.patch(
+        "/api/preferences",
+        json={"proactive": {"base_interval_minutes": 10, "idle_threshold_minutes": 5}},
+    )
+
+    # 1. Bug 1 Regression: Idle gap resolved -> polling at +1m, +2m, +5m (including simulated high client_idle_seconds while OS active) MUST NOT repeat "Nãy giờ anh làm gì..."
+    proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 0), idle_seconds=600)
+    ret = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 30), idle_seconds=1)
+    assert ret["pending_gap"] is not None
+    assert "Nãy giờ anh làm gì mà không trả lời em?" in ret["pending_gap"]["message"]
+
+    resolved = proactive.resolve_gap_segments(
+        segments=[
+            {"start_time": "10:00", "end_time": "10:15", "category": "work"},
+            {"start_time": "10:15", "end_time": "10:30", "category": "free"},
+        ],
+        target_date=today_iso,
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 30),
+    )
+    assert resolved["ok"] is True and resolved["logged_count"] == 2
+
+    # Poll at +1m, +2m, +5m -> NEVER repeats the resolved gap!
+    for mins_after in (1, 2, 5):
+        t_poll = _dt(today_d.year, today_d.month, today_d.day, 10, 30 + mins_after)
+        p = proactive.poll_next_prompt(now_dt=t_poll, idle_seconds=1)
+        assert p["should_prompt"] is False
+        assert p["prompt"] is None
+        # Also simulate background Windows Notifier idle_seconds=None vs browser idle check: still NEVER re-opens resolved gap
+        hb_bg = proactive.heartbeat(now_dt=t_poll, idle_seconds=0)
+        assert hb_bg["pending_gap"] is None
+
+    # 2. Bug 2 Regression: Clicking "Học tập & Làm việc" with base=10 sets next_inapp_prompt_at = +20m (next_toast = +40m) and blocks prompts until then!
+    t_work = _dt(today_d.year, today_d.month, today_d.day, 12, 30)
+    res_w = proactive.respond_status_checkin("work", now_dt=t_work)
+    assert res_w["next_inapp_prompt_at"] == f"{today_iso}T12:50:00"
+    assert res_w["next_toast_prompt_at"] == f"{today_iso}T13:10:00"
+    assert "Hỏi lại lúc 12:50" in res_w["status_message"]
+
+    for m_off in (1, 10, 19):
+        p_before = proactive.poll_next_prompt(
+            now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 30 + m_off),
+            idle_seconds=0,
+        )
+        assert p_before["should_prompt"] is False
+        assert p_before["prompt"] is None
+
+    # Toast cooldown also blocks dispatch before +40m
+    toast_early = proactive.dispatch_windows_toast_checkin(
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 55),
+        idle_seconds=0,
+    )
+    assert toast_early["sent"] is False and toast_early["reason"] == "cooldown_active"
+
+    # Exactly at 12:50 (+20m), prompt becomes due again!
+    p_due = proactive.poll_next_prompt(
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 50),
+        idle_seconds=0,
+    )
+    assert p_due["should_prompt"] is True and p_due["prompt"] is not None
+
+    # Sleep also spaces 2x (20m), Free spaces 1/1.2 (8.33m -> 8m20s)
+    res_s = proactive.respond_status_checkin("sleep", now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 0))
+    assert res_s["next_inapp_prompt_at"] == f"{today_iso}T13:20:00"
+    res_f = proactive.respond_status_checkin("free", now_dt=_dt(today_d.year, today_d.month, today_d.day, 13, 25))
+    assert res_f["next_inapp_prompt_at"] == f"{today_iso}T13:33:20"
+
+    # 3. Bug 3 Regression: Answering immediately writes a 15-min Actual block on 24h ruler & 24h Donut, and consecutive same-category clicks merge cleanly!
+    # Notice res_w at 12:30 logged [12:30, 12:45] work (0.25h) plus earlier 10:00-10:15 work (0.25h) = 0.5h total work!
+    an_w = res_w["analytics"]
+    assert an_w is not None
+    assert any(rb["kind"] == "actual" and rb["start_time"] == "12:30" and rb["end_time"] == "12:45" for rb in an_w["ruler_blocks"])
+    assert an_w["work_hours"] >= 0.5
+    assert an_w["actual_real_work_hours"] >= 0.5
+
+    # Consecutive 'work' at 14:00 then 14:20 merges seamlessly into [14:00, 14:30] (0.5h)!
+    r_a = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 14, 0))
+    assert r_a["confirmed_interval"]["start_time"] == "14:00"
+    assert r_a["confirmed_interval"]["end_time"] == "14:15"
+    r_b = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 14, 20))
+    assert r_b["confirmed_interval"]["start_time"] == "14:00"
+    assert r_b["confirmed_interval"]["end_time"] == "14:30"
+    # Verify merged into single row in ruler_blocks (not duplicated as 2 blocks)
+    matched_14 = [rb for rb in r_b["analytics"]["ruler_blocks"] if rb["kind"] == "actual" and rb["start_min"] >= 840 and rb["end_min"] <= 870]
+    assert len(matched_14) == 1 and matched_14[0]["end_time"] == "14:30"
+
+    # Frontend regression check: single timer + client_idle_seconds + applyProactiveDayRefresh
+    root_dir = Path(__file__).resolve().parent.parent
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+    assert "client_idle_seconds=" in app_js
+    assert "rescheduleProactivePoll" in app_js
+    assert "applyProactiveDayRefresh" in app_js
+    assert "is-actual-blk" in app_js
+
+
+
