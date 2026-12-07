@@ -95,6 +95,8 @@ const state = {
   proactiveCadence: null,
   proactiveCollapsed: false,
   proactiveGapSplitMode: false,
+  proactiveSelectedNapMin: 45,
+  proactiveShutdownEditMode: false,
   proactivePendingTomorrowTaskId: null,
   proactivePollTimerId: null,
   proactiveStatusNote: "",
@@ -273,6 +275,19 @@ async function redoLastAction() {
       }
       pushUndoRecord({ kind: "ruler_batch_restore", created_ids: createdIds, deleted_items: deletedBackups, routine_overrides: roUndo, label: rec.label }, true);
       await reloadCurrentScheduleScope();
+    } else if (rec.kind === "proactive_bundle" && rec.bundle) {
+      const b = rec.bundle;
+      const res = await api("/api/proactive/undo-bundle", {
+        method: "POST",
+        body: JSON.stringify({
+          log_date: b.log_date,
+          actual_rows: b.after_actual || [],
+          restore_schedule_items: b.after_schedule_items || [],
+          delete_schedule_ids: b.deleted_schedule_ids || [],
+        }),
+      });
+      pushUndoRecord({ kind: "proactive_bundle", bundle: b, label: rec.label }, true);
+      applyProactiveDayRefresh(res);
     } else if (rec.kind === "actual_patch" && rec.id && rec.redo_patch) {
       if (Array.isArray(rec.redo_delete_ids) && rec.redo_delete_ids.length) {
         let lastDel = null;
@@ -461,6 +476,19 @@ async function undoLastAction() {
         });
       }
       await reloadCurrentScheduleScope();
+    } else if (rec.kind === "proactive_bundle" && rec.bundle) {
+      const b = rec.bundle;
+      const res = await api("/api/proactive/undo-bundle", {
+        method: "POST",
+        body: JSON.stringify({
+          log_date: b.log_date,
+          actual_rows: b.before_actual || [],
+          restore_schedule_items: b.before_schedule_items || [],
+          delete_schedule_ids: b.created_schedule_ids || [],
+        }),
+      });
+      pushRedoRecord({ kind: "proactive_bundle", bundle: b, label: rec.label });
+      applyProactiveDayRefresh(res);
     } else if (rec.kind === "actual_patch" && rec.id && (rec.patch || Array.isArray(rec.restore_rows))) {
       if (Array.isArray(rec.restore_rows) && rec.restore_rows.length) {
         let lastRes = await api(`/api/proactive/actual/${rec.id}`, { method: "DELETE" }).catch(() => null);
@@ -1938,20 +1966,11 @@ function renderTimeAnalytics(data) {
         <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
       </div>
     `;
-    const actualBarsHtml = (data.actual_blocks || [])
-      .map((ab) => {
-        const durMin = Math.max(10, Number(ab.end_min || 0) - Number(ab.start_min || 0));
-        const topPct = (Number(ab.start_min || 0) / 1440) * 100;
-        const hPct = Math.max(0.8, (durMin / 1440) * 100);
-        const conflictCls = ab.plan_conflict ? "is-conflict" : "";
-        return `<div class="ruler-actual-bar cat-${esc(ab.category || "work")} ${conflictCls}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="Thực tế: ${esc(ab.start_time)}–${esc(ab.end_time)} (${esc(timeGroupLabel(ab.category))})${ab.plan_conflict ? " • Lệch kế hoạch" : ""}"></div>`;
-      })
-      .join("");
     const marqueeHtml =
       state.rulerSelection && state.rulerSelection.endMin > state.rulerSelection.startMin
         ? `<div class="ruler-marquee-box" style="top:${((state.rulerSelection.startMin / 1440) * 100).toFixed(2)}%;height:${Math.max(1.04, ((state.rulerSelection.endMin - state.rulerSelection.startMin) / 1440) * 100).toFixed(2)}%;"></div>`
         : "";
-    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + actualBarsHtml + nowBoxHtml;
+    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + nowBoxHtml;
     renderRulerSelectionToolbar();
   }
 }
@@ -2307,19 +2326,27 @@ function setupInteractiveRuler() {
               method: "PATCH",
               body: JSON.stringify(patch),
             });
-            pushUndoRecord({
-              kind: "actual_patch",
-              id: res?.log?.id || blkUsed.actual_id,
-              patch: {
-                start_time: blkUsed.start_time,
-                end_time: blkUsed.end_time,
-                category: blkUsed.category,
-              },
-              restore_rows: res?.affected_previous || null,
-              redo_patch: patch,
-              redo_row: res?.log || null,
-              label: `${verb === "dời" ? "Dời" : "Co giãn"} khối Thực tế`,
-            });
+            if (res?.undo_bundle) {
+              pushUndoRecord({
+                kind: "proactive_bundle",
+                bundle: res.undo_bundle,
+                label: `${verb === "dời" ? "Dời" : "Co giãn"} khối Thực tế`,
+              });
+            } else {
+              pushUndoRecord({
+                kind: "actual_patch",
+                id: res?.log?.id || blkUsed.actual_id,
+                patch: {
+                  start_time: blkUsed.start_time,
+                  end_time: blkUsed.end_time,
+                  category: blkUsed.category,
+                },
+                restore_rows: res?.affected_previous || null,
+                redo_patch: patch,
+                redo_row: res?.log || null,
+                label: `${verb === "dời" ? "Dời" : "Co giãn"} khối Thực tế`,
+              });
+            }
             applyProactiveDayRefresh(res);
             showBanner(`Đã ${verb} khối Thực tế: ${newStart}–${patch.end_time} (Ctrl+Z / Ctrl+Y)`);
           } catch (err) {
@@ -2466,15 +2493,23 @@ function setupInteractiveRuler() {
           method: "PATCH",
           body: JSON.stringify(patch),
         });
-        pushUndoRecord({
-          kind: "actual_patch",
-          id: res?.log?.id || ab.actual_id,
-          patch: { start_time: ab.start_time, end_time: ab.end_time, category: ab.category },
-          restore_rows: res?.affected_previous || null,
-          redo_patch: patch,
-          redo_row: res?.log || null,
-          label: `Sửa khối Thực tế (${startVal}–${effEnd})`,
-        });
+        if (res?.undo_bundle) {
+          pushUndoRecord({
+            kind: "proactive_bundle",
+            bundle: res.undo_bundle,
+            label: `Sửa khối Thực tế (${startVal}–${effEnd})`,
+          });
+        } else {
+          pushUndoRecord({
+            kind: "actual_patch",
+            id: res?.log?.id || ab.actual_id,
+            patch: { start_time: ab.start_time, end_time: ab.end_time, category: ab.category },
+            restore_rows: res?.affected_previous || null,
+            redo_patch: patch,
+            redo_row: res?.log || null,
+            label: `Sửa khối Thực tế (${startVal}–${effEnd})`,
+          });
+        }
         editorBox.classList.add("hidden");
         state.rulerEditingActual = null;
         applyProactiveDayRefresh(res);
@@ -5707,6 +5742,9 @@ function populatePreferencesForm(prefs) {
   const sc = prefs.sleep_causal || {};
   setVal("pref-causal-prep", sc.prep_minutes ?? 15);
   setVal("pref-causal-commute", sc.commute_minutes ?? 25);
+
+  const sysCfg = prefs.system || {};
+  setChk("pref-windows-startup", Boolean(sysCfg.run_on_windows_startup));
 }
 
 function collectPreferencesFromUI() {
@@ -5759,6 +5797,14 @@ async function loadPreferences() {
     state.prefs = prefs;
     applyPreferencesToUI(prefs);
     populatePreferencesForm(prefs);
+    api("/api/system/startup")
+      .then((stRes) => {
+        const el = document.getElementById("pref-windows-startup");
+        if (el && stRes && typeof stRes.enabled === "boolean") {
+          el.checked = stRes.enabled;
+        }
+      })
+      .catch(() => {});
   } catch (_) {}
 }
 
@@ -5809,6 +5855,23 @@ function setupPreferencesHandlers() {
   document.getElementById("btn-save-prefs-proactive")?.addEventListener("click", async () => {
     await handleSavePrefs();
     await pollProactivePrompt(false);
+  });
+  document.getElementById("pref-windows-startup")?.addEventListener("change", async (e) => {
+    const chkEl = e.currentTarget;
+    const enabled = Boolean(chkEl?.checked);
+    try {
+      const res = await api("/api/system/startup", {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      });
+      if (state.prefs) {
+        state.prefs.system = { ...(state.prefs.system || {}), run_on_windows_startup: Boolean(res?.enabled) };
+      }
+      showBanner(res?.enabled ? "Đã bật tự chạy ngầm khi khởi động Windows (khay hệ thống)." : "Đã tắt tự chạy ngầm khi khởi động Windows.");
+    } catch (err) {
+      if (chkEl) chkEl.checked = !enabled;
+      showBanner(err.message, true);
+    }
   });
   document.getElementById("btn-ask-proactive-now")?.addEventListener("click", async () => {
     closeSettingsModal();
@@ -6363,6 +6426,51 @@ function renderProactiveCornerCard() {
         <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Đã hiểu, chuẩn bị ngủ</button>
       </div>
     `;
+  } else if (prompt.type === "nap_suggestion") {
+    const opts = Array.isArray(prompt.options) ? prompt.options : [];
+    const selDur = Number(state.proactiveSelectedNapMin || prompt.default_duration || 45);
+    const activeOpt = opts.find((o) => Number(o.duration_minutes) === selDur) || opts[0] || prompt.default_slot;
+    const slotText = activeOpt ? `${activeOpt.start_time}–${activeOpt.end_time}` : "11:30–14:00";
+    const pillsHtml = opts
+      .map((o) => {
+        const isAct = Number(o.duration_minutes) === Number(activeOpt?.duration_minutes || selDur);
+        return `<button type="button" class="btn ${isAct ? "btn-primary" : "btn-secondary"} btn-xs" onclick="selectNapDuration(${Number(o.duration_minutes)})">${Number(o.duration_minutes)}p</button>`;
+      })
+      .join("");
+    bodyHtml = `
+      <div class="proactive-corner-msg">
+        <strong>${esc(prompt.title || "Đề xuất Ngủ bù trưa")}</strong><br/>
+        Đêm qua ngủ ~${esc(String(prompt.last_night_sleep_hours ?? "≤5"))}h. Chèn Ngủ bù khung <strong>${esc(slotText)}</strong> nhé anh?
+      </div>
+      <div class="proactive-btn-grid" style="margin-bottom:4px;">${pillsHtml}</div>
+      <div class="proactive-btn-grid">
+        <button type="button" class="btn btn-primary btn-xs" onclick="submitNapSuggestion('accept')">Ôkê</button>
+        <button type="button" class="btn btn-ghost btn-xs" onclick="submitNapSuggestion('dismiss')">Vứt</button>
+      </div>
+    `;
+  } else if (prompt.type === "shutdown_sleep") {
+    if (state.proactiveShutdownEditMode) {
+      bodyHtml = `
+        <div class="proactive-corner-msg"><strong>Chỉnh lại giờ ngủ thực tế</strong></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+          <input type="time" id="pro-sd-start" value="${esc(prompt.start_time || "00:00")}" style="font-size:0.75rem;padding:3px 6px;flex:1;" />
+          <span>–</span>
+          <input type="time" id="pro-sd-end" value="${esc(prompt.end_time === "24:00" ? "23:59" : (prompt.end_time || "06:00"))}" style="font-size:0.75rem;padding:3px 6px;flex:1;" />
+        </div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-primary btn-xs" onclick="submitShutdownSleep('adjust')">Lưu giờ ngủ</button>
+          <button type="button" class="btn btn-ghost btn-xs" onclick="toggleShutdownSleepEdit(false)">Hủy</button>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="proactive-corner-msg">${esc(prompt.message)}</div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-primary btn-xs" onclick="submitShutdownSleep('confirm')">Ôkê</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="toggleShutdownSleepEdit(true)">Chỉnh lại</button>
+        </div>
+      `;
+    }
   } else if (prompt.type === "status_check") {
     bodyHtml = `
       <div class="proactive-corner-msg">${esc(prompt.message || "Hiện tại anh đang làm gì?")}</div>
@@ -6520,6 +6628,91 @@ function rescheduleProactivePoll() {
   }, 60000);
 }
 
+window.selectNapDuration = (dur) => {
+  state.proactiveSelectedNapMin = Number(dur || 45);
+  renderProactiveCornerCard();
+};
+
+window.submitNapSuggestion = async (action) => {
+  const p = state.proactivePrompt;
+  if (!p) return;
+  const opts = Array.isArray(p.options) ? p.options : [];
+  const dur = Number(state.proactiveSelectedNapMin || p.default_duration || 45);
+  const activeOpt = opts.find((o) => Number(o.duration_minutes) === dur) || opts[0] || p.default_slot;
+  try {
+    const res = await api("/api/proactive/nap-suggestion", {
+      method: "POST",
+      body: JSON.stringify({
+        action,
+        duration_minutes: activeOpt?.duration_minutes || dur,
+        start_time: activeOpt?.start_time || null,
+        target_date: p.date || state.selectedDate || getLocalDateStr(),
+      }),
+    });
+    state.proactivePrompt = null;
+    state.proactiveSelectedNapMin = 45;
+    renderProactiveCornerCard();
+    if (action === "accept") {
+      if (res?.undo_bundle) {
+        pushUndoRecord({
+          kind: "proactive_bundle",
+          bundle: res.undo_bundle,
+          label: `Ngủ bù trưa (${activeOpt?.duration_minutes || dur}p)`,
+        });
+      }
+      applyProactiveDayRefresh(res);
+      showBanner(`Đã chèn Ngủ bù ${activeOpt?.start_time || ""}–${activeOpt?.end_time || ""} (Ctrl+Z để hoàn tác)`);
+    } else {
+      showBanner("Đã bỏ qua đề xuất Ngủ bù hôm nay.");
+    }
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.toggleShutdownSleepEdit = (flag) => {
+  state.proactiveShutdownEditMode = Boolean(flag);
+  renderProactiveCornerCard();
+};
+
+window.submitShutdownSleep = async (action) => {
+  const p = state.proactivePrompt;
+  if (!p) return;
+  const payload = {
+    action,
+    target_date: p.date || getLocalDateStr(),
+  };
+  if (action === "adjust") {
+    payload.start_time = document.getElementById("pro-sd-start")?.value || p.start_time;
+    payload.end_time = document.getElementById("pro-sd-end")?.value || p.end_time;
+  }
+  try {
+    const res = await api("/api/proactive/shutdown-sleep", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.proactiveShutdownEditMode = false;
+    if (res?.undo_bundle) {
+      pushUndoRecord({
+        kind: "proactive_bundle",
+        bundle: res.undo_bundle,
+        label: "Ghi nhận giấc ngủ lúc tắt máy",
+      });
+    }
+    applyProactiveDayRefresh(res);
+    if (res?.nap_suggestion) {
+      state.proactivePrompt = res.nap_suggestion;
+      state.proactiveSelectedNapMin = res.nap_suggestion.default_duration || 45;
+    } else {
+      state.proactivePrompt = null;
+    }
+    renderProactiveCornerCard();
+    showBanner(`Đã ghi nhận giấc ngủ thực tế (~${res?.total_sleep_hours ?? "?"}h) • Ctrl+Z`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
 window.submitProactiveStatus = async (category) => {
   try {
     const res = await api("/api/proactive/respond", {
@@ -6528,6 +6721,13 @@ window.submitProactiveStatus = async (category) => {
     });
     state.proactiveCadence = res.cadence || state.proactiveCadence;
     state.lastUserActivityAt = Date.now();
+    if (res?.undo_bundle) {
+      pushUndoRecord({
+        kind: "proactive_bundle",
+        bundle: res.undo_bundle,
+        label: `Thực tế: ${timeGroupLabel(category)}`,
+      });
+    }
     if (res.needs_split && res.conflict_gap) {
       state.proactivePrompt = { type: "idle_gap", ...res.conflict_gap };
       state.proactiveGapSplitMode = true;
@@ -6562,6 +6762,13 @@ window.submitProactiveGapWhole = async (category) => {
         segments: [{ start_time: p.start_time, end_time: p.end_time, category }],
       }),
     });
+    if (res?.undo_bundle) {
+      pushUndoRecord({
+        kind: "proactive_bundle",
+        bundle: res.undo_bundle,
+        label: `Cập nhật ${p.start_time}–${p.end_time} (${timeGroupLabel(category)})`,
+      });
+    }
     state.proactivePrompt = null;
     state.proactiveGapSplitMode = false;
     state.proactiveCollapsed = false;
@@ -6594,6 +6801,13 @@ window.submitProactiveGapChunks = async () => {
         segments,
       }),
     });
+    if (res?.undo_bundle) {
+      pushUndoRecord({
+        kind: "proactive_bundle",
+        bundle: res.undo_bundle,
+        label: `Chia khung Thực tế (${segments.length} khung)`,
+      });
+    }
     state.proactivePrompt = null;
     state.proactiveGapSplitMode = false;
     state.proactiveCollapsed = false;

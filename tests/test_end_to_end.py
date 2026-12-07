@@ -1071,9 +1071,10 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert w_res["analytics"]["quick_work_minutes"] == 60
     assert w_res["analytics"]["work_minutes"] == 60
 
+    t_s, t_e = ("09:00", "11:00") if 13 <= datetime.now().hour <= 17 else ("14:00", "16:00")
     task_res = client.post(
         "/api/scheduler/items",
-        json={"title": "Học môn Khai thác đội tàu", "target_date": "2026-12-05", "start_time": "14:00", "end_time": "16:00", "item_type": "task", "priority": 4},
+        json={"title": "Học môn Khai thác đội tàu", "target_date": "2026-12-05", "start_time": t_s, "end_time": t_e, "item_type": "task", "priority": 4},
     ).json()
     # Tick completed -> automatically adds 120m to work_minutes (60 + 120 = 180m)
     client.patch(f"/api/scheduler/items/{task_res['id']}", json={"status": "done"})

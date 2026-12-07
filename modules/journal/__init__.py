@@ -21,6 +21,7 @@ from modules.capture.gemini_client import (
 from modules.scheduler.engine import (
     classify_task_urgency,
     classify_time_group,
+    minutes_to_time,
     routine_applies_to_date,
     strip_stale_time_range,
     time_to_minutes,
@@ -854,12 +855,13 @@ class JournalService:
                 c_m = time_to_minutes(ck["checkin_time"])
                 _fill_range(c_m - dur, c_m, "work")
 
-        # Reflect Actual check-in/toast/idle_split blocks immediately onto 24h Donut slots & 24h ruler blocks
+        # Reflect Actual blocks immediately onto 24h Donut slots & single-lane 24h ruler blocks
         existing_task_spans = {
             (int(rb["start_min"]), int(rb["end_min"]), str(rb.get("category") or ""))
             for rb in ruler_blocks
             if rb.get("kind") == "task"
         }
+        actual_ruler_blocks: list[dict[str, Any]] = []
         for al in actual_log_rows:
             al_s = int(al["start_min"])
             al_e = int(al["end_min"])
@@ -867,29 +869,36 @@ class JournalService:
             if al_e <= al_s:
                 continue
             _fill_range(al_s, al_e, _slot_cat(al_cat))
-            if al.get("source") in ("checkin", "toast", "idle_split"):
-                if (al_s, al_e, al_cat) not in existing_task_spans:
-                    cat_lbl = (
-                        "Ngủ / Cố định"
-                        if al_cat == "sleep"
-                        else "Rảnh / Sinh hoạt"
-                        if al_cat == "free"
-                        else "Học / Làm"
-                    )
-                    ruler_blocks.append(
-                        {
-                            "kind": "actual",
-                            "actual_id": al["id"],
-                            "title": f"Thực tế: {cat_lbl}",
-                            "start_time": al["start_time"],
-                            "end_time": al["end_time"],
-                            "start_min": al_s,
-                            "end_min": al_e,
-                            "category": al_cat,
-                            "is_actual": True,
-                            "plan_conflict": int(al.get("plan_conflict") or 0),
-                        }
-                    )
+            al_src = str(al.get("source") or "")
+            if al_src not in ("task_done", "task_partial") or (al_s, al_e, al_cat) not in existing_task_spans:
+                cat_lbl = (
+                    "Ngủ / Cố định"
+                    if al_cat == "sleep"
+                    else "Rảnh / Sinh hoạt"
+                    if al_cat == "free"
+                    else "Học / Làm"
+                )
+                raw_note = str(al.get("note") or "").strip()
+                blk_title = (
+                    raw_note
+                    if al_src in ("nap_recovery", "shutdown_sleep") and raw_note
+                    else f"Thực tế: {cat_lbl}"
+                )
+                actual_ruler_blocks.append(
+                    {
+                        "kind": "actual",
+                        "actual_id": al["id"],
+                        "title": blk_title,
+                        "start_time": al["start_time"],
+                        "end_time": al["end_time"],
+                        "start_min": al_s,
+                        "end_min": al_e,
+                        "category": al_cat,
+                        "source": al_src,
+                        "is_actual": True,
+                        "plan_conflict": int(al.get("plan_conflict") or 0),
+                    }
+                )
 
         # Real-time non-overlapping totals directly from the 1440-minute 24h ruler slots (always sums to 24.0h)
         sleep_minutes = sum(1 for x in slots if x == "hygiene")
@@ -949,6 +958,36 @@ class JournalService:
                     "category": "work" if has_daily_summary else "summary",
                 }
             )
+
+        # Single-lane enforcement: Actual blocks cleanly carve/trim/split overlapping Plan/Routine blocks
+        if actual_ruler_blocks:
+            carved_plan_blocks: list[dict[str, Any]] = []
+            for blk in ruler_blocks:
+                slices: list[tuple[int, int]] = [(int(blk["start_min"]), int(blk["end_min"]))]
+                for ab in actual_ruler_blocks:
+                    ab_s, ab_e = int(ab["start_min"]), int(ab["end_min"])
+                    next_slices: list[tuple[int, int]] = []
+                    for sl_s, sl_e in slices:
+                        if ab_e <= sl_s or ab_s >= sl_e:
+                            next_slices.append((sl_s, sl_e))
+                        else:
+                            if sl_s < ab_s and (ab_s - sl_s) >= 5:
+                                next_slices.append((sl_s, ab_s))
+                            if ab_e < sl_e and (sl_e - ab_e) >= 5:
+                                next_slices.append((ab_e, sl_e))
+                    slices = next_slices
+                    if not slices:
+                        break
+                for sl_s, sl_e in slices:
+                    if (sl_e - sl_s) < 5:
+                        continue
+                    carved_blk = dict(blk)
+                    carved_blk["start_min"] = sl_s
+                    carved_blk["end_min"] = sl_e
+                    carved_blk["start_time"] = minutes_to_time(sl_s)
+                    carved_blk["end_time"] = "24:00" if sl_e >= 1440 else minutes_to_time(sl_e)
+                    carved_plan_blocks.append(carved_blk)
+            ruler_blocks = carved_plan_blocks + actual_ruler_blocks
 
         # Compute separate ACTUAL (Thực tế) non-overlapping layer for true Efficiency % (never phantom scheduled hours!)
         actual_slots: list[str | None] = [None] * 1440

@@ -61,6 +61,15 @@ class NotifierService:
         today_str = now.strftime("%Y-%m-%d")
         now_min = now.hour * 60 + now.minute
 
+        # Always persist last_heartbeat_at every ~1m even when window is minimized to Tray
+        proactive_svc = self.ctx.get_service("proactive")
+        hb_sw: dict[str, Any] = {}
+        if proactive_svc is not None:
+            try:
+                hb_sw = proactive_svc.heartbeat(now_dt=now)
+            except Exception:
+                hb_sw = {}
+
         scheduler_svc = self.ctx.get_service("scheduler")
         if scheduler_svc is None:
             return []
@@ -94,7 +103,6 @@ class NotifierService:
                     dispatched.append({"type": "free_slot", "title": title, "message": msg})
 
         # 3. Proactive Windows Toast check-in (half frequency of in-app, only when active) & max-2 summary reminder
-        proactive_svc = self.ctx.get_service("proactive")
         if proactive_svc is not None:
             try:
                 toast_res = proactive_svc.dispatch_windows_toast_checkin(now_dt=now)
@@ -119,7 +127,6 @@ class NotifierService:
             except Exception:
                 pass
             try:
-                hb_sw = proactive_svc.heartbeat(now_dt=now)
                 if not hb_sw.get("is_idle"):
                     sw = proactive_svc.check_causal_sleep_warning(now_dt=now, consume=False)
                     if sw:

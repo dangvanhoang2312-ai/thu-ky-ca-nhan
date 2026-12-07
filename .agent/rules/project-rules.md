@@ -27,3 +27,8 @@
 ## 4. Quy trình Kỹ thuật Bắt buộc
 - **Luôn đọc `ARCHITECTURE.md` trước khi sửa code** để nắm đúng cấu trúc module, endpoint và schema.
 - **Cập nhật lại `ARCHITECTURE.md` ngay sau khi hoàn tất nâng cấp**, kèm bổ sung test case và chạy pass `pytest` trước khi bàn giao.
+
+## 5. Tối ưu Token & Quota
+1. **Đọc đúng chỗ:** Chỉ đọc các file/hàm liên quan trực tiếp đến yêu cầu (dùng search/grep trước, không đọc tràn lan cả repo).
+2. **Test mục tiêu:** Chỉ chạy đúng file `pytest` liên quan (`pytest <file> -q`) trong lúc sửa; chỉ chạy full `pytest -q` **đúng 1 lần cuối cùng** trước khi commit (luôn trên CSDL tạm `%TEMP%`).
+3. **Hạn chế mở trình duyệt/chụp ảnh:** Không tự ý mở headless browser hay chụp screenshot trừ khi prompt yêu cầu rõ kiểm tra giao diện/kéo-thả. Báo cáo kết quả ngắn gọn dưới 6 dòng.

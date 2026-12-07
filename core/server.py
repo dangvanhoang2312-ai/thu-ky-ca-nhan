@@ -15,6 +15,7 @@ from core.database import DatabaseManager
 from core.plugin_manager import AppContext, BaseModule, ModuleRegistry
 from core.preferences import PreferencesManager
 from core.security import SESSION_COOKIE_NAME, LocalhostAndAuthMiddleware, SecurityManager
+from core.startup import is_windows_startup_enabled, set_windows_startup
 
 
 class PinAuthPayload(BaseModel):
@@ -24,6 +25,10 @@ class PinAuthPayload(BaseModel):
 class PinChangePayload(BaseModel):
     current_pin: str = Field(default="")
     new_pin: str = Field(..., min_length=4, max_length=64)
+
+
+class StartupTogglePayload(BaseModel):
+    enabled: bool
 
 
 def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, context: AppContext) -> APIRouter:
@@ -118,6 +123,25 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
             return prefs_mgr.restore_backup(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/system/startup")
+    def get_startup_status() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        actual_enabled = is_windows_startup_enabled()
+        return {
+            "enabled": actual_enabled,
+            "pref_enabled": bool((prefs_mgr.get_all().get("system") or {}).get("run_on_windows_startup", False)),
+        }
+
+    @router.post("/system/startup")
+    def toggle_startup_status(payload: StartupTogglePayload) -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        try:
+            res = set_windows_startup(enabled=bool(payload.enabled))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        prefs_mgr.update({"system": {"run_on_windows_startup": bool(res["enabled"])}})
+        return res
 
     return router
 

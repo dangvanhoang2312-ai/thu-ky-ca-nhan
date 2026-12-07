@@ -71,6 +71,27 @@ class ActualLogUpdatePayload(BaseModel):
     note: str | None = Field(default=None, max_length=240)
 
 
+class UndoBundlePayload(BaseModel):
+    log_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    actual_rows: list[dict[str, Any]] = Field(default_factory=list)
+    restore_schedule_items: list[dict[str, Any]] = Field(default_factory=list)
+    delete_schedule_ids: list[int] = Field(default_factory=list)
+
+
+class NapSuggestionRespondPayload(BaseModel):
+    action: str = Field(..., pattern=r"^(accept|dismiss|reject|vut)$")
+    duration_minutes: int = Field(default=45, ge=15, le=120)
+    start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ShutdownSleepRespondPayload(BaseModel):
+    action: str = Field(..., pattern=r"^(confirm|adjust|dismiss)$")
+    start_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+    target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
 def create_proactive_router(service: ProactiveService) -> APIRouter:
     router = APIRouter(prefix="/api/proactive", tags=["proactive"])
 
@@ -228,5 +249,41 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
             return service.delete_actual_log(log_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/undo-bundle")
+    def apply_undo_bundle(payload: UndoBundlePayload) -> dict[str, Any]:
+        try:
+            return service.restore_undo_bundle(
+                log_date=payload.log_date,
+                actual_rows=payload.actual_rows,
+                restore_schedule_items=payload.restore_schedule_items,
+                delete_schedule_ids=payload.delete_schedule_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/nap-suggestion")
+    def respond_nap(payload: NapSuggestionRespondPayload) -> dict[str, Any]:
+        try:
+            return service.respond_nap_suggestion(
+                action=payload.action,
+                duration_minutes=payload.duration_minutes,
+                start_time=payload.start_time,
+                target_date=payload.target_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/shutdown-sleep")
+    def respond_shutdown_sleep(payload: ShutdownSleepRespondPayload) -> dict[str, Any]:
+        try:
+            return service.respond_shutdown_sleep(
+                action=payload.action,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                target_date=payload.target_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return router

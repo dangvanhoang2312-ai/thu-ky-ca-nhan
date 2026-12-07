@@ -254,6 +254,10 @@
         <div class="settings-section">
           <h4>Trợ lý chủ động &amp; Nhịp Flow động</h4>
           <label class="checkbox-inline" style="margin-bottom:6px;">
+            <input type="checkbox" id="pref-windows-startup" />
+            <span>Tự chạy ngầm khi khởi động Windows (System Tray, không cần quyền Admin)</span>
+          </label>
+          <label class="checkbox-inline" style="margin-bottom:6px;">
             <input type="checkbox" id="pref-proactive-enabled" checked />
             <span>Bật thẻ hỏi thăm góc dưới trái &amp; Windows Toast 3 nút (khi máy đang mở)</span>
           </label>
@@ -574,7 +578,7 @@
 
             <div class="ruler-section ruler-section-narrow">
               <div class="ruler-header">
-                <span class="muted-xs">Trục 00:00 – 24:00 <em class="ruler-pa-tag" title="Kế hoạch là khung nền, vạch sáng bên phải là Thực tế quét theo sau">(Kế hoạch | Thực tế)</em></span>
+                <span class="muted-xs">Trục 00:00 – 24:00 <em class="ruler-pa-tag" title="1 làn duy nhất theo bậc 5p: Thực tế tự cắt sạch phần Kế hoạch/Thực tế cũ bị đè (có Ctrl+Z)">(1 làn • bậc 5p)</em></span>
                 <div class="ruler-header-right">
                   <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">5p</span>
                   <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>

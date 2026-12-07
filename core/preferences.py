@@ -58,6 +58,9 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         "idle_threshold_minutes": 5,     # Pause accumulation after 5m idle
         "mood_every_n_pings": 4,         # Periodic brief emotion check-in
     },
+    "system": {
+        "run_on_windows_startup": False,
+    },
 }
 
 BACKUP_TABLES: tuple[str, ...] = (
@@ -216,6 +219,12 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "free_nudge_multiplier": _clamp_f(pro.get("free_nudge_multiplier", 1.2), 1.0, 2.5, 1.2),
         "idle_threshold_minutes": _clamp_i(pro.get("idle_threshold_minutes", 5), 1, 60, 5),
         "mood_every_n_pings": _clamp_i(pro.get("mood_every_n_pings", 4), 2, 20, 4),
+    }
+
+    # 9. System / Windows Startup
+    sys_cfg = merged.get("system") if isinstance(merged.get("system"), dict) else {}
+    merged["system"] = {
+        "run_on_windows_startup": bool(sys_cfg.get("run_on_windows_startup", False)),
     }
     return merged
 

@@ -77,14 +77,14 @@ class SystemTrayController:
                 self.on_quit()
 
         menu_items = [
-            pystray.MenuItem("Mở Thư ký của Hoàng", _open_dashboard, default=True),
+            pystray.MenuItem("Mở Thư ký", _open_dashboard, default=True),
             pystray.MenuItem("Nhắc việc cần làm ngay", _next_action),
         ]
         if self.on_capture_region:
             menu_items.append(pystray.MenuItem("Chụp vùng màn hình", _capture))
         menu_items.extend([
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Thoát Thư ký của Hoàng", _quit),
+            pystray.MenuItem("Thoát hẳn", _quit),
         ])
         menu = pystray.Menu(*menu_items)
 

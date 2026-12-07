@@ -168,6 +168,38 @@ def _event_needs_commute(title: str, item_type: str = "", location: str = "") ->
     return bool(_COMMUTE_IN_RE.search(title or ""))
 
 
+def _is_night_sleep_gap(
+    start_dt: datetime,
+    end_dt: datetime,
+    sleep_start_hhmm: str = "00:00",
+    sleep_end_hhmm: str = "08:00",
+) -> bool:
+    """Return True when a shutdown/sleep gap falls into the night / sleep window."""
+    if end_dt <= start_dt:
+        return False
+    if start_dt.date() != end_dt.date():
+        if start_dt.hour >= 19 or end_dt.hour < 12:
+            return True
+    s_min = start_dt.hour * 60 + start_dt.minute
+    e_min = end_dt.hour * 60 + end_dt.minute
+    if s_min >= 21 * 60 + 30:
+        return True
+    if s_min < 7 * 60 and e_min <= 9 * 60 + 30:
+        return True
+    cfg_s = time_to_minutes(sleep_start_hhmm)
+    cfg_e = time_to_minutes(sleep_end_hhmm)
+    sleep_intervals: list[tuple[int, int]] = []
+    if cfg_e > cfg_s:
+        sleep_intervals.append((cfg_s, cfg_e))
+    elif cfg_e < cfg_s:
+        sleep_intervals.extend([(0, cfg_e), (cfg_s, 1440)])
+    if sleep_intervals and start_dt.date() == end_dt.date() and e_min > s_min:
+        overlap = sum(max(0, min(e_min, ie) - max(s_min, is_)) for is_, ie in sleep_intervals)
+        if overlap * 2 >= (e_min - s_min):
+            return True
+    return False
+
+
 class ProactiveService:
     """Orchestrates dynamic Flow check-ins, idle gap recovery, Plan vs Actual sync, task prompts & self Q&A."""
 
@@ -330,6 +362,7 @@ class ProactiveService:
             eff_idle = get_windows_idle_seconds()
 
         st = self._load_state()
+        prev_hb_dt = _parse_iso_dt(st.get("last_heartbeat_at"))
         if st.get("active_date") != today_str:
             st["active_date"] = today_str
             st["paused_for_idle"] = False
@@ -340,6 +373,11 @@ class ProactiveService:
             st["resolved_gap_ids"] = []
             st["last_active_min"] = now_min
             st["last_activity_at"] = now.isoformat(timespec="seconds")
+            cutoff_iso = (now.date() - timedelta(days=14)).isoformat()
+            ssr = dict(st.get("short_sleep_records") or {})
+            st["short_sleep_records"] = {k: v for k, v in ssr.items() if str(k) >= cutoff_iso}
+            nsh = list(st.get("nap_suggestions_handled") or [])
+            st["nap_suggestions_handled"] = [d for d in nsh if str(d) >= cutoff_iso][-20:]
 
         if eff_idle >= idle_thresh_sec:
             if not st.get("paused_for_idle"):
@@ -357,6 +395,7 @@ class ProactiveService:
                         approx_start_dt = res_until
                 st["idle_started_min"] = gap_start_min
                 st["idle_started_at"] = approx_start_dt.isoformat(timespec="seconds")
+            st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
             self._save_state(st)
             return {
                 "is_idle": True,
@@ -365,9 +404,96 @@ class ProactiveService:
                 "idle_started_time": minutes_to_time(int(st.get("idle_started_min") or now_min)),
             }
 
-        # User is active! Check if returning from an idle pause (respecting resolved_gap_until, resolved_gap_ids & existing Actual logs)
+        # User is active! Check if returning from an idle pause OR a >=15m shutdown/sleep gap
         resolved_until_dt = _parse_iso_dt(st.get("resolved_gap_until"))
         resolved_ids = set(st.get("resolved_gap_ids") or [])
+        if (
+            prev_hb_dt is not None
+            and not st.get("paused_for_idle")
+            and (now - prev_hb_dt).total_seconds() >= 900
+        ):
+            all_p = self._get_all_prefs()
+            m888 = dict(all_p.get("model_888") or {})
+            sleep_s_cfg = str(m888.get("sleep_start") or "00:00")
+            sleep_e_cfg = str(m888.get("sleep_end") or "08:00")
+            sd_gap_id = f"shutdown:{prev_hb_dt.strftime('%Y-%m-%d:%H:%M')}:{now.strftime('%Y-%m-%d:%H:%M')}"
+            if sd_gap_id not in resolved_ids:
+                s_hb_min = _snap_5_floor(prev_hb_dt.hour * 60 + prev_hb_dt.minute)
+                e_hb_min = min(1440, _snap_5_round(now_min))
+                if _is_night_sleep_gap(prev_hb_dt, now, sleep_s_cfg, sleep_e_cfg):
+                    cross_mid = prev_hb_dt.date() != now.date()
+                    days_diff = (now.date() - prev_hb_dt.date()).days
+                    if cross_mid:
+                        if days_diff == 1:
+                            total_sleep_min = max(15, (1440 - s_hb_min) + e_hb_min)
+                        else:
+                            total_sleep_min = max(15, e_hb_min)
+                        disp_start = minutes_to_time(s_hb_min) if days_diff == 1 else "00:00"
+                    else:
+                        e_hb_min = min(1440, max(s_hb_min + 15, e_hb_min))
+                        total_sleep_min = max(15, e_hb_min - s_hb_min)
+                        disp_start = minutes_to_time(s_hb_min)
+                    disp_end = "24:00" if e_hb_min >= 1440 else minutes_to_time(e_hb_min)
+                    total_h = round(total_sleep_min / 60.0, 2)
+                    triggers_nap = total_sleep_min <= 300
+                    st["pending_shutdown_sleep"] = {
+                        "gap_id": sd_gap_id,
+                        "date": today_str,
+                        "prev_date": prev_hb_dt.strftime("%Y-%m-%d"),
+                        "cross_midnight": cross_mid and days_diff == 1,
+                        "start_min": s_hb_min,
+                        "end_min": e_hb_min,
+                        "start_time": disp_start,
+                        "end_time": disp_end,
+                        "total_sleep_minutes": total_sleep_min,
+                        "total_sleep_hours": total_h,
+                        "triggers_nap": triggers_nap,
+                        "message": (
+                            f"Máy tắt từ {disp_start}–{disp_end} (~{total_h}h) — "
+                            f"tính là giấc ngủ thực tế nhé anh?"
+                            + (" (Ngủ ≤ 5h, sẽ gợi ý ngủ bù trưa)" if triggers_nap else "")
+                        ),
+                    }
+                    if triggers_nap:
+                        ssr = dict(st.get("short_sleep_records") or {})
+                        ssr[today_str] = {
+                            "hours": total_h,
+                            "minutes": total_sleep_min,
+                            "source": "shutdown_sleep",
+                            "detected_at": now.isoformat(timespec="seconds"),
+                        }
+                        st["short_sleep_records"] = ssr
+                else:
+                    if prev_hb_dt.date() != now.date():
+                        day_s = 0
+                        day_e = min(1440, max(15, e_hb_min))
+                    else:
+                        day_s = s_hb_min
+                        day_e = min(1440, max(day_s + 15, e_hb_min))
+                    uncovered = self._subtract_logged_actual_intervals(today_str, day_s, day_e, min_span=5)
+                    if uncovered:
+                        eff_s = _snap_5_floor(uncovered[0][0])
+                        eff_e = min(1440, max(eff_s + 5, _snap_5_round(uncovered[-1][1])))
+                        if eff_e - eff_s >= 15 and sd_gap_id not in resolved_ids:
+                            chunks_sd: list[dict[str, Any]] = []
+                            for us, ue in uncovered:
+                                chunks_sd.extend(_build_5m_chunks(us, ue))
+                            if not chunks_sd:
+                                chunks_sd = _build_5m_chunks(eff_s, eff_e)
+                            s_lbl = minutes_to_time(eff_s)
+                            e_lbl = "24:00" if eff_e >= 1440 else minutes_to_time(eff_e)
+                            st["pending_gap"] = {
+                                "gap_id": sd_gap_id,
+                                "date": today_str,
+                                "start_min": eff_s,
+                                "end_min": eff_e,
+                                "start_time": s_lbl,
+                                "end_time": e_lbl,
+                                "reason": "shutdown_day",
+                                "message": f"Từ {s_lbl}–{e_lbl} máy tắt, anh tính vào nhóm nào?",
+                                "suggested_chunks": chunks_sd,
+                            }
+
         if st.get("paused_for_idle") and st.get("idle_started_min") is not None:
             raw_gap_s = int(st["idle_started_min"])
             same_day_res = bool(resolved_until_dt and resolved_until_dt.strftime("%Y-%m-%d") == today_str and resolved_until_dt <= now)
@@ -419,14 +545,20 @@ class ProactiveService:
             ):
                 st["pending_gap"] = None
 
+        cur_sd = st.get("pending_shutdown_sleep")
+        if cur_sd and cur_sd.get("gap_id") in resolved_ids:
+            st["pending_shutdown_sleep"] = None
+
         st["last_active_min"] = now_min
         st["last_activity_at"] = now.isoformat(timespec="seconds")
+        st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
         self._save_state(st)
         return {
             "is_idle": False,
             "paused": False,
             "idle_seconds": eff_idle,
             "pending_gap": st.get("pending_gap"),
+            "pending_shutdown_sleep": st.get("pending_shutdown_sleep"),
         }
 
     def mark_ping_ignored(
@@ -565,7 +697,7 @@ class ProactiveService:
                 "SELECT * FROM actual_time_logs WHERE log_date = ? ORDER BY start_min ASC, end_min ASC, id ASC",
                 (log_date,),
             ).fetchall()
-            ruler_sources = {"checkin", "toast", "idle_split"}
+            ruler_sources = {"checkin", "toast", "idle_split", "shutdown_sleep", "nap_recovery", "manual"}
             prev_row: dict[str, Any] | None = None
             for r in rows:
                 rd = dict(r)
@@ -652,6 +784,287 @@ class ProactiveService:
             note=note,
         )
 
+    def _snapshot_day_actuals(self, log_date: str) -> list[dict[str, Any]]:
+        with self.ctx.db.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actual_time_logs WHERE log_date = ? ORDER BY start_min ASC, id ASC",
+                (log_date,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _snapshot_day_schedule(self, target_date: str) -> list[dict[str, Any]]:
+        with self.ctx.db.session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM schedule_items WHERE target_date = ? ORDER BY id ASC",
+                (target_date,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _build_day_undo_bundle(
+        self,
+        log_date: str,
+        before_actual: list[dict[str, Any]],
+        before_sched: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        after_actual = self._snapshot_day_actuals(log_date)
+        after_sched = self._snapshot_day_schedule(log_date)
+        before_map = {int(r["id"]): r for r in before_sched}
+        after_map = {int(r["id"]): r for r in after_sched}
+        before_schedule_items = [r for rid, r in before_map.items() if rid not in after_map or after_map[rid] != r]
+        after_schedule_items = [r for rid, r in after_map.items() if rid not in before_map or before_map[rid] != r]
+        created_schedule_ids = [rid for rid in after_map if rid not in before_map]
+        deleted_schedule_ids = [rid for rid in before_map if rid not in after_map]
+        return {
+            "log_date": log_date,
+            "before_actual": before_actual,
+            "after_actual": after_actual,
+            "before_schedule_items": before_schedule_items,
+            "after_schedule_items": after_schedule_items,
+            "created_schedule_ids": created_schedule_ids,
+            "deleted_schedule_ids": deleted_schedule_ids,
+        }
+
+    def carve_plan_by_actual(
+        self,
+        target_date: str,
+        actual_start_min: int,
+        actual_end_min: int,
+        actual_category: str,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Single-lane enforcement: push unfinished planned work tasks (for free/sleep),
+        then carve/trim/split any remaining overlapping schedule_items in [actual_start_min, actual_end_min)."""
+        s_m = max(0, min(1440, int(actual_start_min)))
+        e_m = max(s_m, min(1440, int(actual_end_min)))
+        plan_conflict: dict[str, Any] = {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+        if actual_category in ("free", "sleep"):
+            plan_conflict = self.handle_plan_vs_actual_conflict(
+                target_date=target_date,
+                actual_start_min=s_m,
+                actual_end_min=e_m,
+                actual_category=actual_category,
+                now_dt=now_dt,
+            )
+
+        now_iso = utc_now_iso()
+        carved_count = 0
+        with self.ctx.db.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM schedule_items
+                WHERE target_date = ? AND status != 'cancelled' AND start_time IS NOT NULL AND start_time != ''
+                ORDER BY start_time ASC, id ASC
+                """,
+                (target_date,),
+            ).fetchall()
+            for r in rows:
+                it = dict(r)
+                ts = time_to_minutes(it["start_time"])
+                te = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, ts + max(5, int(it.get("duration_minutes") or 60)))
+                if te <= ts or max(ts, s_m) >= min(te, e_m):
+                    continue
+                carved_count += 1
+                item_id = int(it["id"])
+                if ts >= s_m and te <= e_m:
+                    conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,))
+                elif ts < s_m and te > e_m:
+                    left_dur = s_m - ts
+                    right_dur = te - e_m
+                    if left_dur >= 5:
+                        conn.execute(
+                            "UPDATE schedule_items SET end_time = ?, duration_minutes = ?, updated_at = ? WHERE id = ?",
+                            (minutes_to_time(s_m), left_dur, now_iso, item_id),
+                        )
+                        if right_dur >= 5:
+                            rs_str = minutes_to_time(e_m)
+                            re_str = "23:59" if te >= 1440 else minutes_to_time(te)
+                            conn.execute(
+                                """
+                                INSERT INTO schedule_items(
+                                    title, item_type, target_date, start_time, end_time,
+                                    duration_minutes, priority, status, source, goal_id,
+                                    location, notes, time_category, fingerprint, created_at, updated_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                                """,
+                                (
+                                    it["title"], it["item_type"], it["target_date"], rs_str, re_str,
+                                    right_dur, it["priority"], it["status"], it["source"], it["goal_id"],
+                                    it["location"], it["notes"], it["time_category"], it["created_at"], now_iso,
+                                ),
+                            )
+                    elif right_dur >= 5:
+                        rs_str = minutes_to_time(e_m)
+                        conn.execute(
+                            "UPDATE schedule_items SET start_time = ?, duration_minutes = ?, updated_at = ? WHERE id = ?",
+                            (rs_str, right_dur, now_iso, item_id),
+                        )
+                    else:
+                        conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,))
+                elif ts < s_m < te <= e_m:
+                    left_dur = s_m - ts
+                    if left_dur >= 5:
+                        conn.execute(
+                            "UPDATE schedule_items SET end_time = ?, duration_minutes = ?, updated_at = ? WHERE id = ?",
+                            (minutes_to_time(s_m), left_dur, now_iso, item_id),
+                        )
+                    else:
+                        conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,))
+                elif s_m <= ts < e_m < te:
+                    right_dur = te - e_m
+                    if right_dur >= 5:
+                        conn.execute(
+                            "UPDATE schedule_items SET start_time = ?, duration_minutes = ?, updated_at = ? WHERE id = ?",
+                            (minutes_to_time(e_m), right_dur, now_iso, item_id),
+                        )
+                    else:
+                        conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,))
+
+        return {"plan_conflict": plan_conflict, "carved_count": carved_count}
+
+    def restore_undo_bundle(
+        self,
+        log_date: str,
+        actual_rows: list[dict[str, Any]],
+        restore_schedule_items: list[dict[str, Any]] | None = None,
+        delete_schedule_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically restore Actual logs + carved/pushed schedule_items for Ctrl+Z / Ctrl+Y."""
+        with self.ctx.db.session() as conn:
+            keep_actual_ids = {int(r["id"]) for r in (actual_rows or []) if r.get("id") is not None}
+            existing_actual_ids = {
+                int(r["id"])
+                for r in conn.execute("SELECT id FROM actual_time_logs WHERE log_date = ?", (log_date,)).fetchall()
+            }
+            for eid in existing_actual_ids - keep_actual_ids:
+                conn.execute("DELETE FROM actual_time_logs WHERE id = ?", (eid,))
+
+            for r in actual_rows or []:
+                rid = r.get("id")
+                exists = False
+                if rid is not None:
+                    exists = conn.execute("SELECT 1 FROM actual_time_logs WHERE id = ?", (int(rid),)).fetchone() is not None
+                if exists:
+                    conn.execute(
+                        """
+                        UPDATE actual_time_logs
+                        SET log_date = ?, start_time = ?, end_time = ?, start_min = ?, end_min = ?,
+                            category = ?, source = ?, task_id = ?, plan_conflict = ?, note = ?, created_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            r.get("log_date") or log_date,
+                            r["start_time"],
+                            r["end_time"],
+                            int(r["start_min"]),
+                            int(r["end_min"]),
+                            r["category"],
+                            r.get("source") or "checkin",
+                            r.get("task_id"),
+                            int(r.get("plan_conflict") or 0),
+                            r.get("note") or "",
+                            r.get("created_at") or utc_now_iso(),
+                            int(rid),
+                        ),
+                    )
+                else:
+                    cols = [
+                        "log_date", "start_time", "end_time", "start_min", "end_min",
+                        "category", "source", "task_id", "plan_conflict", "note", "created_at",
+                    ]
+                    vals = [
+                        r.get("log_date") or log_date,
+                        r["start_time"],
+                        r["end_time"],
+                        int(r["start_min"]),
+                        int(r["end_min"]),
+                        r["category"],
+                        r.get("source") or "checkin",
+                        r.get("task_id"),
+                        int(r.get("plan_conflict") or 0),
+                        r.get("note") or "",
+                        r.get("created_at") or utc_now_iso(),
+                    ]
+                    if rid is not None:
+                        cols = ["id"] + cols
+                        vals = [int(rid)] + vals
+                    placeholders = ", ".join(["?"] * len(cols))
+                    conn.execute(f"INSERT INTO actual_time_logs({', '.join(cols)}) VALUES ({placeholders})", vals)
+
+            for did in delete_schedule_ids or []:
+                conn.execute("DELETE FROM schedule_items WHERE id = ?", (int(did),))
+
+            for it in restore_schedule_items or []:
+                iid = it.get("id")
+                exists = False
+                if iid is not None:
+                    exists = conn.execute("SELECT 1 FROM schedule_items WHERE id = ?", (int(iid),)).fetchone() is not None
+                if exists:
+                    conn.execute(
+                        """
+                        UPDATE schedule_items
+                        SET title = ?, item_type = ?, target_date = ?, start_time = ?, end_time = ?,
+                            duration_minutes = ?, priority = ?, status = ?, source = ?, goal_id = ?,
+                            location = ?, notes = ?, time_category = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            it["title"],
+                            it.get("item_type") or "task",
+                            it.get("target_date") or log_date,
+                            it.get("start_time"),
+                            it.get("end_time"),
+                            int(it.get("duration_minutes") or 60),
+                            int(it.get("priority") or 3),
+                            it.get("status") or "pending",
+                            it.get("source") or "manual",
+                            it.get("goal_id"),
+                            it.get("location") or "",
+                            it.get("notes") or "",
+                            it.get("time_category") or "",
+                            utc_now_iso(),
+                            int(iid),
+                        ),
+                    )
+                else:
+                    cols = [
+                        "title", "item_type", "target_date", "start_time", "end_time",
+                        "duration_minutes", "priority", "status", "source", "goal_id",
+                        "location", "notes", "time_category", "fingerprint", "created_at", "updated_at",
+                    ]
+                    vals = [
+                        it["title"],
+                        it.get("item_type") or "task",
+                        it.get("target_date") or log_date,
+                        it.get("start_time"),
+                        it.get("end_time"),
+                        int(it.get("duration_minutes") or 60),
+                        int(it.get("priority") or 3),
+                        it.get("status") or "pending",
+                        it.get("source") or "manual",
+                        it.get("goal_id"),
+                        it.get("location") or "",
+                        it.get("notes") or "",
+                        it.get("time_category") or "",
+                        None,
+                        it.get("created_at") or utc_now_iso(),
+                        utc_now_iso(),
+                    ]
+                    if iid is not None:
+                        cols = ["id"] + cols
+                        vals = [int(iid)] + vals
+                    placeholders = ", ".join(["?"] * len(cols))
+                    conn.execute(f"INSERT INTO schedule_items({', '.join(cols)}) VALUES ({placeholders})", vals)
+
+        journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
+        return {
+            "ok": True,
+            "analytics": journal_svc.compute_daily_time_analytics(log_date) if journal_svc else None,
+            "performance": journal_svc.compute_period_performance(scope="day", target_date=log_date) if journal_svc else None,
+            "timeline": scheduler_svc.build_daily_timeline(target_date_str=log_date) if scheduler_svc else None,
+        }
+
     def create_actual_log(
         self,
         log_date: str,
@@ -661,7 +1074,7 @@ class ProactiveService:
         note: str = "",
         source: str = "checkin",
     ) -> dict[str, Any]:
-        """Directly create a 5m-snapped Actual log entry (carving overlaps) and refresh analytics."""
+        """Directly create a 5m-snapped Actual log entry (carving Plan & Actual overlaps) and return undo_bundle."""
         cat = (category or "").strip().lower()
         if cat not in ("sleep", "work", "free"):
             raise ValueError("Nhóm Thực tế phải là 'sleep', 'work' hoặc 'free'.")
@@ -669,6 +1082,9 @@ class ProactiveService:
         e_m = 1440 if end_time in ("24:00", "23:59") and time_to_minutes(end_time) >= 1439 else _snap_5_round(time_to_minutes(end_time))
         if e_m <= s_m:
             e_m = min(1440, s_m + 5)
+
+        before_actual = self._snapshot_day_actuals(log_date)
+        before_sched = self._snapshot_day_schedule(log_date)
         log = self._upsert_or_merge_actual_log(
             log_date=log_date,
             start_min=s_m,
@@ -677,12 +1093,17 @@ class ProactiveService:
             source=source,
             note=note,
         )
+        self.carve_plan_by_actual(log_date, s_m, e_m, cat)
+        undo_bundle = self._build_day_undo_bundle(log_date, before_actual, before_sched)
         journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
         return {
             "ok": True,
             "log": log,
+            "undo_bundle": undo_bundle,
             "analytics": journal_svc.compute_daily_time_analytics(log_date) if journal_svc else None,
             "performance": journal_svc.compute_period_performance(scope="day", target_date=log_date) if journal_svc else None,
+            "timeline": scheduler_svc.build_daily_timeline(target_date_str=log_date) if scheduler_svc else None,
         }
 
     def update_actual_log(
@@ -693,19 +1114,17 @@ class ProactiveService:
         category: str | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
-        """Edit an existing Actual block on the 24h ruler (re-carves overlaps & merges neighbors)."""
+        """Edit an existing Actual block on the 24h ruler (re-carves Plan & Actual overlaps, merges neighbors)."""
         with self.ctx.db.session() as conn:
             row = conn.execute("SELECT * FROM actual_time_logs WHERE id = ?", (log_id,)).fetchone()
             if not row:
                 raise ValueError("Không tìm thấy khối Thực tế cần sửa.")
             prev = dict(row)
-            day_before = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM actual_time_logs WHERE log_date = ? ORDER BY start_min ASC, id ASC",
-                    (prev["log_date"],),
-                ).fetchall()
-            ]
+        d_str = prev["log_date"]
+        before_actual = self._snapshot_day_actuals(d_str)
+        before_sched = self._snapshot_day_schedule(d_str)
+
+        with self.ctx.db.session() as conn:
             conn.execute("DELETE FROM actual_time_logs WHERE id = ?", (log_id,))
 
         cat = (category or prev["category"] or "work").strip().lower()
@@ -719,7 +1138,7 @@ class ProactiveService:
             e_m = min(1440, s_m + 5)
 
         updated = self._upsert_or_merge_actual_log(
-            log_date=prev["log_date"],
+            log_date=d_str,
             start_min=s_m,
             end_min=e_m,
             category=cat,
@@ -728,22 +1147,26 @@ class ProactiveService:
             plan_conflict=int(prev.get("plan_conflict") or 0),
             note=note if note is not None else "",
         )
+        self.carve_plan_by_actual(d_str, s_m, e_m, cat)
+        undo_bundle = self._build_day_undo_bundle(d_str, before_actual, before_sched)
         u_s = int(updated.get("start_min", s_m))
         u_e = int(updated.get("end_min", e_m))
         affected_previous = [
             r
-            for r in day_before
+            for r in before_actual
             if int(r["id"]) == log_id or (int(r["start_min"]) < u_e and int(r["end_min"]) > u_s)
         ]
         journal_svc = self.ctx.get_service("journal")
-        d_str = prev["log_date"]
+        scheduler_svc = self.ctx.get_service("scheduler")
         return {
             "ok": True,
             "log": updated,
             "previous": prev,
             "affected_previous": affected_previous,
+            "undo_bundle": undo_bundle,
             "analytics": journal_svc.compute_daily_time_analytics(d_str) if journal_svc else None,
             "performance": journal_svc.compute_period_performance(scope="day", target_date=d_str) if journal_svc else None,
+            "timeline": scheduler_svc.build_daily_timeline(target_date_str=d_str) if scheduler_svc else None,
         }
 
     def delete_actual_log(self, log_id: int) -> dict[str, Any]:
@@ -971,6 +1394,8 @@ class ProactiveService:
 
         slot_s = _snap_5_floor(now_min)
         slot_e = min(1440, slot_s + 15)
+        before_actual = self._snapshot_day_actuals(today_str)
+        before_sched = self._snapshot_day_schedule(today_str)
 
         if (
             not was_paused
@@ -1005,15 +1430,16 @@ class ProactiveService:
             )
             block_s, block_e = int(confirmed_log["start_min"]), int(confirmed_log["end_min"])
 
-        # Plan vs. Actual conflict check (auto-push conflicting unfinished planned work tasks later today)
-        if cat in ("free", "sleep"):
-            plan_conflict_res = self.handle_plan_vs_actual_conflict(
-                target_date=today_str,
-                actual_start_min=block_s,
-                actual_end_min=block_e,
-                actual_category=cat,
-                now_dt=now,
-            )
+        # Single-lane enforcement: push conflicting unfinished planned work tasks (free/sleep) & carve overlapped Plan
+        carve_res = self.carve_plan_by_actual(
+            target_date=today_str,
+            actual_start_min=block_s,
+            actual_end_min=block_e,
+            actual_category=cat,
+            now_dt=now,
+        )
+        plan_conflict_res = carve_res["plan_conflict"]
+        undo_bundle = self._build_day_undo_bundle(today_str, before_actual, before_sched)
 
         # Resolve any active pending gap cleanly & lock out re-asking for this period
         resolved_ids = list(st.get("resolved_gap_ids") or [])
@@ -1034,6 +1460,7 @@ class ProactiveService:
         st["last_answered_min"] = now_min
         st["last_category"] = cat
         st["last_active_min"] = now_min
+        st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
         st["pings_since_mood"] = int(st.get("pings_since_mood") or 0) + 1
         self._schedule_next_prompts(st, cat, now)
         self._save_state(st)
@@ -1054,6 +1481,7 @@ class ProactiveService:
             "needs_split": conflict_split_gap is not None,
             "conflict_gap": conflict_split_gap,
             "plan_conflict": plan_conflict_res,
+            "undo_bundle": undo_bundle,
             "cadence": cadence,
             "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
             "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
@@ -1077,6 +1505,8 @@ class ProactiveService:
         all_pushed: list[dict[str, Any]] = []
         last_cat = None
         last_end_min = None
+        before_actual = self._snapshot_day_actuals(resolved_date)
+        before_sched = self._snapshot_day_schedule(resolved_date)
 
         for seg in segments:
             cat = str(seg.get("category") or "").strip().lower()
@@ -1102,15 +1532,16 @@ class ProactiveService:
             logged.append(row)
             last_cat = cat
             last_end_min = e_min
-            if cat in ("free", "sleep"):
-                c_res = self.handle_plan_vs_actual_conflict(
-                    target_date=resolved_date,
-                    actual_start_min=s_min,
-                    actual_end_min=e_min,
-                    actual_category=cat,
-                    now_dt=now,
-                )
-                all_pushed.extend(c_res.get("pushed_tasks") or [])
+            carve_res = self.carve_plan_by_actual(
+                target_date=resolved_date,
+                actual_start_min=s_min,
+                actual_end_min=e_min,
+                actual_category=cat,
+                now_dt=now,
+            )
+            all_pushed.extend(carve_res["plan_conflict"].get("pushed_tasks") or [])
+
+        undo_bundle = self._build_day_undo_bundle(resolved_date, before_actual, before_sched)
 
         st = self._load_state()
         resolved_ids = list(st.get("resolved_gap_ids") or [])
@@ -1126,6 +1557,7 @@ class ProactiveService:
         st["pending_gap"] = None
         st["active_date"] = resolved_date
         st["last_active_min"] = now.hour * 60 + now.minute
+        st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
         eff_cat = last_cat or str(st.get("last_category") or "work")
         st["last_category"] = eff_cat
         st["last_answered_date"] = resolved_date
@@ -1145,6 +1577,7 @@ class ProactiveService:
             "logged_count": len(logged),
             "logged_segments": logged,
             "pushed_tasks": all_pushed,
+            "undo_bundle": undo_bundle,
             "cadence": cadence,
             "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
             "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
@@ -1585,6 +2018,15 @@ class ProactiveService:
         if consume:
             sent_list.append(night_key)
             st["sleep_warnings_sent"] = sent_list[-40:]
+            if tier == 4:
+                ssr = dict(st.get("short_sleep_records") or {})
+                ssr[anchor["wake_date"]] = {
+                    "hours": round(rem, 2),
+                    "minutes": int(round(rem * 60)),
+                    "source": "red_warning",
+                    "detected_at": now.isoformat(timespec="seconds"),
+                }
+                st["short_sleep_records"] = ssr
             self._save_state(st)
 
         if anchor.get("earliest_event_title"):
@@ -1602,6 +2044,355 @@ class ProactiveService:
             "wake_anchor": anchor,
             "title": f"Cảnh báo giấc ngủ (Mức {tier}/4)",
             "message": f"{reason} {headline}",
+        }
+
+    # ==================== 6B. CAUSAL MIDDAY NAP RECOVERY & SHUTDOWN SLEEP ====================
+    def find_midday_nap_slot(
+        self,
+        target_date: str,
+        duration_minutes: int = 45,
+        min_start_min: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Find a free 5m-snapped midday slot on target_date (preferring 11:30-14:00, fallback 11:00-15:30)."""
+        dur = max(15, min(120, int(duration_minutes or 45)))
+        target_d = date.fromisoformat(target_date)
+        busy: list[tuple[int, int]] = []
+        with self.ctx.db.session() as conn:
+            sched_rows = conn.execute(
+                """
+                SELECT start_time, end_time, duration_minutes, item_type
+                FROM schedule_items
+                WHERE target_date = ? AND status != 'cancelled' AND start_time IS NOT NULL AND start_time != ''
+                """,
+                (target_date,),
+            ).fetchall()
+            for r in sched_rows:
+                if r["item_type"] == "free_optimized":
+                    continue
+                s = time_to_minutes(r["start_time"])
+                e = time_to_minutes(r["end_time"]) if r["end_time"] else min(1440, s + max(5, int(r["duration_minutes"] or 60)))
+                if e > s:
+                    busy.append((s, e))
+
+            routines = conn.execute("SELECT * FROM fixed_routines WHERE is_active = 1").fetchall()
+            ov_rows = conn.execute(
+                "SELECT * FROM daily_routine_overrides WHERE override_date = ?",
+                (target_date,),
+            ).fetchall()
+            overrides = {row["routine_key"]: dict(row) for row in ov_rows}
+            for rt in routines:
+                if not routine_applies_to_date(rt["days_of_week"] or "daily", target_d):
+                    continue
+                rk = f"routine-{rt['id']}"
+                ov = overrides.get(rk)
+                st_str = ov["start_time"] if ov else rt["start_time"]
+                et_str = ov["end_time"] if ov else rt["end_time"]
+                s = time_to_minutes(st_str)
+                e = time_to_minutes(et_str)
+                if e > s:
+                    busy.append((s, e))
+
+            actual_rows = conn.execute(
+                "SELECT start_min, end_min FROM actual_time_logs WHERE log_date = ?",
+                (target_date,),
+            ).fetchall()
+            for al in actual_rows:
+                as_m, ae_m = int(al["start_min"]), int(al["end_min"])
+                if ae_m > as_m:
+                    busy.append((as_m, ae_m))
+
+        # Merge busy intervals
+        busy.sort()
+        merged: list[tuple[int, int]] = []
+        for s, e in busy:
+            if not merged or s > merged[-1][1]:
+                merged.append((s, e))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+
+        def _search_window(w_start: int, w_end: int) -> dict[str, Any] | None:
+            eff_start = w_start
+            if min_start_min is not None:
+                eff_start = max(w_start, _snap_5_ceil(int(min_start_min), min_val=0))
+            if eff_start + dur > w_end:
+                return None
+            cur = eff_start
+            for bs, be in merged:
+                if be <= cur:
+                    continue
+                if bs >= w_end:
+                    break
+                if bs - cur >= dur:
+                    cand_s = ((cur + 4) // 5) * 5
+                    if cand_s + dur <= bs and cand_s + dur <= w_end:
+                        return {
+                            "start_min": cand_s,
+                            "end_min": cand_s + dur,
+                            "start_time": minutes_to_time(cand_s),
+                            "end_time": minutes_to_time(cand_s + dur),
+                            "duration_minutes": dur,
+                        }
+                cur = max(cur, be)
+            cand_s = ((cur + 4) // 5) * 5
+            if cand_s + dur <= w_end:
+                return {
+                    "start_min": cand_s,
+                    "end_min": cand_s + dur,
+                    "start_time": minutes_to_time(cand_s),
+                    "end_time": minutes_to_time(cand_s + dur),
+                    "duration_minutes": dur,
+                }
+            return None
+
+        # Priority 11:30 - 14:00 (690..840), fallback 11:00 - 15:30 (660..930)
+        slot = _search_window(690, 840)
+        if slot:
+            return {**slot, "in_priority_window": True}
+        slot_fb = _search_window(660, 930)
+        if slot_fb:
+            return {**slot_fb, "in_priority_window": False}
+        return None
+
+    def check_nap_recovery_suggestion(self, now_dt: datetime | None = None) -> dict[str, Any] | None:
+        """If last night's sleep was <= 5h (red warning or night shutdown), suggest a midday recovery nap (30/45/60p)."""
+        now = now_dt or datetime.now()
+        now_min = now.hour * 60 + now.minute
+        if not (360 <= now_min <= 870):  # 06:00 .. 14:30
+            return None
+
+        today_str = now.strftime("%Y-%m-%d")
+        st = self._load_state()
+        if today_str in list(st.get("nap_suggestions_handled") or []):
+            return None
+
+        rec = (st.get("short_sleep_records") or {}).get(today_str)
+        src = None
+        sleep_h = None
+        if rec:
+            src = str(rec.get("source") or "red_warning")
+            sleep_h = float(rec.get("hours") or 0)
+            if src != "red_warning" and sleep_h > 5.0:
+                return None
+            if src == "red_warning" and sleep_h > 6.0:
+                return None
+        else:
+            # Also check actual shutdown_sleep logged before 10:00 today
+            with self.ctx.db.session() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT start_min, end_min FROM actual_time_logs
+                    WHERE log_date = ? AND category = 'sleep' AND source = 'shutdown_sleep' AND start_min < 600
+                    """,
+                    (today_str,),
+                ).fetchall()
+            tot_m = sum(max(0, int(r["end_min"]) - int(r["start_min"])) for r in rows)
+            if not (0 < tot_m <= 300):
+                return None
+            src = "shutdown_sleep"
+            sleep_h = round(tot_m / 60.0, 2)
+
+        min_s = now_min if now_min > 690 else None
+        options: list[dict[str, Any]] = []
+        for dur in (30, 45, 60):
+            slot = self.find_midday_nap_slot(today_str, duration_minutes=dur, min_start_min=min_s)
+            if slot:
+                options.append(slot)
+        if not options:
+            return None
+
+        default_opt = next((o for o in options if o["duration_minutes"] == 45), options[0])
+        h_lbl = f"{sleep_h:.1f}h" if sleep_h is not None else "≤ 5h"
+        return {
+            "type": "nap_suggestion",
+            "date": today_str,
+            "source": src,
+            "last_night_sleep_hours": sleep_h,
+            "default_duration": default_opt["duration_minutes"],
+            "default_slot": default_opt,
+            "options": options,
+            "title": "Đề xuất Ngủ bù trưa",
+            "message": (
+                f"Đêm qua ngủ chỉ ~{h_lbl} (≤ 5 tiếng). Trưa nay anh trống khung "
+                f"{default_opt['start_time']}–{default_opt['end_time']}, chèn Ngủ bù {default_opt['duration_minutes']}p nhé?"
+            ),
+        }
+
+    def respond_nap_suggestion(
+        self,
+        action: str,
+        duration_minutes: int = 45,
+        start_time: str | None = None,
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Accept ('accept' / Ôkê) or dismiss ('dismiss' / Vứt) the causal midday nap recovery card."""
+        now = now_dt or datetime.now()
+        d_str = target_date or now.strftime("%Y-%m-%d")
+        act = (action or "").strip().lower()
+
+        st = self._load_state()
+        handled = list(st.get("nap_suggestions_handled") or [])
+        if d_str not in handled:
+            handled.append(d_str)
+        st["nap_suggestions_handled"] = handled[-20:]
+
+        if act in ("dismiss", "reject", "vut"):
+            self._save_state(st)
+            return {"ok": True, "dismissed": True, "date": d_str}
+
+        dur = int(duration_minutes or 45)
+        if dur not in (30, 45, 60):
+            dur = 45
+        if start_time:
+            s_m = _snap_5_round(time_to_minutes(start_time))
+            e_m = min(1440, s_m + dur)
+        else:
+            now_min = now.hour * 60 + now.minute
+            slot = self.find_midday_nap_slot(d_str, duration_minutes=dur, min_start_min=now_min if now_min > 690 else None)
+            if not slot:
+                raise ValueError("Không còn khoảng trống buổi trưa phù hợp để chèn Ngủ bù.")
+            s_m = int(slot["start_min"])
+            e_m = int(slot["end_min"])
+
+        before_actual = self._snapshot_day_actuals(d_str)
+        before_sched = self._snapshot_day_schedule(d_str)
+        log = self._upsert_or_merge_actual_log(
+            log_date=d_str,
+            start_min=s_m,
+            end_min=e_m,
+            category="sleep",
+            source="nap_recovery",
+            note=f"Ngủ bù trưa ({dur}p)",
+        )
+        self.carve_plan_by_actual(d_str, s_m, e_m, "sleep", now_dt=now)
+        undo_bundle = self._build_day_undo_bundle(d_str, before_actual, before_sched)
+        st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
+        self._save_state(st)
+
+        journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
+        return {
+            "ok": True,
+            "accepted": True,
+            "log": log,
+            "undo_bundle": undo_bundle,
+            "analytics": journal_svc.compute_daily_time_analytics(d_str, now_dt=now) if journal_svc else None,
+            "performance": journal_svc.compute_period_performance(scope="day", target_date=d_str, now_dt=now) if journal_svc else None,
+            "timeline": scheduler_svc.build_daily_timeline(target_date_str=d_str, now_dt=now) if scheduler_svc else None,
+        }
+
+    def respond_shutdown_sleep(
+        self,
+        action: str,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Confirm ('confirm' / Ôkê), adjust ('adjust' / Chỉnh lại) or dismiss a night shutdown/sleep gap."""
+        now = now_dt or datetime.now()
+        st = self._load_state()
+        sd = st.get("pending_shutdown_sleep")
+        act = (action or "").strip().lower()
+        d_str = target_date or (sd.get("date") if sd else None) or now.strftime("%Y-%m-%d")
+
+        resolved_ids = list(st.get("resolved_gap_ids") or [])
+        if sd and sd.get("gap_id") and sd["gap_id"] not in resolved_ids:
+            resolved_ids.append(sd["gap_id"])
+        st["resolved_gap_ids"] = resolved_ids[-30:]
+        st["pending_shutdown_sleep"] = None
+
+        if act == "dismiss":
+            self._save_state(st)
+            return {"ok": True, "dismissed": True}
+
+        s_str = start_time or (sd.get("start_time") if sd else "00:00")
+        e_str = end_time or (sd.get("end_time") if sd else now.strftime("%H:%M"))
+        s_m = _snap_5_floor(time_to_minutes(s_str))
+        e_m = 1440 if e_str in ("24:00", "23:59") and time_to_minutes(e_str) >= 1439 else min(1440, _snap_5_round(time_to_minutes(e_str)))
+
+        cross_mid = s_m >= e_m
+        if not cross_mid and sd and sd.get("cross_midnight") and not start_time and not end_time:
+            cross_mid = True
+
+        before_actual = self._snapshot_day_actuals(d_str)
+        before_sched = self._snapshot_day_schedule(d_str)
+        logs: list[dict[str, Any]] = []
+
+        if cross_mid:
+            prev_d = (date.fromisoformat(d_str) - timedelta(days=1)).isoformat()
+            total_sleep_m = max(15, (1440 - s_m) + e_m)
+            if 1440 - s_m >= 5:
+                logs.append(
+                    self._upsert_or_merge_actual_log(
+                        log_date=prev_d,
+                        start_min=s_m,
+                        end_min=1440,
+                        category="sleep",
+                        source="shutdown_sleep",
+                        note=f"Ngủ qua đêm ({minutes_to_time(s_m)}–24:00)",
+                    )
+                )
+                self.carve_plan_by_actual(prev_d, s_m, 1440, "sleep", now_dt=now)
+            if e_m >= 5:
+                logs.append(
+                    self._upsert_or_merge_actual_log(
+                        log_date=d_str,
+                        start_min=0,
+                        end_min=e_m,
+                        category="sleep",
+                        source="shutdown_sleep",
+                        note=f"Ngủ thực tế qua đêm (00:00–{minutes_to_time(e_m)})",
+                    )
+                )
+                self.carve_plan_by_actual(d_str, 0, e_m, "sleep", now_dt=now)
+        else:
+            if e_m <= s_m:
+                e_m = min(1440, s_m + 15)
+            total_sleep_m = max(5, e_m - s_m)
+            logs.append(
+                self._upsert_or_merge_actual_log(
+                    log_date=d_str,
+                    start_min=s_m,
+                    end_min=e_m,
+                    category="sleep",
+                    source="shutdown_sleep",
+                    note=f"Ngủ thực tế ({minutes_to_time(s_m)}–{'24:00' if e_m >= 1440 else minutes_to_time(e_m)})",
+                )
+            )
+            self.carve_plan_by_actual(d_str, s_m, e_m, "sleep", now_dt=now)
+
+        undo_bundle = self._build_day_undo_bundle(d_str, before_actual, before_sched)
+        total_h = round(total_sleep_m / 60.0, 2)
+        ssr = dict(st.get("short_sleep_records") or {})
+        if total_sleep_m <= 300:
+            ssr[d_str] = {
+                "hours": total_h,
+                "minutes": total_sleep_m,
+                "source": "shutdown_sleep",
+                "detected_at": now.isoformat(timespec="seconds"),
+            }
+        elif ssr.get(d_str, {}).get("source") == "shutdown_sleep":
+            ssr.pop(d_str, None)
+        st["short_sleep_records"] = ssr
+        st["resolved_gap_until"] = now.isoformat(timespec="seconds")
+        st["last_heartbeat_at"] = now.isoformat(timespec="seconds")
+        self._save_state(st)
+
+        nap_sug = self.check_nap_recovery_suggestion(now_dt=now)
+        journal_svc = self.ctx.get_service("journal")
+        scheduler_svc = self.ctx.get_service("scheduler")
+        return {
+            "ok": True,
+            "logs": logs,
+            "log": logs[-1] if logs else None,
+            "total_sleep_minutes": total_sleep_m,
+            "total_sleep_hours": total_h,
+            "nap_suggestion": nap_sug,
+            "undo_bundle": undo_bundle,
+            "analytics": journal_svc.compute_daily_time_analytics(d_str, now_dt=now) if journal_svc else None,
+            "performance": journal_svc.compute_period_performance(scope="day", target_date=d_str, now_dt=now) if journal_svc else None,
+            "timeline": scheduler_svc.build_daily_timeline(target_date_str=d_str, now_dt=now) if scheduler_svc else None,
         }
 
     # ==================== 7. PROACTIVE POLL & WINDOWS TOAST DISPATCH ====================
@@ -1633,7 +2424,15 @@ class ProactiveService:
         if hb.get("is_idle") or not cadence.get("enabled"):
             return base_resp
 
-        # Priority 1: Genuinely unresolved Idle / Absence Gap Recovery
+        # Priority 1A: Overnight Shutdown/Sleep confirmation
+        if hb.get("pending_shutdown_sleep"):
+            return {
+                **base_resp,
+                "should_prompt": True,
+                "prompt": {"type": "shutdown_sleep", **hb["pending_shutdown_sleep"]},
+            }
+
+        # Priority 1: Genuinely unresolved Idle / Absence / Daytime Shutdown Gap Recovery
         if hb.get("pending_gap"):
             return {
                 **base_resp,
@@ -1649,6 +2448,16 @@ class ProactiveService:
                     **base_resp,
                     "should_prompt": True,
                     "prompt": sw,
+                }
+
+        # Priority 1C: Causal Midday Nap Recovery (when last night's sleep <= 5h)
+        if not force_status:
+            nap_sug = self.check_nap_recovery_suggestion(now_dt=now)
+            if nap_sug:
+                return {
+                    **base_resp,
+                    "should_prompt": True,
+                    "prompt": nap_sug,
                 }
 
         # HARD COOLDOWN GATE: before next_inapp_prompt_at, strictly FORBID popping up another prompt unless forced!

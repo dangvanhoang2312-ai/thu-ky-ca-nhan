@@ -67,6 +67,7 @@ def main() -> None:
     parser.add_argument("--browser", action="store_true", help="Mở bằng trình duyệt thay vì cửa sổ desktop pywebview")
     parser.add_argument("--no-browser", action="store_true", help="Không tự mở cửa sổ/trình duyệt")
     parser.add_argument("--headless", action="store_true", help="Chạy server nền thuần (tắt GUI, Tray và Hotkey)")
+    parser.add_argument("--start-minimized", action="store_true", help="Khởi động ẩn xuống khay hệ thống (System Tray)")
     args = parser.parse_args()
 
     preliminary = load_config(port=args.port)
@@ -87,6 +88,7 @@ def main() -> None:
             try:
                 win.show()
                 win.restore()
+                win.maximize()
                 return
             except Exception:
                 pass
@@ -163,6 +165,7 @@ def main() -> None:
         height=700,
         min_size=(860, 560),
         maximized=True,
+        hidden=bool(args.start_minimized),
         background_color="#0b0f17",
     )
     state["window"] = window
