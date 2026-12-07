@@ -2399,3 +2399,211 @@ def test_v214_inline_text_edit_3group_auto_classify_and_realtime_24h_aggregation
     assert "openInlineTextEdit" in app_js and "saveInlineBlockTextEdit" in app_js
     assert "openZigzagInlineEdit" in app_js and "formatHoursClean" in app_js
 
+
+def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(client_and_ctx):
+    client, ctx, _tmp = client_and_ctx
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+
+    today_d = _date.today()
+    today_iso = today_d.isoformat()
+    tomorrow_iso = (today_d + _td(days=1)).isoformat()
+    yesterday_iso = (today_d - _td(days=1)).isoformat()
+
+    # 1. Voice/Text target-date auto-detection: 'hôm nay' -> Today; 'ngày mai' OR omitted -> Tomorrow; untimed stays untimed
+    p_today = client.post(
+        "/api/voice/plan",
+        json={"transcript": "Hôm nay 9h đến 10h học thuật toán, ngoài ra dọn bàn học"},
+    ).json()
+    assert p_today["target_date"] == today_iso
+    assert p_today["detected_date_label"] == "Hôm nay"
+    assert len(p_today["proposed_items"]) == 2
+    assert any(it["start_time"] == "09:00" and it["end_time"] == "10:00" for it in p_today["proposed_items"])
+    assert any(it["start_time"] is None and "dọn bàn học" in it["title"].lower() for it in p_today["proposed_items"])
+
+    p_default_tmr = client.post(
+        "/api/voice/plan",
+        json={"transcript": "9h đến 10h30 code backend, mua sách tiếng Anh"},
+    ).json()
+    assert p_default_tmr["target_date"] == tomorrow_iso
+    assert p_default_tmr["detected_date_label"] == "Ngày mai"
+    assert any(it["start_time"] is None for it in p_default_tmr["proposed_items"])
+
+    # Approve untimed item -> stored in untimed_tasks for Zigzag & Lịch trình
+    app_res = client.post("/api/voice/apply", json={"items": p_today["proposed_items"]}).json()
+    assert app_res["saved_count"] == 2
+    tl_check = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    assert any("dọn bàn học" in u["title"].lower() for u in tl_check["untimed_tasks"])
+    # Default flexible 15-min summary block exists on timeline & ruler
+    assert any(b.get("routine_key") == "daily-summary-15m" for b in tl_check["timeline"])
+
+    # 2. Dynamic Flow Cadence (Work = 0.5x freq / 2x interval; Free = 1.2x freq; Windows Toast = 2x interval) & Settings
+    client.patch("/api/preferences", json={"proactive": {"base_interval_minutes": 10, "idle_threshold_minutes": 5}})
+    proactive = ctx.get_service("proactive")
+    assert proactive is not None
+
+    cad0 = client.get("/api/proactive/cadence").json()
+    assert cad0["in_app_interval_minutes"] == 10.0
+    assert cad0["toast_interval_minutes"] == 20.0
+
+    # Two consecutive 'work' answers (09:00 & 09:15) -> logs 09:00-09:15 to Actual & halves frequency (20m in-app, 40m toast)!
+    r1 = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 9, 0))
+    assert r1["cadence"]["in_app_interval_minutes"] == 20.0
+    assert r1["cadence"]["toast_interval_minutes"] == 40.0
+    r2 = proactive.respond_status_checkin("work", now_dt=_dt(today_d.year, today_d.month, today_d.day, 9, 15))
+    assert r2["confirmed_interval"] is not None
+    assert r2["confirmed_interval"]["start_time"] == "09:00"
+    assert r2["confirmed_interval"]["end_time"] == "09:15"
+    assert r2["confirmed_interval"]["category"] == "work"
+
+    # Windows Toast 3-button dispatch + silent loopback callback
+    toast_out = client.post("/api/proactive/dispatch-toast?force=true").json()
+    assert toast_out["sent"] is True
+    btns = toast_out["payload"]["buttons"]
+    assert len(btns) == 3
+    assert [b["label"] for b in btns] == ["Cố định / Ngủ", "Học tập & Làm việc", "Sinh hoạt & Rảnh"]
+    cb_res = client.get("/api/proactive/toast-action?category=free&channel=toast&silent=1")
+    assert cb_res.status_code == 200
+    assert "window.close()" in cb_res.text
+    cad_free = client.get("/api/proactive/cadence").json()
+    assert round(cad_free["in_app_interval_minutes"], 2) == round(10.0 / 1.2, 2)
+    assert round(cad_free["toast_interval_minutes"], 2) == round((10.0 / 1.2) * 2.0, 2)
+
+    # 3. Idle pause (no phantom hours) & Return question + Batch multi-15m chunk resolution
+    hb_idle = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 10), idle_seconds=600)
+    assert hb_idle["is_idle"] is True and hb_idle["paused"] is True
+    hb_back = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 45), idle_seconds=2)
+    assert hb_back["is_idle"] is False
+    gap = hb_back["pending_gap"]
+    assert gap is not None
+    assert "Nãy giờ anh làm gì mà không trả lời em?" in gap["message"]
+    assert len(gap["suggested_chunks"]) >= 2
+
+    # Batch-split gap into 2 chunks at once (10:00-10:15 work, 10:15-10:45 free)
+    res_gap = client.post(
+        "/api/proactive/resolve-gap",
+        json={
+            "target_date": today_iso,
+            "segments": [
+                {"start_time": "10:00", "end_time": "10:15", "category": "work"},
+                {"start_time": "10:15", "end_time": "10:45", "category": "free"},
+            ],
+        },
+    ).json()
+    assert res_gap["ok"] is True and res_gap["logged_count"] == 2
+
+    # 4. Plan vs. Actual conflict: playing ('free') during scheduled work task (14:00-15:00) -> logs conflict & auto-pushes task later!
+    planned_task = client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Viết báo cáo thực tập",
+            "target_date": today_iso,
+            "start_time": "14:00",
+            "end_time": "15:00",
+            "item_type": "task",
+            "priority": 3,
+        },
+    ).json()
+    conflict_res = proactive.handle_plan_vs_actual_conflict(
+        target_date=today_iso,
+        actual_start_min=14 * 60,
+        actual_end_min=14 * 60 + 30,
+        actual_category="free",
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 14, 30),
+    )
+    assert conflict_res["conflict_detected"] is True
+    assert len(conflict_res["pushed_tasks"]) == 1
+    assert conflict_res["pushed_tasks"][0]["id"] == planned_task["id"]
+    assert conflict_res["pushed_tasks"][0]["new_start"] >= "14:30"
+
+    # 5. Proactive Task Check 3 options: 'done' (Flow celebration), 'partial', 'not_done' (+1 laziness & push tomorrow)
+    t_done = client.post(
+        "/api/scheduler/items",
+        json={"title": "Hoàn thiện slide thuyết trình", "target_date": today_iso, "start_time": "11:00", "end_time": "12:00"},
+    ).json()
+    res_done = client.post("/api/proactive/task-check", json={"task_id": t_done["id"], "decision": "done"}).json()
+    assert res_done["ok"] is True and res_done["celebration"]
+    assert client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["stats"]["done_tasks"] >= 1
+
+    t_part = client.post(
+        "/api/scheduler/items",
+        json={"title": "Đọc chương 5 hệ điều hành", "target_date": today_iso, "start_time": "15:30", "end_time": "16:30"},
+    ).json()
+    res_part = client.post(
+        "/api/proactive/task-check",
+        json={"task_id": t_part["id"], "decision": "partial", "completed_minutes": 30},
+    ).json()
+    assert res_part["ok"] is True and res_part["completed_minutes"] == 30 and res_part["remaining_minutes"] == 30
+
+    t_lazy = client.post(
+        "/api/scheduler/items",
+        json={"title": "Làm bài tập mạng máy tính", "target_date": today_iso, "start_time": "17:00", "end_time": "18:00"},
+    ).json()
+    res_lazy = client.post("/api/proactive/task-check", json={"task_id": t_lazy["id"], "decision": "not_done"}).json()
+    assert res_lazy["laziness_added"] == 1
+    assert res_lazy["ask_push_tomorrow"] is True
+    assert res_lazy["follow_up_question"] == "Đẩy vào hôm sau nhé anh?"
+    push_tmr = client.post(f"/api/proactive/task-push-tomorrow/{t_lazy['id']}").json()
+    assert push_tmr["ok"] is True and push_tmr["new_date"] == tomorrow_iso
+
+    # 6. Actual-based Performance across Day / Week / Month (strictly Actual work, NOT phantom planned hours)
+    perf_day = client.get(f"/api/journal/performance?scope=day&target_date={today_iso}").json()
+    perf_week = client.get(f"/api/journal/performance?scope=week&target_date={today_iso}").json()
+    perf_month = client.get(f"/api/journal/performance?scope=month&target_date={today_iso}").json()
+    assert perf_day["scope"] == "day" and perf_day["actual_work_minutes"] >= 120
+    assert perf_day["laziness_count"] >= 2  # plan_conflict + not_done
+    assert perf_day["efficiency_pct"] == round(perf_day["actual_work_minutes"] * 100.0 / perf_day["target_work_minutes"], 1)
+    assert perf_week["scope"] == "week" and perf_week["laziness_count"] >= 2
+    assert perf_month["scope"] == "month" and perf_month["actual_work_minutes"] >= perf_day["actual_work_minutes"]
+
+    # 7. Summary Reminder max 2x after 21:00 & max 2x next morning if yesterday missed -> turns OFF once summarized!
+    eve_time = _dt(today_d.year, today_d.month, today_d.day, 21, 15)
+    e1 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
+    e2 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
+    e3 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
+    assert e1 is not None and e1["message"] == "Anh ơi vào tổng kết ngày đi" and e1["reminder_number"] == 1
+    assert e2 is not None and e2["reminder_number"] == 2
+    assert e3 is None  # Strictly max 2 times!
+
+    morn_time = _dt(today_d.year, today_d.month, today_d.day, 8, 30)
+    m1 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
+    m2 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
+    m3 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
+    assert m1 is not None and m1["message"] == "Anh ơi hôm qua chưa tổng kết kìa"
+    assert m2 is not None and m2["reminder_number"] == 2
+    assert m3 is None  # Strictly max 2 times!
+
+    # Once summarized, reminders stay OFF immediately (even if counter reset)
+    client.post("/api/journal/summary", json={"target_date": today_iso})
+    client.post("/api/journal/summary", json={"target_date": yesterday_iso})
+    assert proactive.check_summary_reminder(now_dt=eve_time, consume=False) is None
+    assert proactive.check_summary_reminder(now_dt=morn_time, consume=False) is None
+
+    # 8. Compact Mood logging & Personal Self-Reflection Q&A via main /api/qa/ask (local SQLite, zero web call)
+    mood_res = client.post("/api/proactive/mood", json={"mood_label": "focused", "note": "Vào guồng code rất mượt"}).json()
+    assert mood_res["ok"] is True and "**" in mood_res["entry"]["compact_note"]
+
+    qa_work = client.post("/api/qa/ask", json={"question": "Hôm nay mình đã làm được gì thế?"}).json()
+    assert qa_work["search_engine"] == "local_self_analytics"
+    assert "Hoàn thiện slide thuyết trình" in qa_work["answer"]
+
+    qa_mood = client.post("/api/qa/ask", json={"question": "Cảm xúc hôm nay của mình biến động như thế nào?"}).json()
+    assert qa_mood["search_engine"] == "local_self_analytics"
+    assert "Tập trung" in qa_mood["answer"]
+
+    qa_lazy = client.post("/api/qa/ask", json={"question": "Tuần này mình lười bao nhiêu lần?"}).json()
+    assert qa_lazy["search_engine"] == "local_self_analytics"
+    assert "Lười / lệch kế hoạch" in qa_lazy["answer"]
+
+    # 9. Frontend asset checks (proactive corner card, Day/Week/Month tabs, Actual bar, zero raw emojis)
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+    assert 'id="proactive-corner-card"' in index_html
+    assert 'id="perf-scope-tabs"' in index_html
+    assert 'id="pref-proactive-interval"' in index_html
+    assert ".proactive-corner-card" in styles_css and ".ruler-actual-bar" in styles_css
+    assert "setupProactiveAssistant" in app_js and "loadPeriodPerformance" in app_js
+    assert "submitProactiveTaskCheck" in app_js and "submitProactiveGapChunks" in app_js
+
+

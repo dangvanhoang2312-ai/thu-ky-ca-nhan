@@ -9,6 +9,7 @@ from modules.capture import CaptureModule
 from modules.goals import GoalsModule
 from modules.journal import JournalModule
 from modules.notifier import NotifierModule
+from modules.proactive import ProactiveModule
 from modules.qa import QAModule
 from modules.scheduler import SchedulerModule
 from modules.voice import VoiceModule
@@ -32,6 +33,7 @@ def build_default_modules(
         ),
         QAModule(),
         JournalModule(),
+        ProactiveModule(send_os_toast=send_os_toast),
         NotifierModule(
             enable_tray=enable_tray,
             send_os_toast=send_os_toast,

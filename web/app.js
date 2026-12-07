@@ -83,7 +83,16 @@ const state = {
   zigzagInlineEditIdx: null, // index in state.zigzagNodes
   rulerSelection: null,   // { startMin, endMin, blockIndices: [] }
   rulerClipboard: null,   // { baseStartMin, items: [...] }
-  pendingVoiceApproval: null, // { target_date, confirmation_prompt, items: [...] }
+  pendingVoiceApproval: null, // { target_date, detected_date_label, confirmation_prompt, items: [...] }
+  perfScope: "day",       // "day" | "week" | "month"
+  lastPerfData: null,
+  lastUntimedItems: [],
+  proactivePrompt: null,
+  proactiveCadence: null,
+  proactiveCollapsed: false,
+  proactiveGapSplitMode: false,
+  proactivePendingTomorrowTaskId: null,
+  lastUserActivityAt: Date.now(),
 };
 
 function classifyUrgency(targetDateStr, itemType = "task") {
@@ -1514,11 +1523,73 @@ async function loadTimeAnalytics() {
   } catch (_) {}
 }
 
+async function loadPeriodPerformance(scope = state.perfScope || "day") {
+  state.perfScope = scope;
+  document.querySelectorAll(".perf-scope-tab").forEach((b) => b.classList.toggle("active", b.dataset.pscope === scope));
+  try {
+    const perf = await api(`/api/journal/performance?scope=${encodeURIComponent(scope)}&target_date=${encodeURIComponent(state.selectedDate || getLocalDateStr())}`);
+    state.lastPerfData = perf;
+    renderPeriodPerformance(perf);
+  } catch (_) {}
+}
+
+function renderPeriodPerformance(perf) {
+  if (!perf) return;
+  const pctEl = document.getElementById("perf-actual-pct");
+  const hrsEl = document.getElementById("perf-actual-hours");
+  const lazyEl = document.getElementById("perf-laziness-badge");
+  const fillEl = document.getElementById("perf-actual-bar-fill");
+  const goalEl = document.getElementById("perf-goal-summary-line");
+  const pct = Math.max(0, Number(perf.efficiency_pct || 0));
+  const lazy = Number(perf.laziness_count || 0);
+  const scopeTag = perf.scope === "week" ? "Tuần" : perf.scope === "month" ? "Tháng" : "Ngày";
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  if (hrsEl) hrsEl.textContent = `Thực làm (${scopeTag}): ${formatHoursClean(perf.actual_work_hours)} / ${formatHoursClean(perf.target_work_hours)}`;
+  if (lazyEl) {
+    lazyEl.textContent = `Lười / lệch: ${lazy} lần`;
+    lazyEl.classList.toggle("is-zero", lazy === 0);
+  }
+  if (fillEl) fillEl.style.width = `${Math.min(100, pct)}%`;
+  if (goalEl) {
+    const goals = (perf.goal_progress || []).filter((g) => g.total_tasks > 0);
+    if (goals.length) {
+      goalEl.textContent = `Mục tiêu: ${goals.slice(0, 2).map((g) => `${g.title} (${g.done_tasks}/${g.total_tasks})`).join(" • ")}`;
+    } else {
+      goalEl.textContent = `${perf.completed_tasks_count || 0}/${perf.total_tasks_count || 0} việc hoàn thành • Xếp lịch: ${formatHoursClean(perf.planned_work_hours)}`;
+    }
+  }
+  if (perf.scope !== "day" && Array.isArray(perf.daily_breakdown)) {
+    renderAnalyticsHistory(
+      perf.daily_breakdown.map((d) => ({
+        date: d.date,
+        work_hours: d.planned_work_hours,
+        actual_real_work_hours: d.actual_work_hours,
+        actual_efficiency_pct: d.efficiency_pct,
+        work_vs_8h: d.efficiency_pct,
+        sleep_hours: d.sleep_hours,
+        free_hours: d.free_hours,
+        laziness_count: d.laziness_count,
+        completed_count: d.completed_count,
+        total_count: d.total_count,
+        completed_minutes: Math.round((d.actual_work_hours || 0) * 60),
+        completed_tasks: [],
+      }))
+    );
+  }
+}
+
 async function loadAnalyticsHistory() {
   const listEl = document.getElementById("analytics-history-list");
   if (!listEl) return;
   try {
-    const rows = await api("/api/journal/analytics-history?limit=14");
+    if (state.perfScope && state.perfScope !== "day") {
+      await loadPeriodPerformance(state.perfScope);
+      return;
+    }
+    const [rows] = await Promise.all([
+      api("/api/journal/analytics-history?limit=14"),
+      loadPeriodPerformance("day"),
+    ]);
     renderAnalyticsHistory(rows);
   } catch (_) {}
 }
@@ -1537,10 +1608,13 @@ function renderAnalyticsHistory(rows) {
   listEl.innerHTML = items
     .map((r) => {
       const isSelected = r.date === state.selectedDate;
-      const pct = Math.min(100, Math.max(0, Number(r.work_vs_8h || 0)));
+      const effPct = Number(r.actual_efficiency_pct ?? r.work_vs_8h ?? 0);
+      const pct = Math.min(100, Math.max(0, effPct));
       const dayTag = r.date === todayIso ? "Hôm nay" : formatDayMonth(r.date);
       const doneList = Array.isArray(r.completed_tasks) ? r.completed_tasks : [];
       const doneMins = Number(r.completed_minutes || 0);
+      const lazyCnt = Number(r.laziness_count || 0);
+      const realH = r.actual_real_work_hours ?? 0;
       const doneHtml = doneList.length
         ? `<div class="hist-done-list">${doneList
             .slice(0, 4)
@@ -1554,12 +1628,12 @@ function renderAnalyticsHistory(rows) {
         <button type="button" class="perf-hist-card ${isSelected ? "active" : ""}" onclick="selectAnalyticsHistoryDate('${esc(r.date)}')">
           <div class="section-row">
             <strong>${esc(dayTag)}${r.date === todayIso ? ` (${esc(formatDayMonth(r.date))})` : ""}</strong>
-            <span class="badge ${pct >= 80 ? "badge-note" : "badge-info"}">${pct}%</span>
+            <span class="badge ${pct >= 80 ? "badge-note" : "badge-info"}" title="Hiệu suất tính theo thời gian thực sự làm (Actual)">Thực ${pct}%</span>
           </div>
           <div class="perf-hist-bar"><div class="perf-hist-fill" style="width:${pct}%;"></div></div>
           <div class="section-row muted-xs">
-            <span>Học: ${r.work_hours}h • Ngủ: ${r.sleep_hours}h • Rảnh: ${r.free_hours}h</span>
-            <span>${r.completed_count}/${r.total_count}${doneMins ? ` (${doneMins}p)` : ""}</span>
+            <span>Thực: ${realH}h • Kế hoạch: ${r.work_hours}h • Ngủ: ${r.sleep_hours}h</span>
+            <span>${r.completed_count}/${r.total_count}${lazyCnt ? ` • Lười: ${lazyCnt}` : (doneMins ? ` (${doneMins}p)` : "")}</span>
           </div>
           ${doneHtml}
         </button>
@@ -1701,11 +1775,20 @@ function renderTimeAnalytics(data) {
         <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
       </div>
     `;
+    const actualBarsHtml = (data.actual_blocks || [])
+      .map((ab) => {
+        const durMin = Math.max(10, Number(ab.end_min || 0) - Number(ab.start_min || 0));
+        const topPct = (Number(ab.start_min || 0) / 1440) * 100;
+        const hPct = Math.max(0.8, (durMin / 1440) * 100);
+        const conflictCls = ab.plan_conflict ? "is-conflict" : "";
+        return `<div class="ruler-actual-bar cat-${esc(ab.category || "work")} ${conflictCls}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="Thực tế: ${esc(ab.start_time)}–${esc(ab.end_time)} (${esc(timeGroupLabel(ab.category))})${ab.plan_conflict ? " • Lệch kế hoạch" : ""}"></div>`;
+      })
+      .join("");
     const marqueeHtml =
       state.rulerSelection && state.rulerSelection.endMin > state.rulerSelection.startMin
         ? `<div class="ruler-marquee-box" style="top:${((state.rulerSelection.startMin / 1440) * 100).toFixed(2)}%;height:${Math.max(1.04, ((state.rulerSelection.endMin - state.rulerSelection.startMin) / 1440) * 100).toFixed(2)}%;"></div>`
         : "";
-    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + nowBoxHtml;
+    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + actualBarsHtml + nowBoxHtml;
     renderRulerSelectionToolbar();
   }
 }
@@ -2454,6 +2537,7 @@ async function loadTimeline() {
   for (const u of data.untimed_tasks || []) {
     state.scheduleById[u.id] = { ...u, item_id: u.id };
   }
+  state.lastUntimedItems = data.untimed_tasks || [];
   renderNextAction(data.next_action);
   renderConflicts(data.conflicts);
   renderOverdueDrawer(data.overdue_pending || []);
@@ -2535,8 +2619,19 @@ function renderZigzagRoadmap(blocks) {
   const cnt = document.getElementById("zigzag-count");
   if (!box) return;
 
-  // Strictly real daily tasks/routines only (never weekly goals or filler suggestions)
-  let nodes = (blocks || []).filter((b) => b.item_type !== "free_optimized" && !b.goal_scope);
+  // Include real daily timed blocks AND untimed tasks (never weekly goals or filler suggestions)
+  const untimedAsNodes = (state.lastUntimedItems || []).map((u) => ({
+    ...u,
+    id: `item-${u.id}`,
+    item_id: u.id,
+    start_time: u.start_time || "",
+    end_time: u.end_time || "",
+    is_untimed: true,
+  }));
+  let nodes = [
+    ...(blocks || []).filter((b) => b.item_type !== "free_optimized" && !b.goal_scope),
+    ...untimedAsNodes,
+  ];
   const customOrder = state.customZigzagOrderByDate[state.selectedDate];
   if (Array.isArray(customOrder) && customOrder.length) {
     const rankMap = new Map(customOrder.map((k, idx) => [String(k), idx]));
@@ -2578,6 +2673,7 @@ function renderZigzagRoadmap(blocks) {
         .map(({ node: b, flatIdx }, cIdx) => {
           const isDone = b.status === "done";
           const isItem = Boolean(b.item_id);
+          const isUntimed = Boolean(b.is_untimed || (!b.start_time && isItem));
           const urg = classifyUrgency(state.selectedDate, b.item_type);
           const colorCls = urg.cls;
           const cardCol = isRev ? 7 - cIdx * 2 : cIdx * 2 + 1;
@@ -2586,10 +2682,10 @@ function renderZigzagRoadmap(blocks) {
             ? `<button type="button" class="check-btn zigzag-node-check ${isDone ? "checked" : ""}" onclick="event.stopPropagation(); markItemDone(${b.item_id}, '${isDone ? "pending" : "done"}')" title="Đánh dấu xong">${svgIcon("check", true)}</button>`
             : "";
           const editCtrl = (isItem || b.routine_key)
-            ? `<button type="button" class="zigzag-node-edit" onclick="event.stopPropagation(); openZigzagInlineEdit(${flatIdx})" title="Sửa chữ & phân nhóm">${svgIcon("edit", true)}</button>`
+            ? `<button type="button" class="zigzag-node-edit" onclick="event.stopPropagation(); openZigzagInlineEdit(${flatIdx})" title="Sửa tên, khung giờ & phân nhóm">${svgIcon("edit", true)}</button>`
             : "";
-          const clickAttr = isItem
-            ? `onclick="jumpToTimelineItem(${b.item_id})"`
+          const clickAttr = (isItem || b.routine_key)
+            ? `onclick="openZigzagInlineEdit(${flatIdx})"`
             : `onclick="switchMainTab('schedule')"`;
           const dblClickAttr = (isItem || b.routine_key)
             ? `ondblclick="event.stopPropagation(); openZigzagInlineEdit(${flatIdx})"`
@@ -2599,7 +2695,7 @@ function renderZigzagRoadmap(blocks) {
               ? `<span class="zigzag-arrow" style="grid-column:${arrowCol};grid-row:1;">${arrowSvg(dir)}</span>`
               : "";
           return `
-            <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""}"
+            <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""} ${isUntimed ? "is-untimed" : ""}"
                  style="grid-column:${cardCol};grid-row:1;"
                  draggable="true"
                  data-zz-idx="${flatIdx}"
@@ -2610,7 +2706,7 @@ function renderZigzagRoadmap(blocks) {
                  ondragend="onZigzagDragEnd(event)"
                  ${clickAttr}
                  ${dblClickAttr}
-                 title="${esc(b.title)} (Kéo-thả đổi vị trí • Double-click hoặc bấm bút chì để sửa chữ)">
+                 title="${esc(b.title)}${isUntimed ? " (Chưa gán giờ — Click để sửa tên/giờ/nhóm)" : ` (${esc(b.start_time)}–${esc(b.end_time)}) • Click sửa tên/giờ/nhóm • Kéo-thả đổi vị trí`}">
               ${editCtrl}
               ${checkCtrl}
               <span class="zigzag-node-title">${esc(b.title)}</span>
@@ -2631,10 +2727,17 @@ function renderZigzagRoadmap(blocks) {
   if (state.zigzagInlineEditIdx !== null && nodes[state.zigzagInlineEditIdx]) {
     const edNode = nodes[state.zigzagInlineEditIdx];
     const curCat = edNode.time_category || edNode.category || "";
+    const stVal = edNode.start_time || "";
+    const enVal = edNode.end_time === "24:00" ? "23:59" : (edNode.end_time || "");
     const barHtml = `
       <div id="zigzag-inline-edit-bar" class="zigzag-inline-edit-bar" onclick="event.stopPropagation()">
-        <div class="muted-xs">Sửa ô "${esc(edNode.title)}" (${esc(edNode.start_time || "")}${edNode.end_time ? `–${esc(edNode.end_time)}` : ""})</div>
+        <div class="muted-xs">Sửa nhanh ô "${esc(edNode.title)}" ${stVal ? `(${esc(stVal)}–${esc(enVal)})` : "(Chưa gán giờ)"}</div>
         <input type="text" id="zz-edit-title" value="${esc(edNode.title || "")}" placeholder="Nhập tên công việc (Enter lưu, Esc hủy)..." onkeydown="handleZigzagInlineKey(event, ${state.zigzagInlineEditIdx})" />
+        <div class="zigzag-inline-time-row">
+          <input type="time" id="zz-edit-start" value="${esc(stVal)}" title="Giờ bắt đầu (để trống nếu chưa xếp giờ)" />
+          <span class="muted-xs">–</span>
+          <input type="time" id="zz-edit-end" value="${esc(enVal)}" title="Giờ kết thúc" />
+        </div>
         <select id="zz-edit-cat" title="Phân nhóm biểu đồ 24h">
           <option value="">Tự động (${esc(timeGroupLabel(curCat))})</option>
           <option value="sleep">Cố định / Ngủ</option>
@@ -2651,7 +2754,7 @@ function renderZigzagRoadmap(blocks) {
   }
 }
 
-async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
+async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "", rawStart = null, rawEnd = null) {
   const cleanTitle = String(rawTitle || "").trim();
   if (!cleanTitle) {
     showBanner("Tên công việc không được để trống.", true);
@@ -2663,12 +2766,25 @@ async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
       const prev = state.scheduleById[block.item_id] || block;
       const undoPrev = {
         title: prev.title,
+        start_time: prev.start_time || null,
+        end_time: prev.end_time || null,
+        duration_minutes: prev.duration_minutes || 60,
         time_category: prev.time_category || "",
       };
       const patch = {
         title: cleanTitle,
         time_category: rawCategory || "",
       };
+      if (rawStart !== null) {
+        if (rawStart) {
+          const sM = hhmmToMin(rawStart);
+          const eM = rawEnd ? hhmmToMin(rawEnd) : Math.min(1440, sM + Math.max(15, prev.duration_minutes || 60));
+          const dur = eM > sM ? eM - sM : Math.max(15, prev.duration_minutes || 60);
+          patch.start_time = rawStart;
+          patch.end_time = rawEnd || minToHHMM(Math.min(1439, sM + dur));
+          patch.duration_minutes = dur;
+        }
+      }
       const patched = await api(`/api/scheduler/items/${block.item_id}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
@@ -2678,7 +2794,7 @@ async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
         id: block.item_id,
         patch: undoPrev,
         redo_patch: patch,
-        label: `Sửa chữ "${cleanTitle}"`,
+        label: `Sửa "${cleanTitle}"`,
       });
       state.inlineTextEditKey = null;
       state.zigzagInlineEditIdx = null;
@@ -2692,8 +2808,8 @@ async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
         override_date: targetDate,
         routine_key: block.routine_key,
         title: cleanTitle,
-        start_time: block.start_time || "00:00",
-        end_time: block.end_time || "08:00",
+        start_time: (rawStart && rawStart.trim()) ? rawStart.trim() : (block.start_time || "00:00"),
+        end_time: (rawEnd && rawEnd.trim()) ? rawEnd.trim() : (block.end_time || "08:00"),
         category: rawCategory || "",
       };
       const res = await api("/api/scheduler/routine-override", {
@@ -2706,7 +2822,7 @@ async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "") {
         routine_key: block.routine_key,
         prior_override: res?.previous_override || null,
         redo_override: payload,
-        label: `Sửa chữ "${cleanTitle}"`,
+        label: `Sửa "${cleanTitle}"`,
       });
       state.inlineTextEditKey = null;
       state.zigzagInlineEditIdx = null;
@@ -2750,8 +2866,16 @@ window.saveZigzagInlineEdit = async (idx) => {
   const node = (state.zigzagNodes || [])[idx];
   const inp = document.getElementById("zz-edit-title");
   const catSel = document.getElementById("zz-edit-cat");
+  const sInp = document.getElementById("zz-edit-start");
+  const eInp = document.getElementById("zz-edit-end");
   if (!node || !inp) return;
-  await saveInlineBlockTextEdit(node, inp.value, catSel ? catSel.value : "");
+  await saveInlineBlockTextEdit(
+    node,
+    inp.value,
+    catSel ? catSel.value : "",
+    sInp ? sInp.value : null,
+    eInp ? eInp.value : null
+  );
 };
 
 window.onZigzagDragStart = (e, idx) => {
@@ -4030,19 +4154,17 @@ function setupQuickActionBar() {
     const text = (overrideText !== null ? overrideText : input.value).trim();
     if (!text) return showBanner("Hãy nói hoặc nhập kế hoạch trước.", true);
 
-    setTimelineDateToToday(false);
-    const today = getLocalDateStr();
-
     try {
       const proposal = await api("/api/voice/plan", {
         method: "POST",
-        body: JSON.stringify({ transcript: text, target_date: today }),
+        body: JSON.stringify({ transcript: text }),
       });
       state.lastVoiceProposal = proposal;
       if (proposal.proposed_items?.length) {
         renderVoiceApprovalBanner(proposal);
         input.value = "";
-        showBanner(`AI đã tách ${proposal.proposed_items.length} nhiệm vụ chờ ký chủ duyệt (Ôkê / Vứt).`);
+        const dLbl = proposal.detected_date_label || formatDayMonth(proposal.target_date);
+        showBanner(`AI đã tách ${proposal.proposed_items.length} nhiệm vụ cho ${dLbl} chờ ký chủ duyệt (Ôkê / Vứt).`);
       } else {
         showBanner("Chưa nhận diện được nhiệm vụ cụ thể từ câu nói.", true);
       }
@@ -4171,7 +4293,7 @@ function setupQuickActionBar() {
       idleLabel: "Mic",
       activeLabel: "Dừng",
       mode: "auto",
-      getTargetDate: () => getLocalDateStr(),
+      getTargetDate: () => null,
       onTranscript: async (spoken) => {
         if (micStatus) micStatus.textContent = "";
         await routeUnifiedCommand(spoken);
@@ -5306,6 +5428,11 @@ function populatePreferencesForm(prefs) {
   setVal("pref-sleep-end", m.sleep_end || "08:00");
   setVal("pref-ruler-step", prefs.ruler?.step_minutes || 15);
   setVal("pref-conflict-policy", prefs.conflict_policy || "carve");
+
+  const pro = prefs.proactive || {};
+  setChk("pref-proactive-enabled", pro.enabled !== false);
+  setVal("pref-proactive-interval", pro.base_interval_minutes ?? 10);
+  setVal("pref-proactive-idle", pro.idle_threshold_minutes ?? 5);
 }
 
 function collectPreferencesFromUI() {
@@ -5338,6 +5465,11 @@ function collectPreferencesFromUI() {
       show_history: chk("pref-show-history"),
       show_knowledge_review: chk("pref-show-kr"),
       show_finish_estimate: chk("pref-show-finish"),
+    },
+    proactive: {
+      enabled: chk("pref-proactive-enabled"),
+      base_interval_minutes: Math.max(1, Math.min(60, Number(val("pref-proactive-interval", 10)) || 10)),
+      idle_threshold_minutes: Math.max(1, Math.min(60, Number(val("pref-proactive-idle", 5)) || 5)),
     },
   };
 }
@@ -5395,6 +5527,23 @@ function setupPreferencesHandlers() {
 
   document.getElementById("btn-save-prefs")?.addEventListener("click", handleSavePrefs);
   document.getElementById("btn-save-prefs-rules")?.addEventListener("click", handleSavePrefs);
+  document.getElementById("btn-save-prefs-proactive")?.addEventListener("click", async () => {
+    await handleSavePrefs();
+    await pollProactivePrompt(false);
+  });
+  document.getElementById("btn-ask-proactive-now")?.addEventListener("click", async () => {
+    closeSettingsModal();
+    state.proactiveCollapsed = false;
+    await pollProactivePrompt(true);
+  });
+  document.getElementById("btn-trigger-proactive-toast")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/proactive/dispatch-toast?force=true", { method: "POST" });
+      showBanner(res.sent ? "Đã gửi Windows Toast 3 nút tương tác!" : "Chưa gửi được Toast.");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
 
   document.getElementById("btn-reset-prefs")?.addEventListener("click", async () => {
     try {
@@ -5628,8 +5777,15 @@ function renderVoiceApprovalBanner(proposal) {
     box.innerHTML = "";
     return;
   }
+  const todayIso = getLocalDateStr();
+  const tmrIso = shiftIsoDate(todayIso, 1);
+  const resolvedD = proposal.target_date || tmrIso;
+  const dLabel =
+    proposal.detected_date_label ||
+    (resolvedD === todayIso ? "Hôm nay" : resolvedD === tmrIso ? "Ngày mai" : formatDayMonth(resolvedD));
   state.pendingVoiceApproval = {
-    target_date: proposal.target_date || getLocalDateStr(),
+    target_date: resolvedD,
+    detected_date_label: dLabel,
     confirmation_prompt:
       proposal.confirmation_prompt ||
       "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",
@@ -5637,6 +5793,17 @@ function renderVoiceApprovalBanner(proposal) {
   };
   paintVoiceApprovalBanner();
 }
+
+window.setVoiceApprovalDate = (which) => {
+  const pend = state.pendingVoiceApproval;
+  if (!pend) return;
+  const todayIso = getLocalDateStr();
+  const nextIso = which === "today" ? todayIso : shiftIsoDate(todayIso, 1);
+  pend.target_date = nextIso;
+  pend.detected_date_label = which === "today" ? "Hôm nay" : "Ngày mai";
+  for (const it of pend.items) it.target_date = nextIso;
+  paintVoiceApprovalBanner();
+};
 
 function paintVoiceApprovalBanner() {
   const box = document.getElementById("voice-approval-banner");
@@ -5649,6 +5816,8 @@ function paintVoiceApprovalBanner() {
     state.pendingVoiceApproval = null;
     return;
   }
+  const todayIso = getLocalDateStr();
+  const isTodayTarget = pend.target_date === todayIso;
   const allGoals = [
     ...(state.goalsByScope?.week || []).map((g) => ({ ...g, _lbl: `[Tuần] ${g.title}` })),
     ...Object.values(state.goalsById || {})
@@ -5657,7 +5826,7 @@ function paintVoiceApprovalBanner() {
   ];
   const rowsHtml = pend.items
     .map((it, idx) => {
-      const win = it.start_time ? `${it.start_time}–${it.end_time || ""}` : `Linh hoạt (${it.duration_minutes || 60}p)`;
+      const win = it.start_time ? `${it.start_time}–${it.end_time || ""}` : `Chưa xếp giờ (Sơ đồ lộ trình)`;
       const goalOpts = [
         `<option value="">Không gắn mục tiêu</option>`,
         ...allGoals.map(
@@ -5688,6 +5857,13 @@ function paintVoiceApprovalBanner() {
 
   box.classList.remove("hidden");
   box.innerHTML = `
+    <div class="voice-date-bar">
+      <span class="voice-date-pill">${svgIcon("calendar", true)} Ngày đích: <strong>${esc(pend.detected_date_label || formatDayMonth(pend.target_date))} (${esc(formatDayMonth(pend.target_date))})</strong></span>
+      <div class="row-actions" style="margin:0;">
+        <button type="button" class="btn ${isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('today')">Hôm nay</button>
+        <button type="button" class="btn ${!isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('tomorrow')">Ngày mai</button>
+      </div>
+    </div>
     <div class="voice-approval-list">${rowsHtml}</div>
     <div class="voice-approval-footer">
       <div class="voice-approval-prompt">${esc(pend.confirmation_prompt)}</div>
@@ -5834,6 +6010,354 @@ window.deleteLexiconItem = async (id) => {
   await loadVoiceLexicon();
 };
 
+/* ==================== PROACTIVE FLOW ASSISTANT (BOTTOM-LEFT CORNER) & DAY/WEEK/MONTH PERF ==================== */
+function renderProactiveCornerCard() {
+  const card = document.getElementById("proactive-corner-card");
+  const mini = document.getElementById("proactive-corner-mini");
+  const miniLbl = document.getElementById("proactive-mini-label");
+  if (!card || !mini) return;
+
+  const prompt = state.proactivePrompt;
+  const cad = state.proactiveCadence || {};
+  const enabled = cad.enabled !== false;
+
+  if (!enabled) {
+    card.classList.add("hidden");
+    mini.classList.add("hidden");
+    return;
+  }
+
+  const flowBadge = cad.flow_mode === "deep_flow"
+    ? `Flow ${cad.in_app_interval_minutes}p`
+    : cad.flow_mode === "nudge_back"
+      ? `Nhắc ${cad.in_app_interval_minutes}p`
+      : `${cad.in_app_interval_minutes || 10}p`;
+
+  if (!prompt || state.proactiveCollapsed) {
+    card.classList.add("hidden");
+    mini.classList.remove("hidden");
+    if (miniLbl) miniLbl.textContent = prompt ? "Thư ký đang hỏi..." : `Thư ký • ${flowBadge}`;
+    return;
+  }
+
+  mini.classList.add("hidden");
+  card.classList.remove("hidden");
+
+  let bodyHtml = "";
+  if (prompt.type === "status_check") {
+    bodyHtml = `
+      <div class="proactive-corner-msg">${esc(prompt.message || "Hiện tại anh đang làm gì?")}</div>
+      <div class="proactive-btn-grid">
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('sleep')">Cố định / Ngủ</button>
+        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveStatus('work')">Học tập &amp; Làm việc</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('free')">Sinh hoạt &amp; Rảnh</button>
+      </div>
+    `;
+  } else if (prompt.type === "idle_gap") {
+    const chunks = Array.isArray(prompt.suggested_chunks) ? prompt.suggested_chunks : [];
+    const splitHtml = state.proactiveGapSplitMode && chunks.length
+      ? `
+        <div class="proactive-gap-chunks" id="proactive-gap-chunks">
+          ${chunks
+            .map(
+              (c, idx) => `
+              <div class="proactive-chunk-row" data-chunk-idx="${idx}">
+                <span>${esc(c.start_time)}–${esc(c.end_time)}</span>
+                <select id="pro-chunk-cat-${idx}">
+                  <option value="sleep" ${c.category === "sleep" ? "selected" : ""}>Cố định / Ngủ</option>
+                  <option value="work" ${c.category === "work" ? "selected" : ""}>Học tập &amp; Làm</option>
+                  <option value="free" ${c.category === "free" ? "selected" : ""}>Sinh hoạt &amp; Rảnh</option>
+                </select>
+              </div>`
+            )
+            .join("")}
+        </div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveGapChunks()">Lưu tất cả khung (${chunks.length})</button>
+          <button type="button" class="btn btn-ghost btn-xs" onclick="toggleProactiveGapSplit(false)">Gộp lại 1 nhóm</button>
+        </div>
+      `
+      : `
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('sleep')">Cố định / Ngủ</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveGapWhole('work')">Học tập &amp; Làm</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('free')">Sinh hoạt &amp; Rảnh</button>
+        </div>
+        ${chunks.length > 1 ? `<button type="button" class="btn btn-ghost btn-xs" onclick="toggleProactiveGapSplit(true)">Chia nhiều khung 15p để chọn cùng lúc (${chunks.length} khung)</button>` : ""}
+      `;
+    bodyHtml = `
+      <div class="proactive-corner-msg">${esc(prompt.message)}</div>
+      ${splitHtml}
+    `;
+  } else if (prompt.type === "task_check") {
+    if (state.proactivePendingTomorrowTaskId === prompt.task_id) {
+      bodyHtml = `
+        <div class="proactive-corner-msg">${esc(prompt.follow_up_msg || "Đẩy vào hôm sau nhé anh?")}</div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-primary btn-xs" onclick="confirmPushTaskTomorrow(${prompt.task_id}, true)">Ôkê</button>
+          <button type="button" class="btn btn-ghost btn-xs" onclick="confirmPushTaskTomorrow(${prompt.task_id}, false)">Vứt</button>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="proactive-corner-msg">${esc(prompt.message)}</div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-success btn-xs" onclick="submitProactiveTaskCheck(${prompt.task_id}, 'done')">Làm rồi</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveTaskCheck(${prompt.task_id}, 'partial')">Mới làm một phần</button>
+          <button type="button" class="btn btn-danger btn-xs" onclick="submitProactiveTaskCheck(${prompt.task_id}, 'not_done')">Chưa làm</button>
+        </div>
+      `;
+    }
+  } else if (prompt.type === "summary_reminder") {
+    bodyHtml = `
+      <div class="proactive-corner-msg">${esc(prompt.message)}</div>
+      <div class="proactive-btn-grid">
+        <button type="button" class="btn btn-primary btn-xs" onclick="openDailySummaryFromProactive('${esc(prompt.target_date || "")}')">Tổng kết ngay (15p)</button>
+        <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Để lát nữa</button>
+      </div>
+    `;
+  } else if (prompt.type === "mood_check") {
+    bodyHtml = `
+      <div class="proactive-corner-msg">${esc(prompt.message || "Lúc này trạng thái và cảm xúc của anh thế nào?")}</div>
+      <div class="proactive-btn-grid">
+        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveMood('focused')">Tập trung</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveMood('happy')">Vui / Khỏe</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveMood('calm')">Ổn</button>
+        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('tired')">Mệt</button>
+        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('stressed')">Áp lực</button>
+        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('distracted')">Xao nhãng</button>
+      </div>
+      <input type="text" id="pro-mood-note" placeholder="Ghi nhanh vài chữ (tùy chọn)..." style="font-size:0.75rem;padding:4px 7px;" />
+    `;
+  }
+
+  card.innerHTML = `
+    <div class="proactive-corner-head">
+      <span class="proactive-corner-title">${svgIcon("sparkles", true)} Thư ký hỏi thăm</span>
+      <div style="display:flex;align-items:center;gap:4px;">
+        <span class="proactive-cadence-pill" title="Tần suất trong app (Windows Toast giãn gấp đôi)">${esc(flowBadge)}</span>
+        <button type="button" class="btn-icon" onclick="collapseProactiveCard()" title="Thu gọn xuống góc dưới trái">${svgIcon("x", true)}</button>
+      </div>
+    </div>
+    ${bodyHtml}
+  `;
+}
+
+window.collapseProactiveCard = () => {
+  state.proactiveCollapsed = true;
+  renderProactiveCornerCard();
+};
+
+window.dismissProactiveCard = () => {
+  state.proactivePrompt = null;
+  state.proactivePendingTomorrowTaskId = null;
+  renderProactiveCornerCard();
+};
+
+window.toggleProactiveGapSplit = (flag) => {
+  state.proactiveGapSplitMode = Boolean(flag);
+  renderProactiveCornerCard();
+};
+
+window.submitProactiveStatus = async (category) => {
+  try {
+    const res = await api("/api/proactive/respond", {
+      method: "POST",
+      body: JSON.stringify({ category, channel: "in_app" }),
+    });
+    state.proactiveCadence = res.cadence || state.proactiveCadence;
+    if (res.needs_split && res.conflict_gap) {
+      state.proactivePrompt = { type: "idle_gap", ...res.conflict_gap };
+      state.proactiveGapSplitMode = true;
+    } else {
+      state.proactivePrompt = null;
+      state.proactiveGapSplitMode = false;
+    }
+    renderProactiveCornerCard();
+    if (res.analytics) renderTimeAnalytics(res.analytics);
+    await reloadCurrentScheduleScope();
+    const pushed = res.plan_conflict?.pushed_tasks || [];
+    if (pushed.length) {
+      showBanner(`Ghi nhận Thực tế: ${timeGroupLabel(category)} • Tự đẩy ${pushed.length} việc chưa làm sang khung rảnh sau.`);
+    } else {
+      const nxtM = res.cadence?.in_app_interval_minutes || 10;
+      showBanner(`Đã ghi nhận: ${timeGroupLabel(category)} (nhịp hỏi tiếp theo: ${nxtM}p).`);
+    }
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.submitProactiveGapWhole = async (category) => {
+  const p = state.proactivePrompt;
+  if (!p) return;
+  try {
+    const res = await api("/api/proactive/resolve-gap", {
+      method: "POST",
+      body: JSON.stringify({
+        target_date: p.date || state.selectedDate || getLocalDateStr(),
+        segments: [{ start_time: p.start_time, end_time: p.end_time, category }],
+      }),
+    });
+    state.proactivePrompt = null;
+    state.proactiveGapSplitMode = false;
+    state.proactiveCadence = res.cadence || state.proactiveCadence;
+    renderProactiveCornerCard();
+    if (res.analytics) renderTimeAnalytics(res.analytics);
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã cập nhật khoảng ${p.start_time}–${p.end_time} vào nhóm ${timeGroupLabel(category)}.`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.submitProactiveGapChunks = async () => {
+  const p = state.proactivePrompt;
+  const chunks = Array.isArray(p?.suggested_chunks) ? p.suggested_chunks : [];
+  if (!chunks.length) return;
+  const segments = chunks.map((c, idx) => ({
+    start_time: c.start_time,
+    end_time: c.end_time,
+    category: document.getElementById(`pro-chunk-cat-${idx}`)?.value || c.category || "free",
+  }));
+  try {
+    const res = await api("/api/proactive/resolve-gap", {
+      method: "POST",
+      body: JSON.stringify({
+        target_date: p.date || state.selectedDate || getLocalDateStr(),
+        segments,
+      }),
+    });
+    state.proactivePrompt = null;
+    state.proactiveGapSplitMode = false;
+    state.proactiveCadence = res.cadence || state.proactiveCadence;
+    renderProactiveCornerCard();
+    if (res.analytics) renderTimeAnalytics(res.analytics);
+    await reloadCurrentScheduleScope();
+    showBanner(`Đã lưu đồng loạt ${res.logged_count || segments.length} khung thời gian thực tế!`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.submitProactiveTaskCheck = async (taskId, decision) => {
+  try {
+    const res = await api("/api/proactive/task-check", {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskId, decision }),
+    });
+    if (decision === "not_done" && res.ask_push_tomorrow) {
+      state.proactivePendingTomorrowTaskId = taskId;
+      if (state.proactivePrompt) {
+        state.proactivePrompt.follow_up_msg = `${res.message} ${res.follow_up_question || "Đẩy vào hôm sau nhé anh?"}`;
+      }
+      renderProactiveCornerCard();
+    } else {
+      state.proactivePrompt = null;
+      state.proactivePendingTomorrowTaskId = null;
+      renderProactiveCornerCard();
+    }
+    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner(res.message || "Đã cập nhật trạng thái công việc.");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.confirmPushTaskTomorrow = async (taskId, accept) => {
+  state.proactivePendingTomorrowTaskId = null;
+  state.proactivePrompt = null;
+  renderProactiveCornerCard();
+  if (!accept) {
+    showBanner("Đã giữ nguyên việc trong ngày hôm nay.");
+    return;
+  }
+  try {
+    const res = await api(`/api/proactive/task-push-tomorrow/${taskId}`, { method: "POST" });
+    pushUndoRecord({
+      kind: "schedule_patch",
+      id: taskId,
+      patch: { target_date: res.old_date },
+      redo_patch: { target_date: res.new_date },
+      label: "Đẩy việc sang ngày mai",
+    });
+    await reloadCurrentScheduleScope();
+    showBanner(`${res.message} (Ctrl+Z để hoàn tác)`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.openDailySummaryFromProactive = async (targetDate) => {
+  state.proactivePrompt = null;
+  renderProactiveCornerCard();
+  if (targetDate && targetDate !== state.selectedDate) {
+    await window.selectAnalyticsHistoryDate(targetDate);
+  }
+  await generateAndShowDailySummary();
+};
+
+window.submitProactiveMood = async (moodLabel) => {
+  const note = document.getElementById("pro-mood-note")?.value?.trim() || "";
+  try {
+    const res = await api("/api/proactive/mood", {
+      method: "POST",
+      body: JSON.stringify({ mood_label: moodLabel, note }),
+    });
+    state.proactivePrompt = null;
+    renderProactiveCornerCard();
+    showBanner(`Đã lưu trạng thái cảm xúc: ${res.label_vi || moodLabel}`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+async function pollProactivePrompt(forceStatus = false) {
+  try {
+    const idleSec = Math.max(0, Math.floor((Date.now() - (state.lastUserActivityAt || Date.now())) / 1000));
+    const url = `/api/proactive/poll?idle_seconds=${idleSec}${forceStatus ? "&force_status=true" : ""}`;
+    const res = await api(url);
+    state.proactiveCadence = res.cadence || state.proactiveCadence;
+    if (res.prompt) {
+      state.proactivePrompt = res.prompt;
+      if (forceStatus) state.proactiveCollapsed = false;
+    }
+    renderProactiveCornerCard();
+  } catch (_) {}
+}
+
+function setupProactiveAssistant() {
+  document.querySelectorAll("#perf-scope-tabs .perf-scope-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sc = btn.dataset.pscope || "day";
+      loadPeriodPerformance(sc);
+      if (sc === "day") loadAnalyticsHistory();
+    });
+  });
+
+  document.getElementById("proactive-corner-mini")?.addEventListener("click", async () => {
+    state.proactiveCollapsed = false;
+    if (!state.proactivePrompt) {
+      await pollProactivePrompt(true);
+    } else {
+      renderProactiveCornerCard();
+    }
+  });
+
+  const markActivity = () => {
+    state.lastUserActivityAt = Date.now();
+  };
+  ["pointerdown", "keydown", "mousemove"].forEach((ev) => {
+    window.addEventListener(ev, markActivity, { passive: true });
+  });
+
+  // Initial lightweight cadence fetch + periodic poll every 60s
+  setTimeout(() => pollProactivePrompt(false), 1800);
+  setInterval(() => {
+    if (!document.hidden) pollProactivePrompt(false);
+  }, 60000);
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
   setupGoalsHandlers();
@@ -5847,6 +6371,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupRightClickContextMenu();
   setupPhase2Enhancements();
   setupPreferencesHandlers();
+  setupProactiveAssistant();
 
   document.getElementById("btn-conflict-allow-override")?.addEventListener("click", window.confirmFlexibleRoutineOverride);
   document.getElementById("btn-conflict-use-free")?.addEventListener("click", window.applySuggestedFreeSlot);

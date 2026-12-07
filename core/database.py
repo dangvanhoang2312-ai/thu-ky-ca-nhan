@@ -213,6 +213,60 @@ CREATE TABLE IF NOT EXISTS voice_lexicon (
     hit_count INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS actual_time_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    log_date TEXT NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    start_min INTEGER NOT NULL,
+    end_min INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'checkin',
+    task_id INTEGER REFERENCES schedule_items(id) ON DELETE SET NULL,
+    plan_conflict INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_actual_time_logs_date ON actual_time_logs(log_date, start_min);
+
+CREATE TABLE IF NOT EXISTS discipline_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_date TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    task_id INTEGER REFERENCES schedule_items(id) ON DELETE SET NULL,
+    title TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discipline_events_date ON discipline_events(event_date, event_type);
+
+CREATE TABLE IF NOT EXISTS mood_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_date TEXT NOT NULL,
+    entry_time TEXT NOT NULL,
+    mood_label TEXT NOT NULL DEFAULT 'neutral',
+    score INTEGER NOT NULL DEFAULT 3,
+    compact_note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mood_entries_date ON mood_entries(entry_date, id DESC);
+
+CREATE TABLE IF NOT EXISTS proactive_pings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ping_date TEXT NOT NULL,
+    ping_time TEXT NOT NULL,
+    ping_min INTEGER NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'in_app',
+    response_category TEXT NOT NULL DEFAULT '',
+    responded_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_pings_date ON proactive_pings(ping_date, id DESC);
 """
 
 

@@ -93,6 +93,32 @@ class NotifierService:
                 if self.notify(title, msg, dedup_key=dedup_key):
                     dispatched.append({"type": "free_slot", "title": title, "message": msg})
 
+        # 3. Proactive Windows Toast check-in (half frequency of in-app, only when active) & max-2 summary reminder
+        proactive_svc = self.ctx.get_service("proactive")
+        if proactive_svc is not None:
+            try:
+                toast_res = proactive_svc.dispatch_windows_toast_checkin(now_dt=now)
+                if toast_res.get("sent"):
+                    dispatched.append({"type": "proactive_toast", "title": "Thư ký hỏi thăm", "message": "3-button Toast"})
+            except Exception:
+                pass
+            try:
+                rem = proactive_svc.check_summary_reminder(now_dt=now, consume=False)
+                if rem:
+                    st = proactive_svc._load_state()
+                    last_rem_dt = st.get("last_summary_toast_key")
+                    cur_slot_key = f"{today_str}:{now_min // 30}"
+                    if last_rem_dt != cur_slot_key:
+                        dedup_key = f"sumrem:{rem['slot']}:{rem['target_date']}:{rem['reminder_number']}"
+                        if self.notify("Nhắc tổng kết ngày", rem["message"], dedup_key=dedup_key):
+                            proactive_svc.check_summary_reminder(now_dt=now, consume=True)
+                            st = proactive_svc._load_state()
+                            st["last_summary_toast_key"] = cur_slot_key
+                            proactive_svc._save_state(st)
+                            dispatched.append({"type": "summary_reminder", "title": "Nhắc tổng kết ngày", "message": rem["message"]})
+            except Exception:
+                pass
+
         return dispatched
 
     def notify_next_action_now(self) -> dict[str, Any]:

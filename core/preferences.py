@@ -43,6 +43,15 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         "show_knowledge_review": True,
         "show_finish_estimate": True,
     },
+    "proactive": {
+        "enabled": True,
+        "base_interval_minutes": 10,     # 5..60m in-app (default 10p, editable in Settings)
+        "toast_multiplier": 2.0,         # Windows Toast interval = 2x in-app (half frequency)
+        "work_flow_multiplier": 2.0,     # Working -> halve frequency (2x interval to protect Flow)
+        "free_nudge_multiplier": 1.2,    # Free/Playing -> 1.2x frequency (interval / 1.2)
+        "idle_threshold_minutes": 5,     # Pause accumulation after 5m idle
+        "mood_every_n_pings": 4,         # Periodic brief emotion check-in
+    },
 }
 
 BACKUP_TABLES: tuple[str, ...] = (
@@ -60,6 +69,10 @@ BACKUP_TABLES: tuple[str, ...] = (
     "time_checkins",
     "user_preferences",
     "voice_lexicon",
+    "actual_time_logs",
+    "discipline_events",
+    "mood_entries",
+    "proactive_pings",
 )
 
 
@@ -161,6 +174,28 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "show_history": bool(disp.get("show_history", True)),
         "show_knowledge_review": bool(disp.get("show_knowledge_review", True)),
         "show_finish_estimate": bool(disp.get("show_finish_estimate", True)),
+    }
+
+    # 7. Proactive Assistant & Flow Cadence
+    pro = merged.get("proactive") if isinstance(merged.get("proactive"), dict) else {}
+    def _clamp_f(val: Any, lo: float, hi: float, default: float) -> float:
+        try:
+            return round(max(lo, min(hi, float(val))), 2)
+        except (TypeError, ValueError):
+            return default
+    def _clamp_i(val: Any, lo: int, hi: int, default: int) -> int:
+        try:
+            return max(lo, min(hi, int(val)))
+        except (TypeError, ValueError):
+            return default
+    merged["proactive"] = {
+        "enabled": bool(pro.get("enabled", True)),
+        "base_interval_minutes": _clamp_i(pro.get("base_interval_minutes", 10), 1, 60, 10),
+        "toast_multiplier": _clamp_f(pro.get("toast_multiplier", 2.0), 1.0, 4.0, 2.0),
+        "work_flow_multiplier": _clamp_f(pro.get("work_flow_multiplier", 2.0), 1.2, 4.0, 2.0),
+        "free_nudge_multiplier": _clamp_f(pro.get("free_nudge_multiplier", 1.2), 1.0, 2.5, 1.2),
+        "idle_threshold_minutes": _clamp_i(pro.get("idle_threshold_minutes", 5), 1, 60, 5),
+        "mood_every_n_pings": _clamp_i(pro.get("mood_every_n_pings", 4), 2, 20, 4),
     }
     return merged
 

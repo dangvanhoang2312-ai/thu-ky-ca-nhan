@@ -61,7 +61,7 @@ def compact_markdown(text: str, max_len: int = 1600) -> str:
         ln = raw_line.strip()
         if not ln:
             continue
-        ln = re.sub(r"^[•*●▪]+\s*", "- ", ln)
+        ln = re.sub(r"^(?:[•●▪]+|\*(?!\*))\s*", "- ", ln)
         ln = _FILLER_PAT.sub(" ", ln)
         ln = re.sub(r"[ \t]{2,}", " ", ln).strip()
         if ln:
@@ -499,20 +499,49 @@ class VoicePlannerService:
                 best_goal = g
         return best_goal if best_score > 0 else None
 
-    def _detect_target_date(self, transcript: str, explicit_date: str | None) -> str:
+    def _detect_target_date(
+        self,
+        transcript: str,
+        explicit_date: str | None,
+        now_dt: datetime | None = None,
+    ) -> tuple[str, str]:
+        """Auto-detect target date: explicit 'hôm nay' -> Today; 'ngày mai' or NO date mentioned -> Tomorrow."""
+        today = now_dt.date() if now_dt else date.today()
+        tomorrow = today + timedelta(days=1)
+        day_after = today + timedelta(days=2)
+
+        def _label_for(iso_d: str) -> str:
+            if iso_d == today.isoformat():
+                return "Hôm nay"
+            if iso_d == tomorrow.isoformat():
+                return "Ngày mai"
+            if iso_d == day_after.isoformat():
+                return "Ngày kia"
+            try:
+                d_obj = date.fromisoformat(iso_d)
+                return d_obj.strftime("%d/%m")
+            except ValueError:
+                return iso_d
+
         if explicit_date:
-            return explicit_date
-        lower = transcript.lower()
-        today = date.today()
+            return explicit_date, _label_for(explicit_date)
+
+        lower = (transcript or "").lower()
+        # Explicit TODAY cues
+        if re.search(
+            r"\b(hôm\s+nay|sáng\s+nay|trưa\s+nay|chiều\s+nay|tối\s+nay|đêm\s+nay|"
+            r"sáng\s+hôm\s+nay|trưa\s+hôm\s+nay|chiều\s+hôm\s+nay|tối\s+hôm\s+nay|bây\s+giờ|lát\s+nữa)\b",
+            lower,
+        ):
+            return today.isoformat(), "Hôm nay"
         if "ngày kia" in lower:
-            return (today + timedelta(days=2)).isoformat()
-        if "ngày mai" in lower or "sáng mai" in lower or "chiều mai" in lower or "tối mai" in lower:
-            return (today + timedelta(days=1)).isoformat()
-        return today.isoformat()
+            return day_after.isoformat(), "Ngày kia"
+        # Explicit TOMORROW cues OR no date mentioned at all -> default Tomorrow
+        return tomorrow.isoformat(), "Ngày mai"
 
     def _split_clauses(self, transcript: str) -> list[str]:
-        """Intelligently split a long spoken stream into multiple distinct tasks when multiple times/clauses appear,
-        while keeping a single cohesive task (only 1 time window) intact."""
+        """Split a spoken/typed stream into multiple distinct tasks (both timed and untimed)
+        while keeping a single cohesive task with 1 time window intact."""
         cleaned = transcript.strip()
         if len(cleaned) < 2:
             return []
@@ -525,11 +554,11 @@ class VoicePlannerService:
             re.IGNORECASE,
         )
 
-        # 2. Within each part, split on commas / transition connectors ONLY if multiple time cues or period transitions exist
+        # 2. Split on commas, explicit sequence markers ("sau đó", "tiếp theo", "ngoài ra", "thêm việc"), or "rồi/và" before a time cue
         final_clauses: list[str] = []
         seq_split = re.compile(
-            r"(?:,\s*(?:sau đó|tiếp theo|tiếp đến|rồi|còn|và|xong rồi)?\s*|"
-            r"\s+(?:sau đó|tiếp theo|tiếp đến|xong rồi)\s+|"
+            r"(?:,\s*(?:sau đó|tiếp theo|tiếp đến|ngoài ra|thêm việc|rồi|còn|và|xong rồi)?\s*|"
+            r"\s+(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi)\s+|"
             r"\s+(?:rồi|và)\s+(?=(?:sáng|trưa|chiều|tối|đêm|lúc\s+\d|từ\s+\d|\d{1,2}\s*(?:h|:|giờ))))",
             re.IGNORECASE,
         )
@@ -539,8 +568,8 @@ class VoicePlannerService:
                 final_clauses.append(part)
                 continue
             timed_count = sum(1 for c in candidates if time_cue.search(c))
-            if timed_count >= 2:
-                # Merge any tiny non-timed prefix/suffix cleanly, keep distinct task clauses
+            has_explicit_sep = ("," in part) or bool(re.search(r"\b(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi)\b", part, re.IGNORECASE))
+            if timed_count >= 2 or (has_explicit_sep and len(candidates) >= 2 and all(len(c) >= 4 for c in candidates)):
                 merged: list[str] = []
                 for c in candidates:
                     if len(c) < 5 and merged:
@@ -571,7 +600,7 @@ class VoicePlannerService:
             }
 
         now = now_dt or datetime.now()
-        resolved_date = self._detect_target_date(cleaned_transcript, target_date)
+        resolved_date, resolved_date_label = self._detect_target_date(cleaned_transcript, target_date, now_dt=now)
 
         goals_svc = self.ctx.get_service("goals")
         scheduler_svc = self.ctx.get_service("scheduler")
@@ -660,18 +689,20 @@ class VoicePlannerService:
                     )
 
             else:
-                # Flexible task: place in best free slot matching period_window
-                win = info.get("period_window") or (min_cursor, 1380)
-                earliest = max(min_cursor, win[0])
-                latest = win[1]
-                slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=earliest, latest=latest)
-                if not slot:
-                    slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=min_cursor, latest=1380)
-                if slot:
-                    s_min, e_min = slot
-                    assigned_start = minutes_to_time(s_min)
-                    assigned_end = minutes_to_time(e_min)
-                    allocated_busy.append((s_min, e_min, title))
+                # If an explicit period cue (sáng/trưa/chiều/tối) was given, slot into that window;
+                # otherwise leave untimed (None) so it saves cleanly to Lịch trình & displays directly on Sơ đồ lộ trình!
+                win = info.get("period_window")
+                if win:
+                    earliest = max(min_cursor, win[0])
+                    latest = win[1]
+                    slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=earliest, latest=latest)
+                    if not slot:
+                        slot = self._find_first_free_slot(allocated_busy, duration=duration, earliest=min_cursor, latest=1380)
+                    if slot:
+                        s_min, e_min = slot
+                        assigned_start = minutes_to_time(s_min)
+                        assigned_end = minutes_to_time(e_min)
+                        allocated_busy.append((s_min, e_min, title))
 
             missing_start = not bool(info.get("has_explicit_start"))
             missing_duration = not bool(info.get("has_explicit_duration"))
@@ -757,6 +788,7 @@ class VoicePlannerService:
         return {
             "transcript": cleaned_transcript,
             "target_date": resolved_date,
+            "detected_date_label": resolved_date_label,
             "onboarding_completed": goals_ctx.get("onboarding_completed", False),
             "pending_approval": bool(proposed_items),
             "confirmation_prompt": "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",

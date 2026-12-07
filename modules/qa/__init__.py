@@ -105,27 +105,46 @@ class QAService:
                 raise QAError("invalid_input", "validation", "Câu hỏi quá ngắn (cần ít nhất 2 ký tự).")
 
             stage = "search"
-            search_res = self.search_client.answer_question(
-                cleaned_q,
-                image_path=primary_img,
-                force_mode=force_mode,
-                image_paths=all_images,
-            )
-            from modules.voice.parser import compact_markdown, normalize_vietnamese_voice_text
+            from modules.proactive.service import is_personal_reflection_question
 
-            cleaned_q = normalize_vietnamese_voice_text(cleaned_q) or cleaned_q
-            answer = compact_markdown(search_res["answer"], max_len=1600) or search_res["answer"]
-            sources = search_res.get("sources", [])
-            search_engine = search_res.get("search_engine", "web")
-            image_ocr = search_res.get("image_ocr_text", "")
-
-            stage = "classification"
-            existing_cats = self._fetch_categories_for_classification()
-            classify_input = f"{cleaned_q} {image_ocr}".strip()
-            if force_mode == "direct_web":
-                decision = self.classifier._classify_local(classify_input, answer, existing_cats)
+            proactive_svc = self.ctx.get_service("proactive")
+            if not all_images and proactive_svc is not None and is_personal_reflection_question(cleaned_q):
+                personal = proactive_svc.answer_personal_question(cleaned_q)
+                answer = personal["answer"]
+                sources = []
+                search_engine = "local_self_analytics"
+                image_ocr = ""
+                decision = {
+                    "action": "create",
+                    "category_id": None,
+                    "category_name": "Phân tích bản thân",
+                    "subtopic": personal.get("scope", "day"),
+                    "essence_summary": "Tổng hợp tiến độ, hiệu suất thực làm, thói quen và cảm xúc cá nhân từ SQLite.",
+                    "domain_key": "personal_analytics",
+                    "reason": "Câu hỏi về dữ liệu cá nhân trong ứng dụng — trả lời trực tiếp từ SQLite cục bộ.",
+                }
             else:
-                decision = self.classifier.classify(classify_input, answer, existing_cats)
+                search_res = self.search_client.answer_question(
+                    cleaned_q,
+                    image_path=primary_img,
+                    force_mode=force_mode,
+                    image_paths=all_images,
+                )
+                from modules.voice.parser import compact_markdown, normalize_vietnamese_voice_text
+
+                cleaned_q = normalize_vietnamese_voice_text(cleaned_q) or cleaned_q
+                answer = compact_markdown(search_res["answer"], max_len=1600) or search_res["answer"]
+                sources = search_res.get("sources", [])
+                search_engine = search_res.get("search_engine", "web")
+                image_ocr = search_res.get("image_ocr_text", "")
+
+                stage = "classification"
+                existing_cats = self._fetch_categories_for_classification()
+                classify_input = f"{cleaned_q} {image_ocr}".strip()
+                if force_mode == "direct_web":
+                    decision = self.classifier._classify_local(classify_input, answer, existing_cats)
+                else:
+                    decision = self.classifier.classify(classify_input, answer, existing_cats)
 
             stage = "storage"
             now = utc_now_iso()

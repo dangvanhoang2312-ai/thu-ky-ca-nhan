@@ -1,0 +1,1240 @@
+"""Proactive Assistant Service: Dynamic Flow Check-ins, Idle Recovery, Plan vs Actual, Task Prompts, Summary Reminders & Moods."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import re
+import sys
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from core.database import utc_now_iso
+from core.plugin_manager import AppContext
+from modules.notifier.toast import build_proactive_toast_payload, send_windows_toast
+from modules.scheduler.engine import classify_time_group, minutes_to_time, time_to_minutes
+from modules.voice.parser import compact_markdown
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def get_windows_idle_seconds() -> float:
+    """Return OS idle duration in seconds on Windows via GetLastInputInfo (0.0 fallback)."""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        tick = ctypes.windll.kernel32.GetTickCount()
+        elapsed_ms = (tick - lii.dwTime) & 0xFFFFFFFF
+        return round(elapsed_ms / 1000.0, 1)
+    except Exception:
+        return 0.0
+
+
+FLOW_CELEBRATIONS: tuple[str, ...] = (
+    "Gọn gàng. Một nhịp Flow trọn vẹn vừa khép lại với «{title}» — giữ nhịp này nhé anh.",
+    "Đẹp rồi anh. «{title}» đã xong êm ru, đầu óc nhẹ đi một phần để bước tiếp.",
+    "Chuẩn chỉnh. Hoàn tất «{title}» đúng chất tập trung — nghỉ mắt 1 phút rồi đi tiếp nhé.",
+    "Một điểm cộng thật cho hôm nay: «{title}» đã chốt xong.",
+)
+
+LAZY_NUDGES: tuple[str, ...] = (
+    "Đã ghi +1 lần lười cho «{title}». Trì hoãn hôm nay chỉ làm ngày mai nặng thêm thôi anh — kéo lại nhịp ngay nhé.",
+    "Ghi nhận +1 lần lệch kế hoạch với «{title}». Mỗi lần bỏ ngang là một lần tự nợ chính mình đó anh.",
+    "Đã cộng +1 lần lười («{title}»). Đừng để danh sách tồn đọng phình to thêm — xử lý gọn hoặc chốt dời rõ ràng nhé anh.",
+)
+
+MOOD_RULES: tuple[tuple[str, int, str, re.Pattern[str]], ...] = (
+    ("focused", 5, "Tập trung / Flow", re.compile(r"\b(tập trung|flow|vào guồng|hiệu quả|sáng suốt|mượt|năng lượng)\b", re.I)),
+    ("happy", 5, "Vui / Hào hứng", re.compile(r"\b(vui|hào hứng|phấn khởi|tuyệt|hạnh phúc|tốt|khỏe|yêu đời)\b", re.I)),
+    ("calm", 4, "Bình tĩnh / Ổn", re.compile(r"\b(ổn|bình thường|bình tĩnh|thoải mái|nhẹ nhàng|đỡ hơn)\b", re.I)),
+    ("tired", 2, "Mệt / Buồn ngủ", re.compile(r"\b(mệt|buồn ngủ|uể oải|kiệt sức|hết pin|đau đầu|thiếu ngủ)\b", re.I)),
+    ("stressed", 2, "Căng thẳng / Áp lực", re.compile(r"\b(căng thẳng|stress|áp lực|lo lắng|bực|khó chịu|rối|quá tải)\b", re.I)),
+    ("distracted", 2, "Xao nhãng / Chán", re.compile(r"\b(xao nhãng|lười|chán|mất tập trung|lướt|phân tâm|nản)\b", re.I)),
+)
+
+PERSONAL_Q_PATTERN = re.compile(
+    r"(?:"
+    r"\b(?:hôm nay|hôm qua|tuần này|tháng này|dạo này)\b.*\b(?:mình|tôi|anh|em|bản thân)\b|"
+    r"\b(?:mình|tôi|anh|bản thân)\b.*\b(?:làm được gì|đã làm gì|lười|sai lầm|cảm xúc|tâm trạng|hiệu suất|tiến độ|tổng kết|biến động|bao nhiêu giờ|bao nhiêu lần)\b|"
+    r"\b(?:cảm xúc|tâm trạng)\s+(?:hôm nay|hôm qua|tuần này|của mình|của tôi)\b|"
+    r"\b(?:lười|lệch kế hoạch|sai lầm)\s+(?:bao nhiêu|mấy lần)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_personal_reflection_question(question: str) -> bool:
+    """Return True if the question asks about the user's own tasks, mood, laziness, or performance."""
+    return bool(PERSONAL_Q_PATTERN.search((question or "").strip()))
+
+
+def analyze_mood_text(mood_label: str = "", note: str = "", score: int | None = None) -> tuple[str, int, str]:
+    """Classify mood label & score cleanly from user input or preset chip."""
+    raw = f"{mood_label} {note}".strip()
+    preset_map = {
+        "focused": ("focused", 5, "Tập trung / Flow"),
+        "happy": ("happy", 5, "Vui / Hào hứng"),
+        "calm": ("calm", 4, "Bình tĩnh / Ổn"),
+        "neutral": ("calm", 3, "Bình thường"),
+        "tired": ("tired", 2, "Mệt / Buồn ngủ"),
+        "stressed": ("stressed", 2, "Căng thẳng / Áp lực"),
+        "distracted": ("distracted", 2, "Xao nhãng / Chán"),
+    }
+    lbl_clean = (mood_label or "").strip().lower()
+    if lbl_clean in preset_map:
+        m_key, default_score, vi_lbl = preset_map[lbl_clean]
+        return m_key, (int(score) if score is not None else default_score), vi_lbl
+
+    for m_key, sc, vi_lbl, pat in MOOD_RULES:
+        if pat.search(raw):
+            return m_key, (int(score) if score is not None else sc), vi_lbl
+    return "calm", (int(score) if score is not None else 3), "Bình thường"
+
+
+def _build_15m_chunks(start_min: int, end_min: int, default_category: str = "free") -> list[dict[str, Any]]:
+    """Build suggested 15-minute (or 30-min for long gaps) editable split chunks."""
+    s = max(0, min(1425, (start_min // 15) * 15))
+    e = max(s + 15, min(1440, ((end_min + 14) // 15) * 15))
+    span = e - s
+    step = 15 if span <= 90 else 30
+    chunks: list[dict[str, Any]] = []
+    cur = s
+    while cur < e:
+        nxt = min(e, cur + step)
+        chunks.append(
+            {
+                "start_time": minutes_to_time(cur),
+                "end_time": "24:00" if nxt >= 1440 else minutes_to_time(nxt),
+                "start_min": cur,
+                "end_min": nxt,
+                "category": default_category,
+            }
+        )
+        cur = nxt
+    return chunks
+
+
+class ProactiveService:
+    """Orchestrates dynamic Flow check-ins, idle gap recovery, Plan vs Actual sync, task prompts & self Q&A."""
+
+    STATE_KEY = "proactive_runtime_state"
+
+    def __init__(self, ctx: AppContext, send_os_toast: bool = True) -> None:
+        self.ctx = ctx
+        self.send_os_toast = send_os_toast
+
+    def _get_prefs(self) -> dict[str, Any]:
+        prefs_mgr = self.ctx.get_service("preferences")
+        all_p = prefs_mgr.get_all() if prefs_mgr else {}
+        return dict(all_p.get("proactive") or {
+            "enabled": True,
+            "base_interval_minutes": 10,
+            "toast_multiplier": 2.0,
+            "work_flow_multiplier": 2.0,
+            "free_nudge_multiplier": 1.2,
+            "idle_threshold_minutes": 5,
+            "mood_every_n_pings": 4,
+        })
+
+    def _load_state(self) -> dict[str, Any]:
+        raw = self.ctx.db.get_setting(self.STATE_KEY, "{}")
+        try:
+            st = json.loads(raw or "{}")
+            return st if isinstance(st, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_state(self, st: dict[str, Any]) -> None:
+        self.ctx.db.set_setting(self.STATE_KEY, json.dumps(st, ensure_ascii=False))
+
+    # ==================== 1. DYNAMIC FLOW CADENCE ====================
+    def compute_cadence(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        """Compute current dynamic in-app & Windows Toast intervals based on Flow state."""
+        prefs = self._get_prefs()
+        st = self._load_state()
+        base = max(1.0, float(prefs.get("base_interval_minutes", 10)))
+        toast_mult = max(1.0, float(prefs.get("toast_multiplier", 2.0)))
+        work_mult = max(1.0, float(prefs.get("work_flow_multiplier", 2.0)))
+        free_mult = max(1.0, float(prefs.get("free_nudge_multiplier", 1.2)))
+        last_cat = str(st.get("last_category") or "")
+
+        if last_cat == "work":
+            raw_in_app = base * work_mult  # Frequency halved (0.5x -> interval 2x) to preserve Flow
+            flow_mode = "deep_flow"
+            freq_factor = round(1.0 / work_mult, 2)
+        elif last_cat == "free":
+            raw_in_app = base / free_mult  # Frequency 1.2x higher to gently nudge back
+            flow_mode = "nudge_back"
+            freq_factor = round(free_mult, 2)
+        else:
+            raw_in_app = base
+            flow_mode = "baseline"
+            freq_factor = 1.0
+
+        in_app = round(raw_in_app, 2)
+        toast_interval = round(raw_in_app * toast_mult, 2)  # Windows Toast always half frequency (2x interval) of in-app
+        return {
+            "enabled": bool(prefs.get("enabled", True)),
+            "base_interval_minutes": base,
+            "in_app_interval_minutes": in_app,
+            "toast_interval_minutes": toast_interval,
+            "last_category": last_cat or None,
+            "flow_mode": flow_mode,
+            "frequency_factor": freq_factor,
+            "idle_threshold_minutes": int(prefs.get("idle_threshold_minutes", 5)),
+        }
+
+    # ==================== 2. HEARTBEAT & IDLE / ABSENCE DETECTION ====================
+    def heartbeat(
+        self,
+        now_dt: datetime | None = None,
+        idle_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Update active/idle state. Pauses hour tracking while idle; opens gap prompt upon return."""
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        prefs = self._get_prefs()
+        idle_thresh_sec = int(prefs.get("idle_threshold_minutes", 5)) * 60
+        eff_idle = float(idle_seconds) if idle_seconds is not None else get_windows_idle_seconds()
+
+        st = self._load_state()
+        if st.get("active_date") != today_str:
+            st["active_date"] = today_str
+            st["paused_for_idle"] = False
+            st["idle_started_min"] = None
+            st["pending_gap"] = None
+            st["last_active_min"] = now_min
+
+        if eff_idle >= idle_thresh_sec:
+            if not st.get("paused_for_idle"):
+                st["paused_for_idle"] = True
+                approx_start = max(0, now_min - int(eff_idle // 60))
+                prev_active = st.get("last_active_min")
+                st["idle_started_min"] = min(prev_active, approx_start) if prev_active is not None else approx_start
+            self._save_state(st)
+            return {
+                "is_idle": True,
+                "paused": True,
+                "idle_seconds": eff_idle,
+                "idle_started_time": minutes_to_time(int(st.get("idle_started_min") or now_min)),
+            }
+
+        # User is active! Check if returning from an idle pause or an ignored ping
+        returned_gap = None
+        if st.get("paused_for_idle") and st.get("idle_started_min") is not None:
+            gap_s = int(st["idle_started_min"])
+            gap_e = max(gap_s + 15, now_min)
+            st["paused_for_idle"] = False
+            st["idle_started_min"] = None
+            returned_gap = {
+                "date": today_str,
+                "start_min": gap_s,
+                "end_min": min(1440, gap_e),
+                "start_time": minutes_to_time(gap_s),
+                "end_time": "24:00" if gap_e >= 1440 else minutes_to_time(gap_e),
+                "reason": "idle_return",
+                "message": (
+                    f"Nãy giờ anh làm gì mà không trả lời em? "
+                    f"Từ {minutes_to_time(gap_s)}–{'24:00' if gap_e >= 1440 else minutes_to_time(gap_e)} "
+                    f"anh vắng mặt, tính vào nhóm nào?"
+                ),
+                "suggested_chunks": _build_15m_chunks(gap_s, min(1440, gap_e)),
+            }
+            st["pending_gap"] = returned_gap
+
+        st["last_active_min"] = now_min
+        self._save_state(st)
+        return {
+            "is_idle": False,
+            "paused": False,
+            "idle_seconds": eff_idle,
+            "pending_gap": st.get("pending_gap"),
+        }
+
+    def mark_ping_ignored(
+        self,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Mark an unanswered/ignored prompt -> pause auto accumulation and queue return gap question."""
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        st = self._load_state()
+
+        s_min = time_to_minutes(start_time) if start_time else int(st.get("last_answered_min") or max(0, now_min - 15))
+        e_min = time_to_minutes(end_time) if end_time else max(s_min + 15, now_min)
+        e_min = min(1440, max(s_min + 15, e_min))
+        s_str = minutes_to_time(s_min)
+        e_str = "24:00" if e_min >= 1440 else minutes_to_time(e_min)
+
+        gap = {
+            "date": today_str,
+            "start_min": s_min,
+            "end_min": e_min,
+            "start_time": s_str,
+            "end_time": e_str,
+            "reason": "unanswered_ping",
+            "message": f"Nãy giờ anh làm gì mà không trả lời em? Từ {s_str}–{e_str} anh vắng mặt, tính vào nhóm nào?",
+            "suggested_chunks": _build_15m_chunks(s_min, e_min),
+        }
+        st["active_date"] = today_str
+        st["paused_for_idle"] = True
+        st["idle_started_min"] = s_min
+        st["pending_gap"] = gap
+        self._save_state(st)
+
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO proactive_pings(ping_date, ping_time, ping_min, channel, response_category, responded_at, created_at)
+                VALUES (?, ?, ?, 'in_app', '', '', ?)
+                """,
+                (today_str, s_str, s_min, utc_now_iso()),
+            )
+        return {"ok": True, "paused": True, "pending_gap": gap}
+
+    # ==================== 3. ACTUAL TIME LOGGING & PLAN VS ACTUAL CONFLICT ====================
+    def _insert_actual_log(
+        self,
+        log_date: str,
+        start_min: int,
+        end_min: int,
+        category: str,
+        source: str = "checkin",
+        task_id: int | None = None,
+        plan_conflict: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        s_m = max(0, min(1439, int(start_min)))
+        e_m = max(s_m + 1, min(1440, int(end_min)))
+        s_str = minutes_to_time(s_m)
+        e_str = "24:00" if e_m >= 1440 else minutes_to_time(e_m)
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO actual_time_logs(
+                    log_date, start_time, end_time, start_min, end_min,
+                    category, source, task_id, plan_conflict, note, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (log_date, s_str, e_str, s_m, e_m, category, source, task_id, plan_conflict, note.strip()[:240], now),
+            )
+            row = conn.execute("SELECT * FROM actual_time_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def _record_discipline(
+        self,
+        event_date: str,
+        event_type: str,
+        title: str = "",
+        message: str = "",
+        task_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO discipline_events(event_date, event_type, task_id, title, message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (event_date, event_type, task_id, title.strip()[:160], message.strip()[:300], now),
+            )
+            row = conn.execute("SELECT * FROM discipline_events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def handle_plan_vs_actual_conflict(
+        self,
+        target_date: str,
+        actual_start_min: int,
+        actual_end_min: int,
+        actual_category: str,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """When Actual (e.g. Free/Playing) conflicts with Planned Work tasks:
+        1) Log plan_conflict discipline event (+1 lệch kế hoạch / lười)
+        2) Automatically push unfinished scheduled work tasks into later free slots on target_date
+        3) Leave untimed tasks untouched as reminders."""
+        if actual_category == "work":
+            return {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+
+        scheduler_svc = self.ctx.get_service("scheduler")
+        if not scheduler_svc:
+            return {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+
+        now = now_dt or datetime.now()
+        now_min = now.hour * 60 + now.minute
+        items = scheduler_svc.list_items(target_date=target_date, include_done=False)
+
+        conflicting: list[dict[str, Any]] = []
+        for it in items:
+            if not it.get("start_time"):
+                continue  # Untimed tasks remain reminders
+            grp = classify_time_group(
+                it["title"],
+                it.get("item_type", "task"),
+                explicit_category=it.get("time_category", ""),
+                goal_id=it.get("goal_id"),
+                source=it.get("source", ""),
+            )
+            if grp != "work":
+                continue
+            ts = time_to_minutes(it["start_time"])
+            te = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, ts + int(it.get("duration_minutes") or 60))
+            if max(ts, actual_start_min) < min(te, actual_end_min):
+                conflicting.append({**it, "_s": ts, "_e": te})
+
+        if not conflicting:
+            return {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+
+        # Mark actual_time_logs overlapping this window as plan_conflict = 1
+        with self.ctx.db.session() as conn:
+            conn.execute(
+                """
+                UPDATE actual_time_logs
+                SET plan_conflict = 1
+                WHERE log_date = ? AND start_min < ? AND end_min > ? AND category = ?
+                """,
+                (target_date, actual_end_min, actual_start_min, actual_category),
+            )
+
+        # Build busy intervals to find later free slots on the same day
+        day_start_search = min(1410, max(actual_end_min, now_min if target_date == now.strftime("%Y-%m-%d") else actual_end_min))
+        day_start_search = ((day_start_search + 14) // 15) * 15
+
+        pushed_tasks: list[dict[str, Any]] = []
+        disc_events: list[dict[str, Any]] = []
+
+        for task in sorted(conflicting, key=lambda x: x["_s"]):
+            dur = max(15, int(task.get("duration_minutes") or (task["_e"] - task["_s"])))
+            tl = scheduler_svc.build_daily_timeline(target_date_str=target_date, now_dt=now)
+            busy = [
+                {"start_min": b["start_min"], "end_min": b["end_min"], "status": b.get("status", "pending")}
+                for b in tl.get("timeline", [])
+                if b.get("item_id") != task["id"] and b.get("item_type") != "free_optimized"
+            ]
+            # Also block the actual conflicting window itself
+            busy.append({"start_min": actual_start_min, "end_min": actual_end_min, "status": "fixed"})
+            free_slots = scheduler_svc.compute_free_slots(
+                busy,
+                day_start_min=day_start_search,
+                day_end_min=1425,
+                min_slot_minutes=min(15, dur),
+            )
+            chosen_start: int | None = None
+            for fs, fe in free_slots:
+                if fe - fs >= dur:
+                    chosen_start = fs
+                    break
+            if chosen_start is None and free_slots:
+                # Fit into largest remaining slot if day is tight
+                best_slot = max(free_slots, key=lambda x: x[1] - x[0])
+                chosen_start = best_slot[0]
+                dur = max(15, min(dur, best_slot[1] - best_slot[0]))
+
+            msg = (
+                f"Thực tế ({minutes_to_time(actual_start_min)}–{minutes_to_time(actual_end_min)}) là "
+                f"{'Rảnh/Chơi' if actual_category == 'free' else 'Ngủ/Cố định'} trong khi kế hoạch là «{task['title']}»."
+            )
+            disc = self._record_discipline(
+                event_date=target_date,
+                event_type="plan_conflict",
+                task_id=task["id"],
+                title=task["title"],
+                message=msg,
+            )
+            disc_events.append(disc)
+
+            if chosen_start is not None:
+                new_end = min(1440, chosen_start + dur)
+                ns_str = minutes_to_time(chosen_start)
+                ne_str = "23:59" if new_end >= 1440 else minutes_to_time(new_end)
+                scheduler_svc.update_item(
+                    item_id=task["id"],
+                    updates={
+                        "start_time": ns_str,
+                        "end_time": ne_str,
+                        "duration_minutes": max(15, new_end - chosen_start),
+                    },
+                    allow_routine_override=True,
+                    auto_resolve_conflicts=False,
+                )
+                pushed_tasks.append(
+                    {
+                        "id": task["id"],
+                        "title": task["title"],
+                        "old_start": task["start_time"],
+                        "old_end": task["end_time"],
+                        "new_start": ns_str,
+                        "new_end": ne_str,
+                    }
+                )
+                day_start_search = min(1410, new_end)
+
+        return {
+            "conflict_detected": True,
+            "pushed_tasks": pushed_tasks,
+            "discipline_events": disc_events,
+        }
+
+    def respond_status_checkin(
+        self,
+        category: str,
+        channel: str = "in_app",
+        now_dt: datetime | None = None,
+        ping_id: int | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Handle a status answer (sleep/work/free) from either bottom-left card or Windows Toast callback."""
+        cat = (category or "").strip().lower()
+        if cat not in ("sleep", "work", "free"):
+            raise ValueError("Nhóm phải là 'sleep', 'work' hoặc 'free'.")
+
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        hhmm = now.strftime("%H:%M")
+        now_iso = utc_now_iso()
+
+        st = self._load_state()
+        was_paused = bool(st.get("paused_for_idle"))
+        prev_date = st.get("last_answered_date")
+        prev_min = st.get("last_answered_min")
+        prev_cat = st.get("last_category")
+
+        # Save ping record
+        with self.ctx.db.session() as conn:
+            if ping_id:
+                conn.execute(
+                    "UPDATE proactive_pings SET response_category = ?, responded_at = ? WHERE id = ?",
+                    (cat, now_iso, ping_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO proactive_pings(ping_date, ping_time, ping_min, channel, response_category, responded_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (today_str, hhmm, now_min, channel, cat, now_iso, now_iso),
+                )
+
+        confirmed_log = None
+        conflict_split_gap = None
+        plan_conflict_res: dict[str, Any] = {"conflict_detected": False, "pushed_tasks": [], "discipline_events": []}
+
+        # Consecutive same-state confirmation -> log exact interval [prev_min, now_min] into Actual!
+        if (
+            not was_paused
+            and prev_date == today_str
+            and prev_min is not None
+            and now_min > int(prev_min)
+        ):
+            p_min = int(prev_min)
+            if prev_cat == cat:
+                confirmed_log = self._insert_actual_log(
+                    log_date=today_str,
+                    start_min=p_min,
+                    end_min=now_min,
+                    category=cat,
+                    source="toast" if channel == "toast" else "checkin",
+                    note=note or f"Xác nhận liên tiếp ({minutes_to_time(p_min)}–{hhmm})",
+                )
+                if cat in ("free", "sleep"):
+                    plan_conflict_res = self.handle_plan_vs_actual_conflict(
+                        target_date=today_str,
+                        actual_start_min=p_min,
+                        actual_end_min=now_min,
+                        actual_category=cat,
+                        now_dt=now,
+                    )
+            elif now_min - p_min >= 15:
+                # Conflicting consecutive answers -> offer multi-chunk split option
+                conflict_split_gap = {
+                    "date": today_str,
+                    "start_min": p_min,
+                    "end_min": now_min,
+                    "start_time": minutes_to_time(p_min),
+                    "end_time": hhmm,
+                    "prev_category": prev_cat,
+                    "new_category": cat,
+                    "reason": "state_conflict",
+                    "message": (
+                        f"Lúc {minutes_to_time(p_min)} là {_cat_vi(prev_cat)} còn lúc {hhmm} là {_cat_vi(cat)}. "
+                        f"Anh muốn chia khoảng {minutes_to_time(p_min)}–{hhmm} thành các khung 15p để ghi nhận chuẩn không?"
+                    ),
+                    "suggested_chunks": _build_15m_chunks(p_min, now_min, default_category=cat),
+                }
+        elif cat in ("free", "sleep"):
+            # Even on first ping, check if user is playing right in the middle of a planned work slot!
+            chk_end = min(1440, now_min + 15)
+            plan_conflict_res = self.handle_plan_vs_actual_conflict(
+                target_date=today_str,
+                actual_start_min=now_min,
+                actual_end_min=chk_end,
+                actual_category=cat,
+                now_dt=now,
+            )
+
+        # Update runtime state & dynamic cadence
+        st["active_date"] = today_str
+        st["last_answered_date"] = today_str
+        st["last_answered_min"] = now_min
+        st["last_category"] = cat
+        st["last_active_min"] = now_min
+        st["paused_for_idle"] = False
+        st["idle_started_min"] = None
+        if not conflict_split_gap:
+            st["pending_gap"] = None
+        else:
+            st["pending_gap"] = conflict_split_gap
+        st["pings_since_mood"] = int(st.get("pings_since_mood") or 0) + 1
+        self._save_state(st)
+
+        cadence = self.compute_cadence(now_dt=now)
+        journal_svc = self.ctx.get_service("journal")
+        analytics = journal_svc.compute_daily_time_analytics(today_str, now_dt=now) if journal_svc else None
+
+        return {
+            "ok": True,
+            "category": cat,
+            "channel": channel,
+            "confirmed_interval": confirmed_log,
+            "needs_split": conflict_split_gap is not None,
+            "conflict_gap": conflict_split_gap,
+            "plan_conflict": plan_conflict_res,
+            "cadence": cadence,
+            "analytics": analytics,
+        }
+
+    def resolve_gap_segments(
+        self,
+        segments: list[dict[str, Any]],
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Batch-assign an idle/absent or conflicting gap (1 or many 15-min chunks at once)."""
+        now = now_dt or datetime.now()
+        resolved_date = target_date or now.strftime("%Y-%m-%d")
+        logged: list[dict[str, Any]] = []
+        all_pushed: list[dict[str, Any]] = []
+        last_cat = None
+        last_end_min = None
+
+        for seg in segments:
+            cat = str(seg.get("category") or "").strip().lower()
+            if cat not in ("sleep", "work", "free"):
+                continue
+            s_min = time_to_minutes(str(seg.get("start_time") or "09:00"))
+            e_min = time_to_minutes(str(seg.get("end_time") or "09:15"))
+            if e_min <= s_min:
+                continue
+            row = self._insert_actual_log(
+                log_date=resolved_date,
+                start_min=s_min,
+                end_min=e_min,
+                category=cat,
+                source="idle_split",
+                note=str(seg.get("note") or "Phân bổ lại khoảng vắng mặt / xung đột"),
+            )
+            logged.append(row)
+            last_cat = cat
+            last_end_min = e_min
+            if cat in ("free", "sleep"):
+                c_res = self.handle_plan_vs_actual_conflict(
+                    target_date=resolved_date,
+                    actual_start_min=s_min,
+                    actual_end_min=e_min,
+                    actual_category=cat,
+                    now_dt=now,
+                )
+                all_pushed.extend(c_res.get("pushed_tasks") or [])
+
+        st = self._load_state()
+        st["paused_for_idle"] = False
+        st["idle_started_min"] = None
+        st["pending_gap"] = None
+        if last_cat:
+            st["last_category"] = last_cat
+            st["last_answered_date"] = resolved_date
+            st["last_answered_min"] = last_end_min if last_end_min is not None else (now.hour * 60 + now.minute)
+        self._save_state(st)
+
+        journal_svc = self.ctx.get_service("journal")
+        analytics = journal_svc.compute_daily_time_analytics(resolved_date, now_dt=now) if journal_svc else None
+        return {
+            "ok": True,
+            "logged_count": len(logged),
+            "logged_segments": logged,
+            "pushed_tasks": all_pushed,
+            "cadence": self.compute_cadence(now_dt=now),
+            "analytics": analytics,
+        }
+
+    # ==================== 4. PROACTIVE TASK VERIFICATION (3 CHOICES) ====================
+    def respond_task_check(
+        self,
+        task_id: int,
+        decision: str,
+        completed_minutes: int | None = None,
+        move_to_tomorrow: bool = False,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Handle 'done' (Làm rồi), 'partial' (Mới làm một phần), or 'not_done' (Chưa làm)."""
+        dec = (decision or "").strip().lower()
+        if dec not in ("done", "partial", "not_done"):
+            raise ValueError("Lựa chọn phải là 'done', 'partial' hoặc 'not_done'.")
+
+        scheduler_svc = self.ctx.get_service("scheduler")
+        if not scheduler_svc:
+            raise RuntimeError("Scheduler chưa sẵn sàng.")
+        task = scheduler_svc.get_item(task_id)
+        if not task:
+            raise ValueError("Không tìm thấy công việc.")
+
+        now = now_dt or datetime.now()
+        today_str = task.get("target_date") or now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        title = task["title"]
+        dur = max(15, int(task.get("duration_minutes") or 60))
+        t_start = time_to_minutes(task["start_time"]) if task.get("start_time") else max(0, now_min - dur)
+        t_end = time_to_minutes(task["end_time"]) if task.get("end_time") else min(1440, t_start + dur)
+        t_cat = classify_time_group(title, task.get("item_type", "task"), explicit_category=task.get("time_category", ""))
+
+        st = self._load_state()
+        asked_map = dict(st.get("asked_tasks") or {})
+        asked_map[str(task_id)] = now.isoformat(timespec="minutes")
+        st["asked_tasks"] = asked_map
+
+        result: dict[str, Any] = {"ok": True, "task_id": task_id, "decision": dec, "title": title}
+
+        if dec == "done":
+            scheduler_svc.update_item(task_id, {"status": "done"}, allow_routine_override=True, auto_resolve_conflicts=False)
+            logged = self._insert_actual_log(
+                log_date=today_str,
+                start_min=t_start,
+                end_min=max(t_start + 15, t_end),
+                category=t_cat,
+                source="task_done",
+                task_id=task_id,
+                note=f"Hoàn thành: {title}",
+            )
+            celebrate = FLOW_CELEBRATIONS[task_id % len(FLOW_CELEBRATIONS)].format(title=title)
+            self._record_discipline(today_str, "task_done", title=title, message=celebrate, task_id=task_id)
+            result["message"] = celebrate
+            result["celebration"] = celebrate
+            result["actual_log"] = logged
+
+        elif dec == "partial":
+            done_mins = int(completed_minutes) if completed_minutes is not None else max(15, ((dur // 2 + 14) // 15) * 15)
+            done_mins = max(15, min(dur, done_mins))
+            logged = self._insert_actual_log(
+                log_date=today_str,
+                start_min=t_start,
+                end_min=min(1440, t_start + done_mins),
+                category=t_cat,
+                source="task_partial",
+                task_id=task_id,
+                note=f"Làm một phần ({done_mins}p): {title}",
+            )
+            remaining = max(15, dur - done_mins)
+            pushed_slot = None
+            if task.get("start_time"):
+                # Push remaining portion into next free slot later today
+                tl = scheduler_svc.build_daily_timeline(target_date_str=today_str, now_dt=now)
+                busy = [
+                    {"start_min": b["start_min"], "end_min": b["end_min"], "status": b.get("status", "pending")}
+                    for b in tl.get("timeline", [])
+                    if b.get("item_id") != task_id and b.get("item_type") != "free_optimized"
+                ]
+                search_from = ((max(t_start + done_mins, now_min) + 14) // 15) * 15
+                free_slots = scheduler_svc.compute_free_slots(busy, day_start_min=min(1410, search_from), day_end_min=1425, min_slot_minutes=15)
+                chosen = next((fs for fs, fe in free_slots if fe - fs >= remaining), free_slots[0][0] if free_slots else None)
+                if chosen is not None:
+                    ne = min(1440, chosen + remaining)
+                    ns_s = minutes_to_time(chosen)
+                    ne_s = "23:59" if ne >= 1440 else minutes_to_time(ne)
+                    scheduler_svc.update_item(
+                        task_id,
+                        {"start_time": ns_s, "end_time": ne_s, "duration_minutes": remaining},
+                        allow_routine_override=True,
+                        auto_resolve_conflicts=False,
+                    )
+                    pushed_slot = {"start_time": ns_s, "end_time": ne_s, "remaining_minutes": remaining}
+            else:
+                scheduler_svc.update_item(task_id, {"duration_minutes": remaining}, allow_routine_override=True, auto_resolve_conflicts=False)
+
+            msg = f"Đã ghi nhận {done_mins}p thực làm cho «{title}». Phần còn lại (~{remaining}p) đã giữ lại để anh làm tiếp."
+            if pushed_slot:
+                msg = f"Đã ghi nhận {done_mins}p thực làm cho «{title}», phần còn lại ({remaining}p) đã tự dời sang {pushed_slot['start_time']}–{pushed_slot['end_time']}."
+            self._record_discipline(today_str, "task_partial", title=title, message=msg, task_id=task_id)
+            result["message"] = msg
+            result["completed_minutes"] = done_mins
+            result["remaining_minutes"] = remaining
+            result["pushed_slot"] = pushed_slot
+            result["actual_log"] = logged
+
+        else:  # not_done -> +1 laziness & ask to push to tomorrow
+            nudge = LAZY_NUDGES[task_id % len(LAZY_NUDGES)].format(title=title)
+            disc = self._record_discipline(today_str, "laziness", title=title, message=nudge, task_id=task_id)
+            result["message"] = nudge
+            result["laziness_added"] = 1
+            result["discipline_event"] = disc
+            result["ask_push_tomorrow"] = not move_to_tomorrow
+            result["follow_up_question"] = "Đẩy vào hôm sau nhé anh?"
+            if move_to_tomorrow:
+                next_day = (date.fromisoformat(today_str) + timedelta(days=1)).isoformat()
+                scheduler_svc.update_item(
+                    task_id,
+                    {"target_date": next_day},
+                    allow_routine_override=True,
+                    auto_resolve_conflicts=False,
+                )
+                result["moved_to_date"] = next_day
+                result["message"] = f"{nudge} Đã đẩy «{title}» sang ngày mai ({next_day[8:10]}/{next_day[5:7]})."
+
+        self._save_state(st)
+        journal_svc = self.ctx.get_service("journal")
+        result["analytics"] = journal_svc.compute_daily_time_analytics(today_str, now_dt=now) if journal_svc else None
+        return result
+
+    def push_task_to_tomorrow(self, task_id: int) -> dict[str, Any]:
+        """Move an unfinished task to tomorrow when user clicks Ôkê on 'Đẩy vào hôm sau nhé anh?'."""
+        scheduler_svc = self.ctx.get_service("scheduler")
+        if not scheduler_svc:
+            raise RuntimeError("Scheduler chưa sẵn sàng.")
+        task = scheduler_svc.get_item(task_id)
+        if not task:
+            raise ValueError("Không tìm thấy công việc.")
+        old_date = task["target_date"]
+        next_day = (date.fromisoformat(old_date) + timedelta(days=1)).isoformat()
+        updated = scheduler_svc.update_item(
+            task_id,
+            {"target_date": next_day},
+            allow_routine_override=True,
+            auto_resolve_conflicts=False,
+        )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "old_date": old_date,
+            "new_date": next_day,
+            "item": updated,
+            "message": f"Đã đẩy «{task['title']}» sang ngày {next_day[8:10]}/{next_day[5:7]}.",
+        }
+
+    # ==================== 5. SUMMARY REMINDERS (MAX 2 EVENING >= 21:00, MAX 2 NEXT MORNING) ====================
+    def check_summary_reminder(self, now_dt: datetime | None = None, consume: bool = True) -> dict[str, Any] | None:
+        """Return evening (>=21:00) or next-morning summary reminder (max 2x each; auto-off once summarized)."""
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        yesterday_str = (now.date() - timedelta(days=1)).isoformat()
+
+        with self.ctx.db.session() as conn:
+            has_today_sum = (
+                conn.execute("SELECT 1 FROM daily_summaries WHERE summary_date = ?", (today_str,)).fetchone()
+                is not None
+            )
+            has_yday_sum = (
+                conn.execute("SELECT 1 FROM daily_summaries WHERE summary_date = ?", (yesterday_str,)).fetchone()
+                is not None
+            )
+
+        st = self._load_state()
+        rem_counts = dict(st.get("summary_reminds") or {})
+
+        # 1. After 21:00: remind about today's summary (max 2 times; off once done)
+        if now.hour >= 21:
+            if has_today_sum:
+                return None
+            key = f"evening:{today_str}"
+            cnt = int(rem_counts.get(key) or 0)
+            if cnt >= 2:
+                return None
+            if consume:
+                rem_counts[key] = cnt + 1
+                st["summary_reminds"] = rem_counts
+                self._save_state(st)
+            return {
+                "type": "summary_reminder",
+                "slot": "evening",
+                "target_date": today_str,
+                "reminder_number": cnt + 1,
+                "max_reminders": 2,
+                "message": "Anh ơi vào tổng kết ngày đi",
+            }
+
+        # 2. Morning / daytime (<21:00): if yesterday forgot summary -> remind max 2 times; off once done
+        if not has_yday_sum:
+            key = f"morning:{yesterday_str}"
+            cnt = int(rem_counts.get(key) or 0)
+            if cnt >= 2:
+                return None
+            if consume:
+                rem_counts[key] = cnt + 1
+                st["summary_reminds"] = rem_counts
+                self._save_state(st)
+            return {
+                "type": "summary_reminder",
+                "slot": "morning",
+                "target_date": yesterday_str,
+                "reminder_number": cnt + 1,
+                "max_reminders": 2,
+                "message": "Anh ơi hôm qua chưa tổng kết kìa",
+            }
+        return None
+
+    # ==================== 6. COMPACT MOOD / EMOTION TRACKING ====================
+    def record_mood(
+        self,
+        mood_label: str = "",
+        note: str = "",
+        score: int | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Analyze and store a brief emotion/state check-in in compact Markdown."""
+        now = now_dt or datetime.now()
+        d_str = now.strftime("%Y-%m-%d")
+        t_str = now.strftime("%H:%M")
+        m_key, m_score, vi_lbl = analyze_mood_text(mood_label=mood_label, note=note, score=score)
+        clean_note = compact_markdown(note or "", max_len=160)
+        compact_md = f"- **{t_str} [{vi_lbl}]:** {clean_note}" if clean_note else f"- **{t_str} [{vi_lbl}]**"
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO mood_entries(entry_date, entry_time, mood_label, score, compact_note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (d_str, t_str, m_key, max(1, min(5, int(m_score))), compact_md, utc_now_iso()),
+            )
+            row = conn.execute("SELECT * FROM mood_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
+        st = self._load_state()
+        st["pings_since_mood"] = 0
+        self._save_state(st)
+        return {"ok": True, "entry": dict(row), "label_vi": vi_lbl}
+
+    def list_moods(self, start_date: str | None = None, end_date: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with self.ctx.db.session() as conn:
+            if start_date and end_date:
+                rows = conn.execute(
+                    "SELECT * FROM mood_entries WHERE entry_date BETWEEN ? AND ? ORDER BY entry_date DESC, entry_time ASC LIMIT ?",
+                    (start_date, end_date, limit),
+                ).fetchall()
+            elif start_date:
+                rows = conn.execute(
+                    "SELECT * FROM mood_entries WHERE entry_date = ? ORDER BY entry_time ASC LIMIT ?",
+                    (start_date, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM mood_entries ORDER BY entry_date DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return self.ctx.db.rows_to_dicts(rows)
+
+    # ==================== 7. PROACTIVE POLL & WINDOWS TOAST DISPATCH ====================
+    def poll_next_prompt(
+        self,
+        now_dt: datetime | None = None,
+        idle_seconds: float | None = None,
+        force_status: bool = False,
+    ) -> dict[str, Any]:
+        """Return the active bottom-left assistant prompt (if computer is active and prompt is due)."""
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        hb = self.heartbeat(now_dt=now, idle_seconds=idle_seconds)
+        cadence = self.compute_cadence(now_dt=now)
+
+        if hb.get("is_idle") or not cadence.get("enabled"):
+            return {"active": False, "is_idle": bool(hb.get("is_idle")), "cadence": cadence, "prompt": None}
+
+        # Priority 1: Pending Idle / Conflict Gap Recovery
+        if hb.get("pending_gap"):
+            return {
+                "active": True,
+                "is_idle": False,
+                "cadence": cadence,
+                "prompt": {"type": "idle_gap", **hb["pending_gap"]},
+            }
+
+        # Priority 2: Summary Reminder (Evening >=21:00 or Morning next day, max 2x each)
+        sum_rem = self.check_summary_reminder(now_dt=now, consume=False)
+        if sum_rem:
+            st = self._load_state()
+            last_rem_min = st.get("last_summary_rem_min")
+            if last_rem_min is None or abs(now_min - int(last_rem_min)) >= 30:
+                sum_rem = self.check_summary_reminder(now_dt=now, consume=True)
+                if sum_rem:
+                    st = self._load_state()
+                    st["last_summary_rem_min"] = now_min
+                    self._save_state(st)
+                    return {"active": True, "is_idle": False, "cadence": cadence, "prompt": sum_rem}
+
+        # Priority 3: Due / Past-end pending task verification ("Công việc '...' anh đã làm chưa?")
+        scheduler_svc = self.ctx.get_service("scheduler")
+        st = self._load_state()
+        asked_map = dict(st.get("asked_tasks") or {})
+        if scheduler_svc:
+            pending = scheduler_svc.list_items(target_date=today_str, include_done=False)
+            for it in pending:
+                if str(it["id"]) in asked_map:
+                    continue
+                if it.get("end_time") and time_to_minutes(it["end_time"]) <= now_min:
+                    return {
+                        "active": True,
+                        "is_idle": False,
+                        "cadence": cadence,
+                        "prompt": {
+                            "type": "task_check",
+                            "task_id": it["id"],
+                            "title": it["title"],
+                            "start_time": it.get("start_time"),
+                            "end_time": it.get("end_time"),
+                            "duration_minutes": int(it.get("duration_minutes") or 60),
+                            "message": f"Công việc «{it['title']}» anh đã làm chưa?",
+                        },
+                    }
+
+        # Priority 4: Periodic brief Mood / Emotion check-in
+        prefs = self._get_prefs()
+        mood_every = int(prefs.get("mood_every_n_pings", 4))
+        if int(st.get("pings_since_mood") or 0) >= mood_every:
+            return {
+                "active": True,
+                "is_idle": False,
+                "cadence": cadence,
+                "prompt": {
+                    "type": "mood_check",
+                    "message": "Lúc này trạng thái và cảm xúc của anh thế nào?",
+                },
+            }
+
+        # Priority 5: Dynamic Flow Status Ping (when interval elapsed or forced)
+        last_min = st.get("last_answered_min")
+        last_date = st.get("last_answered_date")
+        due_status = force_status or (last_date != today_str) or (last_min is None) or (
+            (now_min - int(last_min)) >= cadence["in_app_interval_minutes"]
+        )
+        if due_status:
+            return {
+                "active": True,
+                "is_idle": False,
+                "cadence": cadence,
+                "prompt": {
+                    "type": "status_check",
+                    "message": "Hiện tại anh đang làm gì?",
+                    "flow_mode": cadence["flow_mode"],
+                    "next_interval_minutes": cadence["in_app_interval_minutes"],
+                },
+            }
+
+        return {"active": True, "is_idle": False, "cadence": cadence, "prompt": None}
+
+    def dispatch_windows_toast_checkin(
+        self,
+        now_dt: datetime | None = None,
+        force: bool = False,
+        idle_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a 3-button Windows Toast check-in at half the in-app frequency (only when PC is active)."""
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+        hb = self.heartbeat(now_dt=now, idle_seconds=idle_seconds)
+        cadence = self.compute_cadence(now_dt=now)
+
+        if hb.get("is_idle") and not force:
+            return {"sent": False, "reason": "idle", "cadence": cadence}
+
+        st = self._load_state()
+        last_toast_date = st.get("last_toast_date")
+        last_toast_min = st.get("last_toast_min")
+        if not force and last_toast_date == today_str and last_toast_min is not None:
+            if (now_min - int(last_toast_min)) < cadence["toast_interval_minutes"]:
+                return {"sent": False, "reason": "interval_not_elapsed", "cadence": cadence}
+
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO proactive_pings(ping_date, ping_time, ping_min, channel, response_category, responded_at, created_at)
+                VALUES (?, ?, ?, 'toast', '', '', ?)
+                """,
+                (today_str, now.strftime("%H:%M"), now_min, utc_now_iso()),
+            )
+            ping_id = int(cur.lastrowid)
+
+        token = self.ctx.security.issue_session_token() if self.ctx.security else None
+        base_url = f"http://{self.ctx.config.host}:{self.ctx.config.port}"
+        payload = build_proactive_toast_payload(
+            base_url=base_url,
+            title="Thư ký của Hoàng hỏi thăm",
+            message="Hiện tại anh đang làm gì? Bấm trực tiếp để cập nhật ngầm vào app.",
+            token=token,
+            ping_id=ping_id,
+        )
+
+        os_sent = False
+        if self.send_os_toast:
+            os_sent = send_windows_toast(
+                title=payload["title"],
+                message=payload["message"],
+                app_id=self.ctx.config.app_id,
+                actions=payload["buttons"],
+            )
+
+        st["last_toast_date"] = today_str
+        st["last_toast_min"] = now_min
+        self._save_state(st)
+        return {
+            "sent": True,
+            "os_toast_dispatched": os_sent,
+            "ping_id": ping_id,
+            "payload": payload,
+            "cadence": cadence,
+        }
+
+    # ==================== 8. SELF-REFLECTION PERSONAL Q&A (GROUNDED IN SQLITE) ====================
+    def answer_personal_question(self, question: str, now_dt: datetime | None = None) -> dict[str, Any]:
+        """Answer personal questions about tasks, mood fluctuations, laziness count & efficiency from SQLite."""
+        now = now_dt or datetime.now()
+        low = (question or "").lower()
+
+        if "tuần này" in low or "tuần" in low:
+            scope = "week"
+            target_d = now.strftime("%Y-%m-%d")
+            scope_lbl = "Tuần này"
+        elif "tháng này" in low or "tháng" in low:
+            scope = "month"
+            target_d = now.strftime("%Y-%m-%d")
+            scope_lbl = f"Tháng {now.strftime('%m')}"
+        elif "hôm qua" in low:
+            scope = "day"
+            target_d = (now.date() - timedelta(days=1)).isoformat()
+            scope_lbl = f"Hôm qua ({target_d[8:10]}/{target_d[5:7]})"
+        else:
+            scope = "day"
+            target_d = now.strftime("%Y-%m-%d")
+            scope_lbl = f"Hôm nay ({target_d[8:10]}/{target_d[5:7]})"
+
+        journal_svc = self.ctx.get_service("journal")
+        perf = (
+            journal_svc.compute_period_performance(scope=scope, target_date=target_d, now_dt=now)
+            if journal_svc
+            else {}
+        )
+        start_d = perf.get("start_date", target_d)
+        end_d = perf.get("end_date", target_d)
+
+        with self.ctx.db.session() as conn:
+            done_tasks = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT title, target_date, start_time, end_time, duration_minutes
+                    FROM schedule_items
+                    WHERE target_date BETWEEN ? AND ? AND status = 'done'
+                    ORDER BY target_date DESC, COALESCE(start_time, '99:99') ASC
+                    """,
+                    (start_d, end_d),
+                ).fetchall()
+            )
+            pending_tasks = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT title, target_date, start_time, end_time
+                    FROM schedule_items
+                    WHERE target_date BETWEEN ? AND ? AND status NOT IN ('done', 'cancelled')
+                    ORDER BY target_date ASC, COALESCE(start_time, '99:99') ASC
+                    """,
+                    (start_d, end_d),
+                ).fetchall()
+            )
+            disc_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT event_date, event_type, title, message
+                    FROM discipline_events
+                    WHERE event_date BETWEEN ? AND ? AND event_type IN ('laziness', 'plan_conflict')
+                    ORDER BY id DESC
+                    """,
+                    (start_d, end_d),
+                ).fetchall()
+            )
+        moods = self.list_moods(start_date=start_d, end_date=end_d, limit=25)
+
+        lines: list[str] = [f"Tổng quan cá nhân — {scope_lbl}:"]
+        lines.append(
+            f"- Giờ thực làm (Actual): {perf.get('actual_work_hours', 0)}h / mục tiêu {perf.get('target_work_hours', 8)}h "
+            f"(Hiệu suất thực: {perf.get('efficiency_pct', 0)}%)"
+        )
+        lines.append(
+            f"- Hoàn thành: {len(done_tasks)} việc xong • Còn {len(pending_tasks)} việc chưa xong • "
+            f"Lười / lệch kế hoạch: {len(disc_rows)} lần"
+        )
+
+        if done_tasks:
+            top_done = ", ".join(f"{t['title']} ({t.get('duration_minutes') or 60}p)" for t in done_tasks[:6])
+            lines.append(f"- Việc đã làm được: {top_done}")
+        else:
+            lines.append("- Việc đã làm được: Chưa có đầu việc nào hoàn thành trong giai đoạn này.")
+
+        if disc_rows and ("lười" in low or "sai lầm" in low or "lệch" in low or len(disc_rows) > 0):
+            top_lazy = "; ".join(f"{r['title'] or r['message']}" for r in disc_rows[:4])
+            lines.append(f"- Chi tiết lười / lệch kế hoạch ({len(disc_rows)} lần): {top_lazy}")
+
+        if moods or "cảm xúc" in low or "tâm trạng" in low:
+            if moods:
+                avg_sc = round(sum(int(m.get("score") or 3) for m in moods) / len(moods), 1)
+                mood_chain = " → ".join(f"{m['entry_time']} ({_mood_vi(m['mood_label'])})" for m in moods[:6])
+                lines.append(f"- Biến động cảm xúc ({len(moods)} mốc, TB {avg_sc}/5): {mood_chain}")
+            else:
+                lines.append("- Biến động cảm xúc: Chưa có ghi nhận cảm xúc nào trong giai đoạn này.")
+
+        answer_md = compact_markdown("\n".join(lines), max_len=1400)
+        return {
+            "is_personal_qa": True,
+            "scope": scope,
+            "start_date": start_d,
+            "end_date": end_d,
+            "question": question,
+            "answer": answer_md,
+            "stats": {
+                "actual_work_hours": perf.get("actual_work_hours", 0),
+                "efficiency_pct": perf.get("efficiency_pct", 0),
+                "done_count": len(done_tasks),
+                "pending_count": len(pending_tasks),
+                "laziness_count": len(disc_rows),
+                "mood_count": len(moods),
+            },
+        }
+
+
+def _cat_vi(cat: str | None) -> str:
+    if cat == "sleep":
+        return "Cố định / Ngủ"
+    if cat == "work":
+        return "Học tập & Làm việc"
+    if cat == "free":
+        return "Sinh hoạt & Rảnh"
+    return "chưa rõ"
+
+
+def _mood_vi(lbl: str | None) -> str:
+    m = {
+        "focused": "Tập trung",
+        "happy": "Vui",
+        "calm": "Ổn",
+        "tired": "Mệt",
+        "stressed": "Căng thẳng",
+        "distracted": "Xao nhãng",
+    }
+    return m.get(lbl or "", "Bình thường")

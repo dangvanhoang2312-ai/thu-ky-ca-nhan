@@ -779,10 +779,16 @@ class SchedulerService:
             e_min = min(1440, s_min + max(5, int(duration_minutes or 60)))
         protected = self._protected_intervals_detailed(target_date, exclude_item_id=exclude_item_id)
         for p in protected:
-            # Sleep is NEVER hard-locked (flexible recurring block that auto-adjusts cleanly)
+            # Sleep & default flexible 15m summary block are NEVER hard-locked
             p_rk = str(p.get("routine_key") or "")
             p_title_low = (p.get("title") or "").lower()
-            if p_rk.startswith("sleep-default") or p.get("category") == "sleep" or "ngủ" in p_title_low or "sleep" in p_title_low:
+            if (
+                p_rk.startswith("sleep-default")
+                or p_rk.startswith("daily-summary-15m")
+                or p.get("category") in ("sleep", "summary")
+                or "ngủ" in p_title_low
+                or "sleep" in p_title_low
+            ):
                 continue
             ps, pe, ptitle = p["start_min"], p["end_min"], p["title"]
             if max(s_min, ps) < min(e_min, pe):
@@ -1004,6 +1010,19 @@ class SchedulerService:
                 "pending_tasks": sum(1 for i in items if i["status"] != "done"),
             },
         }
+
+    def get_item(self, item_id: int) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, g.title AS goal_title
+                FROM schedule_items s
+                LEFT JOIN goals g ON s.goal_id = g.id
+                WHERE s.id = ?
+                """,
+                (item_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def list_items(self, target_date: str | None = None, include_done: bool = True) -> list[dict[str, Any]]:
         query = """
@@ -1441,6 +1460,44 @@ class SchedulerService:
                             "is_overridden": True,
                         }
                     )
+
+        # Default flexible 15-min daily summary & tomorrow planning block (never hard-locked)
+        sum_ov = overrides.get("daily-summary-15m")
+        sum_s = sum_ov["start_time"] if sum_ov else "21:00"
+        sum_e = sum_ov["end_time"] if sum_ov else "21:15"
+        sum_sm, sum_em = time_to_minutes(sum_s), time_to_minutes(sum_e)
+        if sum_em > sum_sm:
+            sum_title = strip_stale_time_range(sum_ov["title"]) if sum_ov else "Tổng kết hôm nay & Lên kế hoạch ngày mai"
+            with self.db.session() as conn:
+                has_done_summary = (
+                    conn.execute(
+                        "SELECT 1 FROM daily_summaries WHERE summary_date = ?",
+                        (target_date_str,),
+                    ).fetchone()
+                    is not None
+                )
+            routines_blocks.append(
+                {
+                    "id": "daily-summary-15m",
+                    "routine_id": None,
+                    "routine_key": "daily-summary-15m",
+                    "title": sum_title or "Tổng kết hôm nay & Lên kế hoạch ngày mai",
+                    "start_time": sum_s,
+                    "end_time": sum_e,
+                    "start_min": sum_sm,
+                    "end_min": sum_em,
+                    "item_type": "fixed_routine",
+                    "color_group": "fixed",
+                    "urgency_label": "Tổng kết 15p",
+                    "urgency_level": 0,
+                    "priority": 4,
+                    "status": "done" if has_done_summary else "fixed",
+                    "category": (sum_ov.get("category") if sum_ov else "summary") or "summary",
+                    "time_category": "work" if has_done_summary else "free",
+                    "is_overridden": sum_ov is not None,
+                    "is_flexible_default": True,
+                }
+            )
         db_items = self.list_items(target_date=target_date_str, include_done=True)
 
         timed_blocks: list[dict[str, Any]] = list(routines_blocks)

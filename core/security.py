@@ -115,6 +115,8 @@ class SecurityManager:
         if not self.is_pin_enabled():
             return True
         token = request.cookies.get(SESSION_COOKIE_NAME) or request.headers.get("X-Session-Token")
+        if not token and request.url.path == "/api/proactive/toast-action":
+            token = request.query_params.get("token")
         return self.verify_session_token(token)
 
 

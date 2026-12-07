@@ -397,6 +397,11 @@ class JournalService:
                     "work_hours": da["work_hours"],
                     "free_hours": da["free_hours"],
                     "work_vs_8h": da["percentages"]["work_vs_8h"],
+                    "actual_real_work_hours": da.get("actual_real_work_hours", 0.0),
+                    "actual_efficiency_pct": da.get("actual_efficiency_pct", 0.0),
+                    "laziness_count": da.get("laziness_count", 0),
+                    "plan_conflict_count": da.get("plan_conflict_count", 0),
+                    "has_daily_summary": da.get("has_daily_summary", False),
                     "completed_count": c["completed"],
                     "total_count": c["total"],
                     "completed_minutes": c["completed_minutes"],
@@ -405,6 +410,152 @@ class JournalService:
                 }
             )
         return out
+
+    def compute_period_performance(
+        self,
+        scope: str = "day",
+        target_date: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate real Actual-based performance across Day, Week (Mon-Sun), or Month."""
+        now = now_dt or datetime.now()
+        ref_d = date.fromisoformat(target_date) if target_date else now.date()
+        sc = (scope or "day").strip().lower()
+        if sc not in ("day", "week", "month"):
+            sc = "day"
+
+        if sc == "day":
+            start_d = ref_d
+            end_d = ref_d
+        elif sc == "week":
+            start_d = ref_d - timedelta(days=ref_d.weekday())
+            end_d = start_d + timedelta(days=6)
+        else:
+            start_d = ref_d.replace(day=1)
+            next_m = (start_d.replace(day=28) + timedelta(days=4)).replace(day=1)
+            end_d = next_m - timedelta(days=1)
+
+        today_d = now.date()
+        eff_end = min(end_d, today_d) if start_d <= today_d else end_d
+        elapsed_days = max(1, (eff_end - start_d).days + 1)
+
+        prefs_mgr = self.ctx.get_service("preferences")
+        prefs = prefs_mgr.get_all() if prefs_mgr else {}
+        m888 = prefs.get("model_888") or {}
+        daily_target_mins = max(60, round(float(m888.get("work_hours", 8.0)) * 60))
+
+        total_actual_work_mins = 0
+        total_planned_work_mins = 0
+        total_sleep_mins = 0
+        total_free_mins = 0
+        total_laziness = 0
+        total_plan_conflicts = 0
+        total_done_tasks = 0
+        total_tasks = 0
+        daily_rows: list[dict[str, Any]] = []
+
+        with self.ctx.db.session() as conn:
+            task_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT target_date, status, duration_minutes, goal_id
+                    FROM schedule_items
+                    WHERE target_date BETWEEN ? AND ? AND status != 'cancelled'
+                    """,
+                    (start_d.isoformat(), end_d.isoformat()),
+                ).fetchall()
+            )
+            goals_rows = self.ctx.db.rows_to_dicts(
+                conn.execute("SELECT id, title, scope, priority FROM goals WHERE is_active = 1 ORDER BY priority DESC, id ASC").fetchall()
+            )
+
+        task_stats_by_d: dict[str, dict[str, int]] = {}
+        goal_done_map: dict[int, dict[str, int]] = {}
+        for tr in task_rows:
+            d_k = str(tr["target_date"])
+            st_d = task_stats_by_d.setdefault(d_k, {"done": 0, "total": 0})
+            st_d["total"] += 1
+            total_tasks += 1
+            if tr["status"] == "done":
+                st_d["done"] += 1
+                total_done_tasks += 1
+            if tr.get("goal_id"):
+                gm = goal_done_map.setdefault(int(tr["goal_id"]), {"done": 0, "total": 0, "minutes": 0})
+                gm["total"] += 1
+                if tr["status"] == "done":
+                    gm["done"] += 1
+                    gm["minutes"] += max(5, int(tr.get("duration_minutes") or 60))
+
+        cur_d = start_d
+        while cur_d <= eff_end:
+            d_iso = cur_d.isoformat()
+            da = self.compute_daily_time_analytics(
+                d_iso,
+                now_dt=now if cur_d == today_d else datetime.combine(cur_d, datetime.max.time()),
+            )
+            total_actual_work_mins += int(da.get("actual_real_work_minutes") or 0)
+            total_planned_work_mins += int(da.get("work_minutes") or 0)
+            total_sleep_mins += int(da.get("sleep_minutes") or 0)
+            total_free_mins += int(da.get("free_minutes") or 0)
+            total_laziness += int(da.get("laziness_count") or 0)
+            total_plan_conflicts += int(da.get("plan_conflict_count") or 0)
+            ts = task_stats_by_d.get(d_iso, {"done": 0, "total": 0})
+            daily_rows.append(
+                {
+                    "date": d_iso,
+                    "actual_work_hours": da.get("actual_real_work_hours", 0.0),
+                    "planned_work_hours": da.get("work_hours", 0.0),
+                    "efficiency_pct": da.get("actual_efficiency_pct", 0.0),
+                    "sleep_hours": da.get("sleep_hours", 0.0),
+                    "free_hours": da.get("free_hours", 0.0),
+                    "laziness_count": da.get("laziness_count", 0),
+                    "completed_count": ts["done"],
+                    "total_count": ts["total"],
+                    "has_daily_summary": da.get("has_daily_summary", False),
+                }
+            )
+            cur_d += timedelta(days=1)
+
+        target_work_mins = daily_target_mins * elapsed_days
+        efficiency_pct = round(total_actual_work_mins * 100.0 / float(max(1, target_work_mins)), 1)
+
+        goal_progress = []
+        for g in goals_rows:
+            gm = goal_done_map.get(g["id"], {"done": 0, "total": 0, "minutes": 0})
+            pct_g = round(gm["done"] * 100.0 / gm["total"], 1) if gm["total"] > 0 else 0.0
+            goal_progress.append(
+                {
+                    "id": g["id"],
+                    "title": g["title"],
+                    "scope": g.get("scope", "day"),
+                    "done_tasks": gm["done"],
+                    "total_tasks": gm["total"],
+                    "done_minutes": gm["minutes"],
+                    "progress_pct": pct_g,
+                }
+            )
+
+        return {
+            "scope": sc,
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "elapsed_days": elapsed_days,
+            "actual_work_minutes": total_actual_work_mins,
+            "actual_work_hours": round(total_actual_work_mins / 60.0, 2),
+            "planned_work_minutes": total_planned_work_mins,
+            "planned_work_hours": round(total_planned_work_mins / 60.0, 2),
+            "target_work_minutes": target_work_mins,
+            "target_work_hours": round(target_work_mins / 60.0, 1),
+            "efficiency_pct": efficiency_pct,
+            "sleep_hours": round(total_sleep_mins / 60.0, 2),
+            "free_hours": round(total_free_mins / 60.0, 2),
+            "completed_tasks_count": total_done_tasks,
+            "total_tasks_count": total_tasks,
+            "laziness_count": total_laziness,
+            "plan_conflict_count": total_plan_conflicts,
+            "goal_progress": goal_progress,
+            "daily_breakdown": list(reversed(daily_rows)),
+        }
 
     def compute_daily_time_analytics(
         self,
@@ -444,6 +595,25 @@ class JournalService:
                     "SELECT * FROM daily_routine_overrides WHERE override_date = ?",
                     (resolved_date,),
                 ).fetchall()
+            )
+            actual_log_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM actual_time_logs WHERE log_date = ? ORDER BY start_min ASC, id ASC",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            discipline_rows = self.ctx.db.rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM discipline_events WHERE event_date = ? ORDER BY id ASC",
+                    (resolved_date,),
+                ).fetchall()
+            )
+            has_daily_summary = (
+                conn.execute(
+                    "SELECT 1 FROM daily_summaries WHERE summary_date = ?",
+                    (resolved_date,),
+                ).fetchone()
+                is not None
             )
         routine_overrides = {str(r["routine_key"]): r for r in routine_ov_rows}
 
@@ -723,6 +893,64 @@ class JournalService:
         work_vs_8h_pct = round(actual_work_minutes * 100.0 / float(target_work_mins), 1)
         ruler_step_minutes = int((prefs.get("ruler") or {}).get("step_minutes", 15))
 
+        # Default flexible 15-min Summary & Tomorrow Planning block (visible on ruler, never inflates phantom work)
+        sum_ov = routine_overrides.get("daily-summary-15m")
+        sum_s = sum_ov["start_time"] if sum_ov else "21:00"
+        sum_e = sum_ov["end_time"] if sum_ov else "21:15"
+        sum_sm, sum_em = time_to_minutes(sum_s), time_to_minutes(sum_e)
+        if sum_em > sum_sm:
+            sum_title = strip_stale_time_range(sum_ov["title"]) if sum_ov else "Tổng kết hôm nay & Lên kế hoạch ngày mai"
+            ruler_blocks.append(
+                {
+                    "kind": "routine",
+                    "routine_key": "daily-summary-15m",
+                    "title": sum_title or "Tổng kết hôm nay & Lên kế hoạch ngày mai",
+                    "start_time": sum_s,
+                    "end_time": sum_e,
+                    "start_min": sum_sm,
+                    "end_min": sum_em,
+                    "category": "work" if has_daily_summary else "summary",
+                }
+            )
+
+        # Compute separate ACTUAL (Thực tế) non-overlapping layer for true Efficiency % (never phantom scheduled hours!)
+        actual_slots: list[str | None] = [None] * 1440
+        def _fill_actual(s_m: int, e_m: int, cat: str) -> None:
+            for m in range(max(0, s_m), min(1440, e_m)):
+                actual_slots[m] = cat
+
+        for it in schedule_rows:
+            if it["status"] != "done":
+                continue
+            grp = classify_time_group(
+                title=it["title"],
+                item_type=it.get("item_type", "task"),
+                explicit_category=it.get("time_category", ""),
+                goal_id=it.get("goal_id"),
+                source=it.get("source", ""),
+            )
+            if grp == "work" and it.get("start_time"):
+                s_m = time_to_minutes(it["start_time"])
+                dur = max(5, int(it.get("duration_minutes") or 60))
+                e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
+                if e_m > s_m:
+                    _fill_actual(s_m, e_m, "work")
+        for chk in checkin_rows:
+            if chk["category"] == "work":
+                dur = max(5, int(chk.get("duration_minutes") or 30))
+                c_m = time_to_minutes(chk.get("checkin_time") or "09:00")
+                _fill_actual(c_m - dur, c_m, "work")
+        for al in actual_log_rows:
+            _fill_actual(int(al["start_min"]), int(al["end_min"]), str(al["category"]))
+        if has_daily_summary and sum_em > sum_sm:
+            _fill_actual(sum_sm, sum_em, "work")
+
+        actual_real_work_minutes = sum(1 for x in actual_slots if x == "work") + untimed_done_work_minutes
+        actual_real_work_hours = round(actual_real_work_minutes / 60.0, 2)
+        actual_efficiency_pct = round(actual_real_work_minutes * 100.0 / float(target_work_mins), 1)
+        laziness_count = sum(1 for d in discipline_rows if d["event_type"] in ("laziness", "plan_conflict"))
+        plan_conflict_count = sum(1 for d in discipline_rows if d["event_type"] == "plan_conflict")
+
         cutoff_min = (now_obj.hour * 60 + now_obj.minute) if resolved_date == today_str else (1440 if resolved_date < today_str else 0)
 
         ruler_segments: list[dict[str, Any]] = []
@@ -747,6 +975,12 @@ class JournalService:
             "hygiene_minutes": sleep_minutes,
             "work_minutes": capped_work_minutes,
             "actual_work_minutes": actual_work_minutes,
+            "actual_real_work_minutes": actual_real_work_minutes,
+            "actual_real_work_hours": actual_real_work_hours,
+            "actual_efficiency_pct": actual_efficiency_pct,
+            "laziness_count": laziness_count,
+            "plan_conflict_count": plan_conflict_count,
+            "has_daily_summary": has_daily_summary,
             "completed_task_minutes": completed_task_minutes,
             "quick_work_minutes": quick_work_minutes,
             "work_hours": work_hours_val,
@@ -760,6 +994,7 @@ class JournalService:
                 "free": pct_free,
                 "unused": 0.0,
                 "work_vs_8h": work_vs_8h_pct,
+                "actual_efficiency": actual_efficiency_pct,
                 "useful_tasks": round(capped_work_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
                 "leisure_tasks": round(free_minutes * 100.0 / max(1, capped_work_minutes + free_minutes), 1),
             },
@@ -767,6 +1002,7 @@ class JournalService:
             "target_work_hours": round(target_work_mins / 60.0, 1),
             "ruler_segments": ruler_segments,
             "ruler_blocks": sorted(ruler_blocks, key=lambda b: (b["start_min"], b["end_min"])),
+            "actual_blocks": actual_log_rows,
         }
 
     def record_event(
@@ -1646,6 +1882,13 @@ def create_journal_router(service: JournalService) -> APIRouter:
     @router.get("/analytics-history")
     def get_analytics_history(limit: int = Query(default=14, ge=1, le=60)) -> list[dict[str, Any]]:
         return service.list_analytics_history(limit=limit)
+
+    @router.get("/performance")
+    def get_period_performance(
+        scope: str = Query(default="day", pattern=r"^(day|week|month)$"),
+        target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    ) -> dict[str, Any]:
+        return service.compute_period_performance(scope=scope, target_date=target_date)
 
     @router.get("/knowledge-review")
     def get_knowledge_review(target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:

@@ -251,6 +251,32 @@
         <div class="divider"></div>
 
         <div class="settings-section">
+          <h4>Trợ lý chủ động &amp; Nhịp Flow động</h4>
+          <label class="checkbox-inline" style="margin-bottom:6px;">
+            <input type="checkbox" id="pref-proactive-enabled" checked />
+            <span>Bật thẻ hỏi thăm góc dưới trái &amp; Windows Toast 3 nút (khi máy đang mở)</span>
+          </label>
+          <div class="pref-inline-grid">
+            <label class="pref-field">
+              <span class="muted-xs">Tần suất trong app (phút • Toast giãn 2x)</span>
+              <input type="number" id="pref-proactive-interval" value="10" min="1" max="60" step="1" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Ngưỡng tạm ngưng khi vắng mặt / Idle (phút)</span>
+              <input type="number" id="pref-proactive-idle" value="5" min="1" max="60" step="1" />
+            </label>
+          </div>
+          <div class="muted-xs" style="margin-top:4px;">Học/Làm → giảm tần suất 1 nửa (giữ Flow) • Chơi/Rảnh → tăng tần suất 1.2 lần.</div>
+          <div class="settings-actions" style="margin-top:6px;">
+            <button type="button" id="btn-ask-proactive-now" class="btn btn-secondary btn-sm">Hỏi ngay trong app</button>
+            <button type="button" id="btn-trigger-proactive-toast" class="btn btn-secondary btn-sm">Thử Toast 3 nút</button>
+            <button type="button" id="btn-save-prefs-proactive" class="btn btn-primary btn-sm">Lưu nhịp Flow</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
           <h4>Sao lưu &amp; Khôi phục dữ liệu (Backup / Restore JSON an toàn)</h4>
           <p class="muted-xs" style="margin:0 0 6px;">Xuất toàn bộ lịch trình, mục tiêu, ghi chú, review kiến thức và cài đặt ra file JSON (không kèm PIN/API Key). Khi khôi phục sẽ gộp an toàn, tuyệt đối không xóa dữ liệu đang có.</p>
           <div class="settings-actions">
@@ -462,6 +488,27 @@
                 </div>
               </div>
 
+              <div class="perf-scope-tabs" id="perf-scope-tabs" role="tablist" aria-label="Chế độ xem hiệu suất">
+                <button type="button" class="perf-scope-tab active" data-pscope="day">Ngày</button>
+                <button type="button" class="perf-scope-tab" data-pscope="week">Tuần</button>
+                <button type="button" class="perf-scope-tab" data-pscope="month">Tháng</button>
+              </div>
+
+              <div id="perf-actual-summary-card" class="perf-actual-card">
+                <div class="perf-actual-top">
+                  <div>
+                    <span class="muted-xs">Hiệu suất thực (Actual)</span>
+                    <strong id="perf-actual-pct" class="perf-actual-pct">0%</strong>
+                  </div>
+                  <div class="perf-actual-right">
+                    <span id="perf-actual-hours" class="muted-xs">Thực làm: 0h / 8h</span>
+                    <span id="perf-laziness-badge" class="perf-lazy-pill">Lười / lệch: 0 lần</span>
+                  </div>
+                </div>
+                <div class="perf-hist-bar"><div id="perf-actual-bar-fill" class="perf-hist-fill" style="width:0%;"></div></div>
+                <div id="perf-goal-summary-line" class="muted-xs"></div>
+              </div>
+
               <div class="donut-wrap">
                 <svg id="time-donut-svg" viewBox="0 0 120 120" class="time-donut-svg"></svg>
                 <div class="donut-center">
@@ -513,7 +560,7 @@
 
             <div class="ruler-section ruler-section-narrow">
               <div class="ruler-header">
-                <span class="muted-xs">Trục 00:00 – 24:00</span>
+                <span class="muted-xs">Trục 00:00 – 24:00 <em class="ruler-pa-tag" title="Kế hoạch là khung nền, vạch sáng bên phải là Thực tế quét theo sau">(Kế hoạch | Thực tế)</em></span>
                 <div class="ruler-header-right">
                   <span id="ruler-step-badge" class="ruler-step-badge" title="Bậc chia trục thời gian (đổi trong Cài đặt)">15p</span>
                   <span id="ruler-live-clock" class="ruler-live-badge">--:--</span>
@@ -806,6 +853,13 @@
       <button type="button" id="btn-confirm-delete-no" class="btn btn-ghost btn-sm">Không</button>
     </div>
   </div>
+  <!-- Compact Floating Proactive Assistant Card (Bottom-Left Corner — Never Covers Screen Center) -->
+  <aside id="proactive-corner-card" class="proactive-corner-card hidden" aria-live="polite" aria-label="Trợ lý chủ động"></aside>
+  <button type="button" id="proactive-corner-mini" class="proactive-corner-mini hidden" title="Mở thẻ trợ lý hỏi thăm góc dưới trái">
+    <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+    <span id="proactive-mini-label">Thư ký</span>
+  </button>
+
   <div id="toast-banner" class="toast-banner hidden"></div>
   <script src="/static/app.js"></script>
 </body>
