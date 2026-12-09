@@ -44,6 +44,63 @@ _WORK_STUDY_KWS = (
 )
 
 
+EDIT_WINDOW_DAYS = 5
+_ELEARNING_RE = re.compile(r"\be[\s\-]?learning\b", re.IGNORECASE)
+
+
+class DateLockedError(PermissionError):
+    """Raised when attempting to modify a date older than EDIT_WINDOW_DAYS."""
+
+
+def is_date_edit_locked(
+    target_date: str,
+    today: date | None = None,
+    max_past_days: int = EDIT_WINDOW_DAYS,
+) -> bool:
+    """Return True if target_date is strictly more than max_past_days in the past."""
+    try:
+        td = date.fromisoformat(str(target_date)[:10])
+    except Exception:
+        return False
+    ref = today or date.today()
+    return (ref - td).days > max_past_days
+
+
+def assert_date_editable(
+    target_date: str,
+    today: date | None = None,
+    max_past_days: int = EDIT_WINDOW_DAYS,
+) -> None:
+    """Raise DateLockedError if target_date is past the 5-day edit window."""
+    if is_date_edit_locked(target_date, today=today, max_past_days=max_past_days):
+        raise DateLockedError(
+            f"Ngày {target_date} đã quá {max_past_days} ngày nên bị khóa chỉnh sửa (chỉ xem)."
+        )
+
+
+def is_elearning_event(
+    title: str = "",
+    location: str = "",
+    item_type: str = "",
+    notes: str = "",
+) -> bool:
+    """Return True when a class/task is E-learning (flexible, no physical room commute or 24h ruler block)."""
+    if (item_type or "").strip().lower() == "elearning":
+        return True
+    combined = f"{location or ''} {title or ''} {notes or ''}"
+    return bool(_ELEARNING_RE.search(combined))
+
+
+def default_title_for_category(category: str = "") -> str:
+    """Return clean default title for quick ruler creation when user leaves title blank."""
+    cat = (category or "").strip().lower()
+    if cat in ("sleep", "fixed", "hygiene", "meal", "commute"):
+        return "Cố định / Ngủ"
+    if cat in ("free", "leisure", "health"):
+        return "Sinh hoạt & Rảnh"
+    return "Học tập & Làm việc"
+
+
 def strip_stale_time_range(title: str) -> str:
     """Remove hardcoded trailing '(HH:MM – HH:MM)' from recurring titles so time moves never leave stale hours."""
     cleaned = _STALE_TIME_RANGE_RE.sub("", (title or "").strip()).strip()
@@ -213,6 +270,7 @@ class SchedulerService:
         category: str = "routine",
     ) -> dict[str, Any]:
         """Store or update a single-date adjustment to a fixed routine (leaves all other dates untouched)."""
+        assert_date_editable(override_date)
         now = utc_now_iso()
         clean_title = strip_stale_time_range(title) or "Lịch cố định"
         resolved_cat = category.strip().lower() if category else ""
@@ -247,6 +305,7 @@ class SchedulerService:
 
     def delete_routine_override(self, override_date: str, routine_key: str) -> bool:
         """Revert a single-date routine adjustment back to the recurring template (used by Ctrl+Z Undo)."""
+        assert_date_editable(override_date)
         with self.db.session() as conn:
             cur = conn.execute(
                 "DELETE FROM daily_routine_overrides WHERE override_date = ? AND routine_key = ?",
@@ -822,7 +881,20 @@ class SchedulerService:
         auto_resolve_conflicts: bool = True,
     ) -> dict[str, Any]:
         """Insert a schedule item, checking duplicates and auto-resolving any routine or task overlap on target_date."""
+        assert_date_editable(target_date)
         now = utc_now_iso()
+        clean_title = (title or "").strip()
+        if not clean_title:
+            clean_title = default_title_for_category(time_category)
+        title = clean_title
+        if is_elearning_event(title=title, location=location, item_type=item_type, notes=notes):
+            item_type = "elearning"
+            if not (location or "").strip():
+                location = "E-learning"
+            start_time = None
+            end_time = None
+        if end_time == "24:00":
+            end_time = "23:59"
         resolved_time_cat = classify_time_group(
             title=title,
             item_type=item_type,
@@ -1066,6 +1138,11 @@ class SchedulerService:
             if not existing_row:
                 return None
             existing_d = dict(existing_row)
+        assert_date_editable(str(existing_d["target_date"]))
+        if fields.get("target_date"):
+            assert_date_editable(str(fields["target_date"]))
+        if fields.get("end_time") == "24:00":
+            fields["end_time"] = "23:59"
 
         # Auto-reclassify 3-group category when title/item_type/goal changes unless manually overridden
         if "time_category" in fields:
@@ -1153,6 +1230,10 @@ class SchedulerService:
 
     def delete_item(self, item_id: int) -> bool:
         with self.db.session() as conn:
+            existing_row = conn.execute("SELECT target_date FROM schedule_items WHERE id = ?", (item_id,)).fetchone()
+            if not existing_row:
+                return False
+            assert_date_editable(str(existing_row["target_date"]))
             cur = conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,))
             changed = cur.rowcount > 0
         self._emit_updated()
@@ -1507,7 +1588,13 @@ class SchedulerService:
         prefs = self._get_preferences()
         for item in db_items:
             urg = classify_task_urgency(item["target_date"], item.get("item_type", "task"), reference_date=ref_d, prefs=prefs)
-            if item.get("start_time"):
+            elearning_flag = is_elearning_event(
+                title=item.get("title", ""),
+                location=item.get("location", ""),
+                item_type=item.get("item_type", ""),
+                notes=item.get("notes", ""),
+            )
+            if item.get("start_time") and not elearning_flag:
                 s_min = time_to_minutes(item["start_time"])
                 e_min = (
                     time_to_minutes(item["end_time"])
@@ -1524,6 +1611,7 @@ class SchedulerService:
                         "start_min": s_min,
                         "end_min": e_min,
                         "item_type": item["item_type"],
+                        "is_elearning": False,
                         "time_category": classify_time_group(
                             item["title"],
                             item["item_type"],
@@ -1545,6 +1633,7 @@ class SchedulerService:
                 )
             else:
                 item.update(urg)
+                item["is_elearning"] = elearning_flag
                 untimed_tasks.append(item)
 
         conflicts = self.find_conflicts(timed_blocks)
@@ -1596,6 +1685,7 @@ class SchedulerService:
 
         return {
             "date": target_date_str,
+            "is_locked": is_date_edit_locked(target_date_str, today=now.date()),
             "onboarding_completed": goals_ctx.get("onboarding_completed", False),
             "timeline": timeline,
             "untimed_tasks": untimed_tasks,

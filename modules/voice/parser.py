@@ -8,6 +8,11 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from core.plugin_manager import AppContext
+from modules.capture.gemini_client import (
+    GeminiConfigStore,
+    _extract_json_block,
+    post_generate_content_with_fallback,
+)
 from modules.scheduler.engine import minutes_to_time, time_to_minutes
 
 STOPWORDS = {
@@ -124,7 +129,7 @@ def classify_user_intent(transcript: str, has_image: bool = False) -> dict[str, 
     )
     has_time_expr = bool(
         re.search(
-            r"\b(từ\s+\d|lúc\s+\d|vào\s+\d|trước\s+\d|hạn\s+\d|deadline|\d{1,2}\s*(?:h|:|giờ)|\d+(?:[.,]\d+)?\s*(?:phút|tiếng))\b",
+            r"\b(từ\s+\d|lúc\s+\d|vào\s+\d|trước\s+\d|hạn\s+\d|deadline|\d{1,2}\s*(?:h|:|giờ|rưỡi)|\d+(?:[.,]\d+)?\s*(?:phút|tiếng))\b",
             low,
         )
     )
@@ -136,7 +141,7 @@ def classify_user_intent(transcript: str, has_image: bool = False) -> dict[str, 
     )
     has_schedule_verb = bool(
         re.search(
-            r"\b(xếp lịch|lên lịch|đặt lịch|nhắc tôi|nhắc mình|họp|nộp|đi học|đi làm|ôn thi|tập thể dục|đọc sách|chạy bộ|ngủ|ăn trưa|ăn tối|làm bài|khám|gặp)\b",
+            r"\b(xếp lịch|lên lịch|đặt lịch|nhắc tôi|nhắc mình|họp|nộp|đi học|đi làm|ôn thi|ôn tập|ôn bài|tập thể dục|đọc sách|chạy bộ|ngủ|ăn trưa|ăn tối|làm bài|khám|gặp|học|code|viết|soạn|chuẩn bị|gửi|tập gym)\b",
             low,
         )
     )
@@ -181,20 +186,23 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
     lower = clause.lower()
     cleaned = clause
 
-    # 1. Explicit range: "từ 14h30 đến 16h", "9:00 - 11:30", "từ 2 giờ đến 4 giờ chiều"
+    # 1. Explicit range: "từ 14h30 đến 16h", "9:00 - 11:30", "chiều 2h đến 4h", "từ 2 giờ đến 4 giờ chiều"
     range_pat = re.compile(
-        r"(?:từ\s+)?(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?\s*"
-        r"(?:đến|tới|-|–)\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+        r"(?:(sáng|trưa|chiều|tối|đêm)\s+)?(?:từ\s+)?(\d{1,2})\s*(?:(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?|\s+(rưỡi))\s*(sáng|trưa|chiều|tối|đêm)?\s*"
+        r"(?:đến|tới|-|–)\s*(\d{1,2})\s*(?:(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?|\s+(rưỡi))\s*(sáng|trưa|chiều|tối|đêm)?",
         re.IGNORECASE,
     )
     m_range = range_pat.search(lower)
     if m_range:
-        h1 = int(m_range.group(1))
-        min1 = 30 if m_range.group(2) == "rưỡi" else (int(m_range.group(2)) if m_range.group(2) else 0)
-        p1 = m_range.group(3) or m_range.group(6) or ""
-        h2 = int(m_range.group(4))
-        min2 = 30 if m_range.group(5) == "rưỡi" else (int(m_range.group(5)) if m_range.group(5) else 0)
-        p2 = m_range.group(6) or m_range.group(3) or ""
+        lead_p = m_range.group(1) or ""
+        h1 = int(m_range.group(2))
+        m1_raw = m_range.group(3) or m_range.group(4)
+        min1 = 30 if m1_raw == "rưỡi" else (int(m1_raw) if m1_raw else 0)
+        p1 = m_range.group(5) or lead_p or m_range.group(9) or ""
+        h2 = int(m_range.group(6))
+        m2_raw = m_range.group(7) or m_range.group(8)
+        min2 = 30 if m2_raw == "rưỡi" else (int(m2_raw) if m2_raw else 0)
+        p2 = m_range.group(9) or m_range.group(5) or lead_p or ""
         start_t = _normalize_hour(h1, min1, p1)
         end_t = _normalize_hour(h2, min2, p2)
         if time_to_minutes(end_t) <= time_to_minutes(start_t) and h2 < 12 and not p2:
@@ -260,16 +268,18 @@ def _extract_time_constraints(clause: str) -> dict[str, Any]:
             "cleaned_title": cleaned,
         }
 
-    # 4. Exact start time: "lúc 14h30", "vào 9h", "8 giờ sáng"
+    # 4. Exact start time: "lúc 14h30", "vào 9h", "8 giờ sáng", "8 rưỡi", "tối 8 rưỡi"
     at_pat = re.compile(
-        r"(?:lúc|vào)?\s*(\d{1,2})\s*(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?\s*(sáng|trưa|chiều|tối)?",
+        r"(?:(sáng|trưa|chiều|tối|đêm)\s+)?(?:lúc|vào)?\s*(\d{1,2})\s*(?:(?:h|:|giờ)\s*(\d{1,2}|rưỡi)?|\s+(rưỡi))\s*(sáng|trưa|chiều|tối|đêm)?",
         re.IGNORECASE,
     )
     m_at = at_pat.search(cleaned.lower())
     if m_at:
-        h = int(m_at.group(1))
-        mins = 30 if m_at.group(2) == "rưỡi" else (int(m_at.group(2)) if m_at.group(2) else 0)
-        period = m_at.group(3) or ""
+        lead_p = m_at.group(1) or ""
+        h = int(m_at.group(2))
+        m_raw = m_at.group(3) or m_at.group(4)
+        mins = 30 if m_raw == "rưỡi" else (int(m_raw) if m_raw else 0)
+        period = m_at.group(5) or lead_p or ""
         start_t = _normalize_hour(h, mins, period)
         end_t = minutes_to_time(min(1440, time_to_minutes(start_t) + duration_minutes))
         cleaned = (cleaned[: m_at.start()] + " " + cleaned[m_at.end() :]).strip()
@@ -549,17 +559,17 @@ class VoicePlannerService:
         # 1. Explicit hard breaks: semicolon, newline, or sentence boundary
         raw_parts = [p.strip(" ,.;:-") for p in re.split(r"[\r\n;]+|(?<=[.!?])\s+", cleaned) if p.strip(" ,.;:-")]
         time_cue = re.compile(
-            r"(?:từ\s+\d{1,2}|lúc\s+\d{1,2}|trước\s+\d{1,2}|\d{1,2}\s*(?:h|:|giờ)|\d+\s*(?:phút|tiếng)|"
+            r"(?:từ\s+\d{1,2}|lúc\s+\d{1,2}|trước\s+\d{1,2}|\d{1,2}\s*(?:h|:|giờ|rưỡi)|\d+\s*(?:phút|tiếng)|"
             r"\b(?:sáng|trưa|chiều|tối|đêm)\s+(?:nay|mai|\d|học|làm|họp|đọc|tập|chạy|nộp|ôn|ăn|viết|code))",
             re.IGNORECASE,
         )
 
-        # 2. Split on commas, explicit sequence markers ("sau đó", "tiếp theo", "ngoài ra", "thêm việc"), or "rồi/và" before a time cue
+        # 2. Split on commas, explicit sequence markers ("sau đó", "tiếp theo", "xong thì", "ngoài ra", "thêm việc"), or "rồi/và" before a time/action cue
         final_clauses: list[str] = []
         seq_split = re.compile(
-            r"(?:,\s*(?:sau đó|tiếp theo|tiếp đến|ngoài ra|thêm việc|rồi|còn|và|xong rồi)?\s*|"
-            r"\s+(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi)\s+|"
-            r"\s+(?:rồi|và)\s+(?=(?:sáng|trưa|chiều|tối|đêm|lúc\s+\d|từ\s+\d|\d{1,2}\s*(?:h|:|giờ))))",
+            r"(?:,\s*(?:sau đó|tiếp theo|tiếp đến|ngoài ra|thêm việc|xong thì|rồi|còn|và|xong rồi)?\s*|"
+            r"\s+(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi|xong thì)\s+|"
+            r"\s+(?:rồi|và)\s+(?=(?:sáng|trưa|chiều|tối|đêm|lúc\s+\d|từ\s+\d|\d{1,2}\s*(?:h|:|giờ|rưỡi))))",
             re.IGNORECASE,
         )
         for part in raw_parts:
@@ -568,7 +578,7 @@ class VoicePlannerService:
                 final_clauses.append(part)
                 continue
             timed_count = sum(1 for c in candidates if time_cue.search(c))
-            has_explicit_sep = ("," in part) or bool(re.search(r"\b(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi)\b", part, re.IGNORECASE))
+            has_explicit_sep = ("," in part) or bool(re.search(r"\b(?:sau đó|tiếp theo|tiếp đến|ngoài ra|xong rồi|xong thì)\b", part, re.IGNORECASE))
             if timed_count >= 2 or (has_explicit_sep and len(candidates) >= 2 and all(len(c) >= 4 for c in candidates)):
                 merged: list[str] = []
                 for c in candidates:
@@ -581,6 +591,52 @@ class VoicePlannerService:
                 final_clauses.append(part)
 
         return [c for c in final_clauses if len(c) >= 2]
+
+    def _parse_with_gemini_context(
+        self,
+        cleaned_transcript: str,
+        now: datetime,
+        resolved_date: str,
+        goals: list[dict[str, Any]],
+        base_timeline: dict[str, Any],
+    ) -> list[dict[str, Any]] | None:
+        """Optionally enrich multi-task parsing using Gemini AI + current day context + personal lexicon."""
+        cfg_store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
+        if not cfg_store.is_active():
+            return None
+        try:
+            goals_txt = ", ".join(g.get("title", "") for g in goals[:6]) or "Chưa có"
+            busy_txt = ", ".join(
+                f"{b.get('start_time')}-{b.get('end_time')} {b.get('title')}"
+                for b in (base_timeline.get("timeline") or [])[:10]
+                if b.get("item_type") != "free_optimized"
+            ) or "Trống"
+            lex_txt = self.lexicon_markdown(limit=20)
+            prompt = (
+                f"Hôm nay: {now.strftime('%Y-%m-%d %H:%M')}. Ngày đích mặc định: {resolved_date}.\n"
+                f"Mục tiêu hiện tại: {goals_txt}\n"
+                f"Lịch đã có trong ngày {resolved_date}: {busy_txt}\n"
+                f"Từ điển cá nhân:\n{lex_txt}\n\n"
+                f"Phân tích câu nhập/nói tiếng Việt sau thành danh sách công việc JSON:\n"
+                f'"{cleaned_transcript}"\n\n'
+                'Trả về JSON: {"items": [{"title": "...", "target_date": "YYYY-MM-DD", '
+                '"start_time": "HH:MM hoặc null", "end_time": "HH:MM hoặc null", '
+                '"duration_minutes": 60, "time_category": "sleep"|"work"|"free", '
+                '"item_type": "voice_plan"|"deadline"}]}'
+            )
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+            }
+            data, _ = post_generate_content_with_fallback(
+                cfg_store, body=body, transport=self.transport, timeout_seconds=12.0
+            )
+            raw_txt = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = _extract_json_block(raw_txt)
+            items = parsed.get("items")
+            return items if isinstance(items, list) and items else None
+        except Exception:
+            return None
 
     def plan_from_transcript(
         self,
@@ -629,6 +685,53 @@ class VoicePlannerService:
         conflicts: list[dict[str, Any]] = []
         clarification_questions: list[dict[str, Any]] = []
         allocated_busy = list(existing_busy)
+
+        # If local splitter yields only 1 clause for a long multi-verb sentence, try Gemini context parser when active
+        ai_items = None
+        if len(clauses) <= 1 and len(cleaned_transcript.split()) >= 8:
+            ai_items = self._parse_with_gemini_context(cleaned_transcript, now, resolved_date, goals, base_timeline)
+
+        if ai_items:
+            from modules.scheduler.engine import classify_time_group
+            for idx, ai_it in enumerate(ai_items):
+                t_str = str(ai_it.get("title") or "").strip()
+                if not t_str:
+                    continue
+                t_date = str(ai_it.get("target_date") or resolved_date)
+                s_t = ai_it.get("start_time") or None
+                e_t = ai_it.get("end_time") or None
+                dur = max(10, int(ai_it.get("duration_minutes") or 60))
+                if s_t and not e_t:
+                    e_t = minutes_to_time(min(1440, time_to_minutes(s_t) + dur))
+                matched_goal = self._match_goal(t_str, goals)
+                it_type = str(ai_it.get("item_type") or "voice_plan")
+                cat_val = classify_time_group(
+                    t_str,
+                    item_type=it_type,
+                    explicit_category=str(ai_it.get("time_category") or ""),
+                    goal_id=matched_goal["id"] if matched_goal else None,
+                )
+                proposed_items.append(
+                    {
+                        "temp_id": idx + 1,
+                        "title": t_str,
+                        "target_date": t_date,
+                        "start_time": s_t,
+                        "end_time": e_t,
+                        "duration_minutes": dur,
+                        "item_type": it_type,
+                        "time_category": cat_val,
+                        "priority": 4 if it_type == "deadline" else 3,
+                        "goal_id": matched_goal["id"] if matched_goal else None,
+                        "goal_title": matched_goal["title"] if matched_goal else None,
+                        "notes": f"Liên kết mục tiêu: {matched_goal['title']}" if matched_goal else "",
+                        "mode": "fixed_range" if s_t else "flexible",
+                        "deadline_time": None,
+                        "has_explicit_start": bool(s_t),
+                        "has_explicit_duration": True,
+                    }
+                )
+            clauses = []
 
         for idx, clause in enumerate(clauses):
             info = _extract_time_constraints(clause)

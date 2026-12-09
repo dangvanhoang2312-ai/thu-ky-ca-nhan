@@ -17,7 +17,7 @@ from modules.capture.ocr_engine import (
     extract_text_from_image,
     read_text_file_safe,
 )
-from modules.scheduler.engine import make_fingerprint
+from modules.scheduler.engine import is_elearning_event, make_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +149,21 @@ class LocalAutoInferenceAnalyzer(BaseCaptureAnalyzer):
                 item_type = "fixed_class"
                 priority = 4
 
-            # Extract room/location if present
+            # Extract room/location if present (distinguish E-learning vs physical room code e.g. B101)
+            elearning_hit = bool(re.search(r"\be[\s\-]?learning\b", line, re.I))
             loc_match = re.search(r"(?:phòng|room|p\.|địa điểm)[:\s]*([A-Za-z0-9.\-]+)", line, re.I)
-            location = loc_match.group(1) if loc_match else ""
+            location = "E-learning" if elearning_hit else (loc_match.group(1) if loc_match else "")
+            if not location:
+                room_code_match = re.search(r"\b([A-Z]{1,2}\d{3,4})\b", line)
+                if room_code_match:
+                    location = room_code_match.group(1)
+
+            is_el = is_elearning_event(title=line, location=location, item_type=item_type)
+            if is_el:
+                item_type = "elearning"
+                location = "E-learning"
+                start_time = None
+                end_time = None
 
             # Build clean title by stripping date/time tokens and table field labels
             title_candidate = line
@@ -183,6 +195,7 @@ class LocalAutoInferenceAnalyzer(BaseCaptureAnalyzer):
                     "item_type": item_type,
                     "priority": priority,
                     "location": location,
+                    "is_elearning": is_el,
                     "fingerprint": fp,
                     "already_exists": fp in existing_fps,
                 }
@@ -536,16 +549,24 @@ class CaptureService:
             for idx, ev in enumerate(events):
                 if selected_indices is not None and idx not in selected_indices:
                     continue
+                is_el = bool(
+                    ev.get("is_elearning")
+                    or is_elearning_event(
+                        title=ev.get("title", ""),
+                        location=ev.get("location", ""),
+                        item_type=ev.get("item_type", ""),
+                    )
+                )
                 res = scheduler_svc.add_item(
                     title=ev["title"],
                     target_date=ev["target_date"],
-                    start_time=ev.get("start_time"),
-                    end_time=ev.get("end_time"),
-                    item_type=ev.get("item_type", "fixed_class"),
+                    start_time=None if is_el else ev.get("start_time"),
+                    end_time=None if is_el else ev.get("end_time"),
+                    item_type="elearning" if is_el else ev.get("item_type", "fixed_class"),
                     priority=int(ev.get("priority", 4)),
                     source="capture",
-                    location=ev.get("location", ""),
-                    notes="Trích xuất tự động từ Smart Capture",
+                    location="E-learning" if is_el and not (ev.get("location") or "").strip() else ev.get("location", ""),
+                    notes="E-learning • Trích xuất tự động từ Smart Capture" if is_el else "Trích xuất tự động từ Smart Capture",
                     skip_if_duplicate=True,
                 )
                 if res.get("duplicate_skipped"):

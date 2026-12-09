@@ -19,13 +19,78 @@ from modules.capture.gemini_client import (
     post_generate_content_with_fallback,
 )
 from modules.scheduler.engine import (
+    DateLockedError,
+    assert_date_editable,
     classify_task_urgency,
     classify_time_group,
+    is_date_edit_locked,
+    is_elearning_event,
     minutes_to_time,
     routine_applies_to_date,
     strip_stale_time_range,
     time_to_minutes,
 )
+
+_GENERIC_RULER_TITLES = {
+    "cố định / ngủ",
+    "học tập & làm việc",
+    "học tập / làm việc",
+    "sinh hoạt & rảnh",
+    "thực tế: ngủ / cố định",
+    "thực tế: học / làm",
+    "thực tế: rảnh / sinh hoạt",
+}
+
+
+def _merge_adjacent_ruler_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive or overlapping ruler blocks sharing the same 3-group category into 1 block."""
+    if not blocks:
+        return []
+    ordered = sorted(
+        (dict(b) for b in blocks if int(b.get("end_min", 0)) > int(b.get("start_min", 0))),
+        key=lambda b: (int(b["start_min"]), int(b["end_min"])),
+    )
+    merged: list[dict[str, Any]] = []
+    for cur in ordered:
+        cur_cat = str(cur.get("category") or "")
+        if (
+            merged
+            and cur_cat in ("sleep", "work", "free")
+            and str(merged[-1].get("category") or "") == cur_cat
+            and int(cur["start_min"]) <= int(merged[-1]["end_min"])
+        ):
+            prev = merged[-1]
+            prev["end_min"] = max(int(prev["end_min"]), int(cur["end_min"]))
+            prev["end_time"] = "24:00" if prev["end_min"] >= 1440 else minutes_to_time(prev["end_min"])
+
+            p_title = str(prev.get("title") or "").strip()
+            c_title = str(cur.get("title") or "").strip()
+            p_low, c_low = p_title.lower(), c_title.lower()
+            if not c_title or c_low == p_low:
+                pass
+            elif not p_title or (p_low in _GENERIC_RULER_TITLES and c_low not in _GENERIC_RULER_TITLES):
+                prev["title"] = c_title
+            elif c_low in _GENERIC_RULER_TITLES and p_low not in _GENERIC_RULER_TITLES:
+                pass
+            elif c_title not in p_title:
+                parts = [p.strip() for p in p_title.split(" • ") if p.strip()]
+                if c_title not in parts:
+                    parts.append(c_title)
+                prev["title"] = " • ".join(parts)[:110]
+
+            prev["merged_count"] = int(prev.get("merged_count") or 1) + int(cur.get("merged_count") or 1)
+            if cur.get("item_id") and not prev.get("item_id"):
+                prev["item_id"] = cur["item_id"]
+                prev["kind"] = cur.get("kind") or prev.get("kind")
+            if cur.get("actual_id") and not prev.get("actual_id"):
+                prev["actual_id"] = cur["actual_id"]
+            if cur.get("routine_key") and not prev.get("routine_key"):
+                prev["routine_key"] = cur["routine_key"]
+            continue
+
+        cur["merged_count"] = int(cur.get("merged_count") or 1)
+        merged.append(cur)
+    return merged
 
 
 class GenerateSummaryPayload(BaseModel):
@@ -170,6 +235,7 @@ class JournalService:
     ) -> dict[str, Any]:
         now_obj = now_dt or datetime.now()
         resolved_date = target_date or now_obj.strftime("%Y-%m-%d")
+        assert_date_editable(resolved_date)
         hhmm = now_obj.strftime("%H:%M")
 
         if status == "busy":
@@ -209,6 +275,7 @@ class JournalService:
             row = conn.execute("SELECT log_date FROM time_checkins WHERE id = ?", (checkin_id,)).fetchone()
             if row:
                 resolved_date = row["log_date"]
+            assert_date_editable(resolved_date)
             cur = conn.execute("DELETE FROM time_checkins WHERE id = ?", (checkin_id,))
         return {
             "ok": True,
@@ -225,6 +292,7 @@ class JournalService:
     ) -> dict[str, Any]:
         """Store quick-entered daily sleep hours (and optional sleep/wake window) for 8-8-8 analytics."""
         resolved_date = target_date or date.today().isoformat()
+        assert_date_editable(resolved_date)
         sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
         s_time = sleep_start or "23:00"
         e_time = sleep_end or "07:00"
@@ -256,6 +324,7 @@ class JournalService:
     ) -> dict[str, Any]:
         """Persist 24h-balanced allocation across Sleep/Fixed, Study/Work, and Leisure/Free."""
         resolved_date = target_date or date.today().isoformat()
+        assert_date_editable(resolved_date)
         s = max(0, min(1440, round(float(sleep_hours) * 60)))
         w = max(0, min(1440, round(float(work_hours) * 60)))
         f = max(0, min(1440, round(float(free_hours) * 60)))
@@ -394,7 +463,10 @@ class JournalService:
             out.append(
                 {
                     "date": d_str,
-                    "sleep_hours": da["sleep_hours"],
+                    "is_locked": da.get("is_locked", is_date_edit_locked(d_str, today=today)),
+                    "sleep_hours": da.get("overnight_sleep_hours", da["sleep_hours"]),
+                    "overnight_sleep_hours": da.get("overnight_sleep_hours", da["sleep_hours"]),
+                    "chart_sleep_hours": da["sleep_hours"],
                     "work_hours": da["work_hours"],
                     "free_hours": da["free_hours"],
                     "work_vs_8h": da["percentages"]["work_vs_8h"],
@@ -557,6 +629,193 @@ class JournalService:
             "goal_progress": goal_progress,
             "daily_breakdown": list(reversed(daily_rows)),
         }
+
+    @staticmethod
+    def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        cleaned = sorted(
+            (max(0, int(s)), min(1440, 1440 if int(e) >= 1439 and int(s) >= 1080 else int(e)))
+            for s, e in intervals
+            if int(e) > int(s)
+        )
+        merged: list[tuple[int, int]] = []
+        for s, e in cleaned:
+            if merged and s <= merged[-1][1] + 5:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def _collect_sleep_intervals_for_date(
+        self,
+        conn: Any,
+        d_str: str,
+        actual_only: bool = False,
+        fallback_default: bool = False,
+    ) -> list[tuple[int, int]]:
+        """Collect sleep intervals [start_min, end_min) for a single calendar day."""
+        actual_rows = self.ctx.db.rows_to_dicts(
+            conn.execute(
+                "SELECT start_min, end_min, category FROM actual_time_logs WHERE log_date = ? ORDER BY start_min ASC",
+                (d_str,),
+            ).fetchall()
+        )
+        actual_sleep = [(int(r["start_min"]), int(r["end_min"])) for r in actual_rows if r.get("category") == "sleep"]
+        if actual_only:
+            return self._merge_intervals(actual_sleep)
+
+        non_sleep_actual = [(int(r["start_min"]), int(r["end_min"])) for r in actual_rows if r.get("category") != "sleep"]
+        planned_sleep: list[tuple[int, int]] = []
+
+        sched_rows = self.ctx.db.rows_to_dicts(
+            conn.execute(
+                "SELECT title, item_type, start_time, end_time, duration_minutes, time_category, goal_id, source FROM schedule_items WHERE target_date = ? AND status != 'cancelled' AND start_time IS NOT NULL",
+                (d_str,),
+            ).fetchall()
+        )
+        for it in sched_rows:
+            grp = classify_time_group(
+                title=it["title"],
+                item_type=it.get("item_type", "task"),
+                explicit_category=it.get("time_category", ""),
+                goal_id=it.get("goal_id"),
+                source=it.get("source", ""),
+            )
+            low_t = (it["title"] or "").lower()
+            if grp == "sleep" and (
+                it.get("time_category") == "sleep"
+                or any(k in low_t for k in ("ngủ", "sleep", "chợp mắt"))
+            ):
+                s_m = time_to_minutes(it["start_time"])
+                dur = max(5, int(it.get("duration_minutes") or 60))
+                e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
+                if e_m > s_m:
+                    planned_sleep.append((s_m, e_m))
+
+        ov_rows = self.ctx.db.rows_to_dicts(
+            conn.execute(
+                "SELECT routine_key, title, start_time, end_time, category FROM daily_routine_overrides WHERE override_date = ?",
+                (d_str,),
+            ).fetchall()
+        )
+        ov_map = {str(r["routine_key"]): r for r in ov_rows}
+        has_sleep_ov = "sleep-default" in ov_map or any(k.startswith("sleep-default::") for k in ov_map)
+        for rk, ov in ov_map.items():
+            low_t = (ov.get("title") or "").lower()
+            if rk.startswith("sleep-default") or (ov.get("category") == "sleep" and ("ngủ" in low_t or "sleep" in low_t)):
+                ms, me = time_to_minutes(ov["start_time"]), time_to_minutes(ov["end_time"])
+                if me > ms:
+                    planned_sleep.append((ms, me))
+
+        routines = self.ctx.db.rows_to_dicts(
+            conn.execute("SELECT * FROM fixed_routines WHERE is_active = 1").fetchall()
+        )
+        target_d = date.fromisoformat(d_str)
+        has_sleep_rt = False
+        for r in routines:
+            if not routine_applies_to_date(r.get("days_of_week", "daily"), target_d):
+                continue
+            r_low = (r.get("title") or "").lower()
+            if not ("ngủ" in r_low or "sleep" in r_low or r.get("category") == "sleep"):
+                continue
+            has_sleep_rt = True
+            s_m, e_m = time_to_minutes(r["start_time"]), time_to_minutes(r["end_time"])
+            if e_m > s_m:
+                ov = ov_map.get(f"routine-{r['id']}")
+                rs = time_to_minutes(ov["start_time"]) if ov else s_m
+                re_m = time_to_minutes(ov["end_time"]) if ov else e_m
+                if re_m > rs:
+                    planned_sleep.append((rs, re_m))
+            elif e_m < s_m:
+                for rk, ds, de in ((f"routine-{r['id']}-am", "00:00", r["end_time"]), (f"routine-{r['id']}-pm", r["start_time"], "24:00")):
+                    ov = ov_map.get(rk)
+                    rs = time_to_minutes(ov["start_time"] if ov else ds)
+                    re_m = time_to_minutes(ov["end_time"] if ov else de)
+                    if re_m > rs:
+                        planned_sleep.append((rs, re_m))
+
+        morning = conn.execute("SELECT * FROM daily_morning_logs WHERE log_date = ?", (d_str,)).fetchone()
+        if not has_sleep_ov and not has_sleep_rt and morning:
+            if morning["sleep_time"] and morning["wake_time"] and (morning["sleep_time"] != "23:00" or morning["wake_time"] != "07:00"):
+                ms, me = time_to_minutes(morning["sleep_time"]), time_to_minutes(morning["wake_time"])
+                if me > ms:
+                    planned_sleep.append((ms, me))
+                elif me < ms:
+                    if me > 0:
+                        planned_sleep.append((0, me))
+                    planned_sleep.append((ms, 1440))
+            elif not actual_sleep and morning["sleep_minutes"] is not None:
+                sm_val = max(0, min(1440, int(morning["sleep_minutes"])))
+                if sm_val > 0:
+                    planned_sleep.append((0, sm_val))
+        elif fallback_default and not actual_sleep and not planned_sleep and not has_sleep_ov and not has_sleep_rt:
+            prefs_svc = self.ctx.get_service("preferences") if self.ctx else None
+            prefs = prefs_svc.get_all() if prefs_svc else {}
+            m888 = prefs.get("model_888") or {}
+            def_m = max(60, min(960, round(float(m888.get("sleep_hours", 8.0)) * 60)))
+            planned_sleep.append((0, def_m))
+
+        # Carve planned sleep by non-sleep actuals so awake actual blocks never inflate sleep
+        carved_planned: list[tuple[int, int]] = []
+        for ps, pe in planned_sleep:
+            slices = [(ps, pe)]
+            for ns, ne in non_sleep_actual:
+                nxt: list[tuple[int, int]] = []
+                for ss, se in slices:
+                    if ne <= ss or ns >= se:
+                        nxt.append((ss, se))
+                    else:
+                        if ss < ns:
+                            nxt.append((ss, ns))
+                        if ne < se:
+                            nxt.append((ne, se))
+                slices = nxt
+            carved_planned.extend(slices)
+
+        return self._merge_intervals(actual_sleep + carved_planned)
+
+    def compute_overnight_sleep_minutes(
+        self,
+        resolved_date: str,
+        conn: Any | None = None,
+        actual_only: bool = False,
+    ) -> dict[str, Any]:
+        """Compute continuous overnight sleep for day D: (D-1 late night -> 24:00) + (D non-tail sleep).
+        Excludes D's own late-night sleep reaching 24:00 so it counts cleanly on D+1."""
+        d_obj = date.fromisoformat(resolved_date)
+        prev_str = (d_obj - timedelta(days=1)).isoformat()
+
+        def _calc(c: Any) -> dict[str, Any]:
+            prev_ivs = self._collect_sleep_intervals_for_date(c, prev_str, actual_only=actual_only, fallback_default=False)
+            curr_ivs = self._collect_sleep_intervals_for_date(c, resolved_date, actual_only=actual_only, fallback_default=not actual_only)
+
+            # D-1 late night tail reaching midnight (end >= 1435, starting >= 18:00 / 1080)
+            prev_tail = 0
+            if prev_ivs and prev_ivs[-1][1] >= 1435 and prev_ivs[-1][0] >= 1080:
+                tail_s, tail_e = prev_ivs[-1]
+                prev_tail = (1440 if tail_e >= 1435 else tail_e) - tail_s
+
+            # D's own late night tail reaching midnight (end >= 1435, starting >= 20:00 / 1200) belongs to D+1
+            curr_tail = 0
+            day_sleep = 0
+            for idx, (s_m, e_m) in enumerate(curr_ivs):
+                if idx == len(curr_ivs) - 1 and e_m >= 1435 and s_m >= 1200:
+                    curr_tail = (1440 if e_m >= 1435 else e_m) - s_m
+                else:
+                    day_sleep += max(0, e_m - s_m)
+
+            total_m = prev_tail + day_sleep
+            return {
+                "total_minutes": total_m,
+                "total_hours": round(total_m / 60.0, 2),
+                "prev_night_tail_minutes": prev_tail,
+                "day_sleep_minutes": day_sleep,
+                "excluded_late_tail_minutes": curr_tail,
+            }
+
+        if conn is not None:
+            return _calc(conn)
+        with self.ctx.db.session() as c:
+            return _calc(c)
 
     def compute_daily_time_analytics(
         self,
@@ -830,6 +1089,13 @@ class JournalService:
                 completed_task_minutes += dur
                 if not it.get("start_time"):
                     untimed_done_work_minutes += dur
+            if is_elearning_event(
+                title=it["title"],
+                location=it.get("location") or "",
+                item_type=it.get("item_type") or "",
+                notes=it.get("notes") or "",
+            ):
+                continue
             if it.get("start_time"):
                 s_m = time_to_minutes(it["start_time"])
                 e_m = time_to_minutes(it["end_time"]) if it.get("end_time") else min(1440, s_m + dur)
@@ -1043,14 +1309,20 @@ class JournalService:
 
         proactive_svc = self.ctx.get_service("proactive")
         wake_anchor = proactive_svc.compute_tomorrow_wake_anchor(now_dt=now_obj) if proactive_svc else None
+        overnight_sleep = self.compute_overnight_sleep_minutes(resolved_date)
+        merged_ruler_blocks = _merge_adjacent_ruler_blocks(ruler_blocks)
 
         return {
             "date": resolved_date,
+            "is_locked": is_date_edit_locked(resolved_date, today=now_obj.date()),
             "model": "8-8-8",
             "now_hhmm": now_obj.strftime("%H:%M"),
             "now_min": cutoff_min,
             "sleep_minutes": sleep_minutes,
             "sleep_hours": sleep_hours_val,
+            "overnight_sleep_minutes": overnight_sleep["total_minutes"],
+            "overnight_sleep_hours": overnight_sleep["total_hours"],
+            "overnight_sleep_breakdown": overnight_sleep,
             "hygiene_minutes": sleep_minutes,
             "work_minutes": capped_work_minutes,
             "actual_work_minutes": actual_work_minutes,
@@ -1080,7 +1352,7 @@ class JournalService:
             "ruler_step_minutes": ruler_step_minutes,
             "target_work_hours": round(target_work_mins / 60.0, 1),
             "ruler_segments": ruler_segments,
-            "ruler_blocks": sorted(ruler_blocks, key=lambda b: (b["start_min"], b["end_min"])),
+            "ruler_blocks": merged_ruler_blocks,
             "actual_blocks": actual_log_rows,
             "wake_anchor": wake_anchor,
         }
@@ -1728,12 +2000,13 @@ class JournalService:
         total_type_m = sum(type_mins.values()) or 1
         type_percentages = {k: round(v * 100.0 / total_type_m, 1) for k, v in type_mins.items()}
 
+        ov_sleep_h = analytics.get("overnight_sleep_hours", analytics["sleep_hours"])
         lines: list[str] = [f"Tổng kết ngày {resolved_date} (Mô hình 8-8-8)"]
         lines.append(
             f"• Hoàn thành: {len(completed_tasks)} việc (~{total_completed_minutes} phút) | Còn dang dở: {len(pending_tasks)} việc"
         )
         lines.append(
-            f"• Quy chuẩn 8-8-8: Ngủ {analytics['sleep_hours']}h ({pcts['sleep']}%) | Học/Làm {analytics['work_hours']}h/{8}h (đạt {pcts['work_vs_8h']}% mục tiêu 8h) | Sinh hoạt & Rảnh {analytics['free_hours']}h ({pcts['free']}%)"
+            f"• Quy chuẩn 8-8-8: Ngủ xuyên đêm {ov_sleep_h}h ({pcts['sleep']}%) | Học/Làm {analytics['work_hours']}h/{8}h (đạt {pcts['work_vs_8h']}% mục tiêu 8h) | Sinh hoạt & Rảnh {analytics['free_hours']}h ({pcts['free']}%)"
         )
         lines.append(
             f"• Tỷ lệ việc có ích (Học/Làm): {pcts['useful_tasks']}% — Sinh hoạt & Rảnh: {pcts['leisure_tasks']}%"
@@ -1934,30 +2207,42 @@ def create_journal_router(service: JournalService) -> APIRouter:
 
     @router.post("/checkin")
     def post_checkin(payload: TimeCheckinPayload) -> dict[str, Any]:
-        return service.record_time_checkin(**payload.model_dump())
+        try:
+            return service.record_time_checkin(**payload.model_dump())
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.delete("/checkin/{checkin_id}")
     def remove_checkin(checkin_id: int, target_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
-        return service.delete_time_checkin(checkin_id=checkin_id, target_date=target_date)
+        try:
+            return service.delete_time_checkin(checkin_id=checkin_id, target_date=target_date)
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.post("/sleep-hours")
     def set_sleep_hours(payload: SleepHoursPayload) -> dict[str, Any]:
-        return service.save_sleep_hours(
-            sleep_hours=payload.sleep_hours,
-            target_date=payload.target_date,
-            sleep_start=payload.sleep_start,
-            sleep_end=payload.sleep_end,
-        )
+        try:
+            return service.save_sleep_hours(
+                sleep_hours=payload.sleep_hours,
+                target_date=payload.target_date,
+                sleep_start=payload.sleep_start,
+                sleep_end=payload.sleep_end,
+            )
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.post("/time-allocation")
     def set_time_allocation(payload: TimeAllocationPayload) -> dict[str, Any]:
-        return service.save_time_allocation(
-            changed_field=payload.changed_field,
-            sleep_hours=payload.sleep_hours,
-            work_hours=payload.work_hours,
-            free_hours=payload.free_hours,
-            target_date=payload.target_date,
-        )
+        try:
+            return service.save_time_allocation(
+                changed_field=payload.changed_field,
+                sleep_hours=payload.sleep_hours,
+                work_hours=payload.work_hours,
+                free_hours=payload.free_hours,
+                target_date=payload.target_date,
+            )
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/analytics-history")
     def get_analytics_history(limit: int = Query(default=14, ge=1, le=60)) -> list[dict[str, Any]]:

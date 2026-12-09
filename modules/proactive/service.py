@@ -13,7 +13,10 @@ from core.database import utc_now_iso
 from core.plugin_manager import AppContext
 from modules.notifier.toast import build_proactive_toast_payload, send_windows_toast
 from modules.scheduler.engine import (
+    DateLockedError,
+    assert_date_editable,
     classify_time_group,
+    is_elearning_event,
     minutes_to_time,
     routine_applies_to_date,
     strip_stale_time_range,
@@ -159,6 +162,8 @@ _REMOTE_ONLY_RE = re.compile(r"\b(online|tại nhà|ở nhà|zoom|google meet|te
 
 def _event_needs_commute(title: str, item_type: str = "", location: str = "") -> bool:
     """Detect whether tomorrow's morning event requires outside commute."""
+    if is_elearning_event(title=title, location=location, item_type=item_type):
+        return False
     if (location or "").strip():
         return True
     if _REMOTE_ONLY_RE.search(title or "") and item_type not in ("fixed_class", "exam"):
@@ -299,19 +304,20 @@ class ProactiveService:
         return raw_in_app, raw_in_app * toast_mult, flow_mode, freq_factor
 
     def _schedule_next_prompts(self, st: dict[str, Any], category: str, now: datetime) -> dict[str, Any]:
-        """Persist Single Source of Truth next prompt timestamps into SQLite runtime state."""
-        raw_in_app, raw_toast, _mode, _factor = self._compute_intervals_for_category(category)
-        next_inapp_dt = now + timedelta(minutes=raw_in_app)
-        next_toast_dt = now + timedelta(minutes=raw_toast)
+        """Persist Single Source of Truth next_prompt_at timestamp into SQLite runtime state."""
+        raw_in_app, _raw_toast, _mode, _factor = self._compute_intervals_for_category(category)
+        next_dt = now + timedelta(minutes=raw_in_app)
+        next_iso = next_dt.isoformat(timespec="seconds")
         st["last_checkin_at"] = now.isoformat(timespec="seconds")
         st["last_activity_at"] = now.isoformat(timespec="seconds")
-        st["next_inapp_prompt_at"] = next_inapp_dt.isoformat(timespec="seconds")
-        st["next_toast_prompt_at"] = next_toast_dt.isoformat(timespec="seconds")
+        st["next_prompt_at"] = next_iso
+        st["next_inapp_prompt_at"] = next_iso
+        st["next_toast_prompt_at"] = next_iso
         return st
 
     # ==================== 1. DYNAMIC FLOW CADENCE ====================
     def compute_cadence(self, now_dt: datetime | None = None) -> dict[str, Any]:
-        """Compute current dynamic in-app & Windows Toast intervals + persisted next prompt timestamps."""
+        """Compute current dynamic in-app & Windows Toast intervals + persisted next_prompt_at timestamp."""
         prefs = self._get_prefs()
         st = self._load_state()
         base = max(1.0, float(prefs.get("base_interval_minutes", 10)))
@@ -320,9 +326,8 @@ class ProactiveService:
 
         in_app = round(raw_in_app, 2)
         toast_interval = round(raw_toast, 2)
-        next_inapp_iso = st.get("next_inapp_prompt_at")
-        next_toast_iso = st.get("next_toast_prompt_at")
-        next_inapp_dt = _parse_iso_dt(next_inapp_iso)
+        next_prompt_iso = st.get("next_prompt_at") or st.get("next_inapp_prompt_at")
+        next_prompt_dt = _parse_iso_dt(next_prompt_iso)
         return {
             "enabled": bool(prefs.get("enabled", True)),
             "base_interval_minutes": base,
@@ -333,9 +338,10 @@ class ProactiveService:
             "frequency_factor": freq_factor,
             "idle_threshold_minutes": int(prefs.get("idle_threshold_minutes", 5)),
             "last_checkin_at": st.get("last_checkin_at"),
-            "next_inapp_prompt_at": next_inapp_iso,
-            "next_toast_prompt_at": next_toast_iso,
-            "next_prompt_hhmm": next_inapp_dt.strftime("%H:%M") if next_inapp_dt else None,
+            "next_prompt_at": next_prompt_iso,
+            "next_inapp_prompt_at": next_prompt_iso,
+            "next_toast_prompt_at": next_prompt_iso,
+            "next_prompt_hhmm": next_prompt_dt.strftime("%H:%M") if next_prompt_dt else None,
         }
 
     # ==================== 2. HEARTBEAT & IDLE / ABSENCE DETECTION ====================
@@ -1075,6 +1081,7 @@ class ProactiveService:
         source: str = "checkin",
     ) -> dict[str, Any]:
         """Directly create a 5m-snapped Actual log entry (carving Plan & Actual overlaps) and return undo_bundle."""
+        assert_date_editable(log_date)
         cat = (category or "").strip().lower()
         if cat not in ("sleep", "work", "free"):
             raise ValueError("Nhóm Thực tế phải là 'sleep', 'work' hoặc 'free'.")
@@ -1121,6 +1128,7 @@ class ProactiveService:
                 raise ValueError("Không tìm thấy khối Thực tế cần sửa.")
             prev = dict(row)
         d_str = prev["log_date"]
+        assert_date_editable(d_str)
         before_actual = self._snapshot_day_actuals(d_str)
         before_sched = self._snapshot_day_schedule(d_str)
 
@@ -1176,8 +1184,9 @@ class ProactiveService:
             if not row:
                 raise ValueError("Không tìm thấy khối Thực tế cần xóa.")
             prev = dict(row)
+            d_str = prev["log_date"]
+            assert_date_editable(d_str)
             conn.execute("DELETE FROM actual_time_logs WHERE id = ?", (log_id,))
-        d_str = prev["log_date"]
         journal_svc = self.ctx.get_service("journal")
         return {
             "ok": True,
@@ -1483,6 +1492,7 @@ class ProactiveService:
             "plan_conflict": plan_conflict_res,
             "undo_bundle": undo_bundle,
             "cadence": cadence,
+            "next_prompt_at": cadence.get("next_prompt_at"),
             "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
             "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
             "status_message": f"Đã ghi nhận {_cat_vi(cat)} • Hỏi lại lúc {next_hhmm}" if next_hhmm else f"Đã ghi nhận {_cat_vi(cat)}",
@@ -1579,6 +1589,7 @@ class ProactiveService:
             "pushed_tasks": all_pushed,
             "undo_bundle": undo_bundle,
             "cadence": cadence,
+            "next_prompt_at": cadence.get("next_prompt_at"),
             "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
             "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
             "status_message": f"Đã cập nhật Thực tế • Hỏi lại lúc {next_hhmm}" if next_hhmm else "Đã cập nhật Thực tế",
@@ -1881,6 +1892,8 @@ class ProactiveService:
                 (wake_date_str,),
             ).fetchall()
             for r in sched_rows:
+                if is_elearning_event(r["title"], r["location"] or "", r["item_type"] or ""):
+                    continue
                 sm = time_to_minutes(r["start_time"])
                 if not (240 <= sm <= 780):
                     continue
@@ -2176,19 +2189,28 @@ class ProactiveService:
             if src == "red_warning" and sleep_h > 6.0:
                 return None
         else:
-            # Also check actual shutdown_sleep logged before 10:00 today
-            with self.ctx.db.session() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT start_min, end_min FROM actual_time_logs
-                    WHERE log_date = ? AND category = 'sleep' AND source = 'shutdown_sleep' AND start_min < 600
-                    """,
-                    (today_str,),
-                ).fetchall()
-            tot_m = sum(max(0, int(r["end_min"]) - int(r["start_min"])) for r in rows)
+            # Evaluate continuous overnight sleep (D-1 late tail + D morning/day, excluding D late tail)
+            journal_svc = self.ctx.get_service("journal") if self.ctx else None
+            if journal_svc is not None and hasattr(journal_svc, "compute_overnight_sleep_minutes"):
+                ov_sleep = journal_svc.compute_overnight_sleep_minutes(today_str, actual_only=True)
+                tot_m = int(ov_sleep.get("total_minutes") or 0)
+            else:
+                prev_day_str = (now.date() - timedelta(days=1)).isoformat()
+                with self.ctx.db.session() as conn:
+                    prev_rows = conn.execute(
+                        "SELECT start_min, end_min FROM actual_time_logs WHERE log_date = ? AND category = 'sleep' AND end_min >= 1435 AND start_min >= 1080",
+                        (prev_day_str,),
+                    ).fetchall()
+                    rows = conn.execute(
+                        "SELECT start_min, end_min FROM actual_time_logs WHERE log_date = ? AND category = 'sleep' AND start_min < 600",
+                        (today_str,),
+                    ).fetchall()
+                tot_m = sum(max(0, int(r["end_min"]) - int(r["start_min"])) for r in prev_rows) + sum(
+                    max(0, int(r["end_min"]) - int(r["start_min"])) for r in rows
+                )
             if not (0 < tot_m <= 300):
                 return None
-            src = "shutdown_sleep"
+            src = "overnight_actual"
             sleep_h = round(tot_m / 60.0, 2)
 
         min_s = now_min if now_min > 690 else None
@@ -2414,6 +2436,7 @@ class ProactiveService:
             "active": not bool(hb.get("is_idle")) and bool(cadence.get("enabled")),
             "is_idle": bool(hb.get("is_idle")),
             "should_prompt": False,
+            "next_prompt_at": cadence.get("next_prompt_at"),
             "next_inapp_prompt_at": cadence.get("next_inapp_prompt_at"),
             "next_toast_prompt_at": cadence.get("next_toast_prompt_at"),
             "next_prompt_hhmm": cadence.get("next_prompt_hhmm"),
@@ -2422,6 +2445,12 @@ class ProactiveService:
         }
 
         if hb.get("is_idle") or not cadence.get("enabled"):
+            return base_resp
+
+        st = self._load_state()
+        next_prompt_dt = _parse_iso_dt(st.get("next_prompt_at") or st.get("next_inapp_prompt_at"))
+        # HARD 20p WORK FLOW LOCK: once user selected "Học tập & Làm việc", strictly suppress ALL prompts before next_prompt_at
+        if not force_status and next_prompt_dt is not None and now < next_prompt_dt and st.get("last_category") == "work":
             return base_resp
 
         # Priority 1A: Overnight Shutdown/Sleep confirmation
@@ -2460,9 +2489,9 @@ class ProactiveService:
                     "prompt": nap_sug,
                 }
 
-        # HARD COOLDOWN GATE: before next_inapp_prompt_at, strictly FORBID popping up another prompt unless forced!
+        # HARD COOLDOWN GATE: before next_prompt_at, strictly FORBID popping up another prompt unless forced!
         st = self._load_state()
-        next_inapp_dt = _parse_iso_dt(st.get("next_inapp_prompt_at"))
+        next_inapp_dt = _parse_iso_dt(st.get("next_prompt_at") or st.get("next_inapp_prompt_at"))
         if not force_status and next_inapp_dt is not None and now < next_inapp_dt:
             return base_resp
 
@@ -2552,11 +2581,12 @@ class ProactiveService:
             return {"sent": False, "reason": "idle", "cadence": cadence}
 
         st = self._load_state()
-        next_toast_dt = _parse_iso_dt(st.get("next_toast_prompt_at"))
+        next_toast_dt = _parse_iso_dt(st.get("next_prompt_at") or st.get("next_toast_prompt_at"))
         if not force and next_toast_dt is not None and now < next_toast_dt:
             return {
                 "sent": False,
                 "reason": "cooldown_active",
+                "next_prompt_at": st.get("next_prompt_at") or st.get("next_toast_prompt_at"),
                 "next_toast_prompt_at": st.get("next_toast_prompt_at"),
                 "cadence": cadence,
             }
@@ -2592,7 +2622,11 @@ class ProactiveService:
 
         st["last_toast_date"] = today_str
         st["last_toast_min"] = now_min
-        st["next_toast_prompt_at"] = (now + timedelta(minutes=cadence["toast_interval_minutes"])).isoformat(timespec="seconds")
+        if not force or next_toast_dt is None or now >= next_toast_dt:
+            next_iso = (now + timedelta(minutes=cadence["in_app_interval_minutes"])).isoformat(timespec="seconds")
+            st["next_prompt_at"] = next_iso
+            st["next_inapp_prompt_at"] = next_iso
+            st["next_toast_prompt_at"] = next_iso
         self._save_state(st)
         return {
             "sent": True,

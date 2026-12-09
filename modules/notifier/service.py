@@ -10,7 +10,11 @@ from fastapi import APIRouter
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext
-from modules.notifier.toast import send_windows_toast
+from modules.notifier.toast import (
+    build_proactive_toast_payload,
+    send_windows_toast,
+    send_windows_toast_detailed,
+)
 
 
 class NotifierService:
@@ -139,16 +143,48 @@ class NotifierService:
         return dispatched
 
     def notify_next_action_now(self) -> dict[str, Any]:
-        """Manually trigger a toast showing the current Next Action."""
+        """Manually trigger a real 3-button interactive Windows Toast test with full diagnostic status."""
         scheduler_svc = self.ctx.get_service("scheduler")
-        if not scheduler_svc:
-            return {"ok": False}
-        data = scheduler_svc.build_daily_timeline()
-        na = data.get("next_action", {})
-        title = "Việc cần làm ngay bây giờ"
-        msg = f"{na.get('title', '')} — {na.get('reason', '')}".strip(" —")
-        ok = self.notify(title, msg, dedup_key=None)
-        return {"ok": ok, "title": title, "message": msg}
+        na_title = ""
+        if scheduler_svc:
+            data = scheduler_svc.build_daily_timeline()
+            na = data.get("next_action", {})
+            na_title = str(na.get("title") or "").strip()
+
+        base_url = f"http://{self.ctx.config.host}:{self.ctx.config.port}"
+        token = self.ctx.security.issue_session_token() if self.ctx.security else None
+        title = "Thư ký của Hoàng (Test thông báo)"
+        msg = (
+            f"Việc tiếp theo: {na_title}. Chọn nhanh trạng thái bên dưới nhé!"
+            if na_title
+            else "Thông báo Windows Toast 3 nút hoạt động ổn định! Chọn nhanh bên dưới để thử."
+        )
+        payload = build_proactive_toast_payload(
+            base_url=base_url,
+            title=title,
+            message=msg,
+            token=token,
+        )
+        if self.send_os_toast:
+            res = send_windows_toast_detailed(
+                title=payload["title"],
+                message=payload["message"],
+                app_id=self.ctx.config.app_id,
+                on_click_url=f"{base_url}/",
+                actions=payload["buttons"],
+                icon_path=self.ctx.config.assets_dir / "icon.png",
+            )
+        else:
+            res = {"ok": True, "method": "mock_disabled", "app_id": self.ctx.config.app_id, "error": ""}
+        return {
+            "ok": bool(res["ok"]),
+            "title": payload["title"],
+            "message": payload["message"],
+            "method": res.get("method", ""),
+            "app_id": res.get("app_id", ""),
+            "error": res.get("error", ""),
+            "buttons": payload["buttons"],
+        }
 
     def list_history(self, limit: int = 30) -> list[dict[str, Any]]:
         with self.ctx.db.session() as conn:

@@ -7,6 +7,36 @@ function getLocalDateStr(d = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
+function isDateLocked(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return false;
+  const [y, m, d] = String(dateStr).split("-").map(Number);
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const targetUtc = Date.UTC(y, m - 1, d);
+  return Math.round((todayUtc - targetUtc) / 86400000) > 5;
+}
+
+function defaultTitleForCategory(cat) {
+  const c = String(cat || "").trim().toLowerCase();
+  if (c === "sleep" || c === "fixed") return "Cố định / Ngủ";
+  if (c === "work" || !c) return "Học tập & Làm việc";
+  return "Sinh hoạt & Rảnh";
+}
+
+function isElearningBlock(b) {
+  if (!b) return false;
+  if (b.is_elearning || b.item_type === "elearning") return true;
+  return /\be[\s\-]?learning\b/i.test(`${b.location || ""} ${b.title || ""} ${b.notes || ""}`);
+}
+
+function updateDateLockUI(lockedFlag = null) {
+  const locked = lockedFlag !== null ? Boolean(lockedFlag) : isDateLocked(state.selectedDate);
+  document.getElementById("date-lock-badge")?.classList.toggle("hidden", !locked);
+  document.getElementById("ruler-lock-badge")?.classList.toggle("hidden", !locked);
+  document.getElementById("day-ruler-track")?.classList.toggle("is-date-locked", locked);
+  return locked;
+}
+
 /* Crisp Lucide/Feather-style inline SVG icon registry (zero raw emojis) */
 const SVG_PATHS = {
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
@@ -73,6 +103,9 @@ const state = {
   rulerEditingRoutine: null,
   rulerEditingActual: null,
   uiZoomPct: 100,
+  cameraZoom: { scale: 1, tx: 0, ty: 0 },
+  rulerSaving: false,
+  spacePanning: false,
   zoomPersistTimerId: null,
   zoomBadgeTimerId: null,
   inlineTimeEditId: null,
@@ -713,12 +746,19 @@ async function api(path, options = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = typeof data.detail === "string" ? data.detail : (data.detail?.message || `Lỗi HTTP ${res.status}`);
+    let msg = `Lỗi HTTP ${res.status}`;
+    if (typeof data.detail === "string") {
+      msg = data.detail;
+    } else if (Array.isArray(data.detail) && data.detail.length) {
+      msg = data.detail.map((d) => d?.msg || JSON.stringify(d)).join("; ");
+    } else if (data.detail?.message) {
+      msg = data.detail.message;
+    }
     const err = new Error(msg);
     if (data.detail && typeof data.detail === "object") {
       err.conflictDetail = data.detail;
-      err.status = res.status;
     }
+    err.status = res.status;
     throw err;
   }
   return data;
@@ -1124,9 +1164,25 @@ function setupModalsAndAuth() {
     await lockAppNow();
   });
 
-  document.getElementById("btn-test-toast").addEventListener("click", async () => {
-    const res = await api("/api/notifier/test-toast", { method: "POST" });
-    showBanner(res.message || "Đã gửi thông báo Windows!");
+  document.getElementById("btn-test-toast").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const lbl = btn.querySelector("span");
+    const prevTxt = lbl ? lbl.textContent : "";
+    btn.disabled = true;
+    if (lbl) lbl.textContent = "Đang gửi...";
+    try {
+      const res = await api("/api/notifier/test-toast", { method: "POST" });
+      if (res.ok) {
+        showBanner("Đã gửi Test thông báo Windows (3 nút tương tác)!");
+      } else {
+        showBanner(`Không gửi được Windows Toast: ${res.error || "Kiểm tra Focus Assist / Notification"}`, true);
+      }
+    } catch (err) {
+      showBanner(err.message || "Lỗi gửi thông báo Windows.", true);
+    } finally {
+      btn.disabled = false;
+      if (lbl) lbl.textContent = prevTxt || "Test thông báo Windows";
+    }
   });
 }
 
@@ -1808,10 +1864,13 @@ function renderAnalyticsHistory(rows) {
             )
             .join("")}${doneList.length > 4 ? `<div class="muted-xs">+${doneList.length - 4} việc khác...</div>` : ""}</div>`
         : "";
+      const lockChip = (r.is_locked || isDateLocked(r.date))
+        ? `<span title="Đã khóa (>5 ngày)">${svgIcon("lock", true)}</span> `
+        : "";
       return `
         <button type="button" class="perf-hist-card ${isSelected ? "active" : ""}" onclick="selectAnalyticsHistoryDate('${esc(r.date)}')">
           <div class="section-row">
-            <strong>${esc(dayTag)}${r.date === todayIso ? ` (${esc(formatDayMonth(r.date))})` : ""}</strong>
+            <strong>${lockChip}${esc(dayTag)}${r.date === todayIso ? ` (${esc(formatDayMonth(r.date))})` : ""}</strong>
             <span class="badge ${pct >= 80 ? "badge-note" : "badge-info"}" title="Hiệu suất tính theo thời gian thực sự làm (Actual)">Thực ${pct}%</span>
           </div>
           <div class="perf-hist-bar"><div class="perf-hist-fill" style="width:${pct}%;"></div></div>
@@ -1851,6 +1910,7 @@ function timeGroupLabel(cat) {
 function renderTimeAnalytics(data) {
   if (!data) return;
   state.lastAnalytics = data;
+  const dateLocked = updateDateLockUI(data.is_locked ?? isDateLocked(data.date || state.selectedDate));
   const pcts = data.percentages || {};
   const badge = document.getElementById("analytics-now-badge");
   const dateBadge = document.getElementById("analytics-selected-date");
@@ -1933,14 +1993,17 @@ function renderTimeAnalytics(data) {
         const catCls = `cat-${esc(blk.category || "work")}`;
         const actualCls = blk.kind === "actual" ? "is-actual-blk" : "";
         const selCls = (state.rulerSelection?.blockIndices || []).includes(idx) ? "is-selected" : "";
-        const handlesHtml = `
-          <div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
-          <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>`;
-        const hint = blk.kind === "actual"
-          ? `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)}) • Click/Double-click để sửa giờ/nhóm, Delete để xóa, kéo để dời/co giãn (${stepMin}p)`
-          : `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)}) • Click chọn (Sửa/Chép/Cắt/Dán/Xóa), double-click sửa chữ, kéo viền co giãn (${stepMin}p)`;
+        const handlesHtml = dateLocked
+          ? ""
+          : `<div class="ruler-resize-handle top" data-edge="top" title="Kéo cạnh trên để chỉnh giờ bắt đầu (${stepMin}p)"></div>
+             <div class="ruler-resize-handle bottom" data-edge="bottom" title="Kéo cạnh dưới để chỉnh giờ kết thúc (${stepMin}p)"></div>`;
+        const hint = dateLocked
+          ? `${blk.title} (${blk.start_time}–${blk.end_time}) • Ngày đã quá 5 ngày (chỉ xem)`
+          : blk.kind === "actual"
+            ? `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)}) • Click/Double-click để sửa giờ/nhóm, Delete để xóa, kéo để dời/co giãn (${stepMin}p)`
+            : `${blk.title} (${blk.start_time}–${blk.end_time} • ${timeGroupLabel(blk.category)}) • Click chọn (Sửa/Chép/Cắt/Dán/Xóa), double-click sửa chữ, kéo viền co giãn (${stepMin}p)`;
         return `
-          <div class="ruler-block-hit ${catCls} ${actualCls} ${shortCls} ${selCls}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(hint)}">
+          <div class="ruler-block-hit ${catCls} ${actualCls} ${shortCls} ${selCls} ${dateLocked ? "is-locked-blk" : ""}" data-ridx="${idx}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%;" title="${esc(hint)}">
             ${handlesHtml}
             <span class="ruler-block-label">${esc(blk.start_time)} ${esc(blk.title)}</span>
           </div>`;
@@ -2097,11 +2160,7 @@ function setupInteractiveRuler() {
 
   const snapFromY = (clientY, step = getRulerStep()) => {
     const rect = cachedRect || ruler.getBoundingClientRect();
-    const zoomF = (state.uiZoomPct || 100) / 100;
-    const rawRatio = ruler.offsetHeight > 0 ? rect.height / ruler.offsetHeight : zoomF;
-    const rectIsUnzoomed = zoomF !== 1 && Math.abs(rawRatio - 1) < 0.05 && Math.abs(rawRatio - zoomF) > 0.05;
-    const effY = rectIsUnzoomed ? clientY / zoomF : clientY;
-    const rel = Math.max(0, Math.min(1, (effY - rect.top) / Math.max(1, rect.height)));
+    const rel = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
     return Math.min(1440, Math.max(0, Math.round((rel * 1440) / step) * step));
   };
 
@@ -2162,6 +2221,10 @@ function setupInteractiveRuler() {
   };
 
   const openEditor = (lo, hi, clickedBlock = null, focusTitle = false) => {
+    if (isDateLocked(state.selectedDate)) {
+      showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+      return;
+    }
     const step = getRulerStep();
     const loClamped = Math.max(0, Math.min(1440 - step, lo));
     const hiClamped = Math.max(loClamped + step, Math.min(1439, hi >= 1440 ? 1439 : hi));
@@ -2260,6 +2323,10 @@ function setupInteractiveRuler() {
 
   const onDragStart = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
+    if (isDateLocked(state.selectedDate)) {
+      showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+      return;
+    }
     const handleEl = e.target.closest?.(".ruler-resize-handle");
     const hitEl = e.target.closest?.(".ruler-block-hit");
     cachedRect = ruler.getBoundingClientRect();
@@ -2459,6 +2526,8 @@ function setupInteractiveRuler() {
     state.rulerEditingItemId = null;
     state.rulerEditingRoutine = null;
     state.rulerEditingActual = null;
+    ruler.querySelector(".ruler-drag-preview")?.remove();
+    clearRulerSelection();
   });
 
   document.getElementById("ruler-edit-title")?.addEventListener("keydown", (e) => {
@@ -2471,23 +2540,54 @@ function setupInteractiveRuler() {
       state.rulerEditingItemId = null;
       state.rulerEditingRoutine = null;
       state.rulerEditingActual = null;
+      ruler.querySelector(".ruler-drag-preview")?.remove();
+      clearRulerSelection();
     }
   });
 
   const saveRulerSchedule = async (markDone) => {
-    const startVal = document.getElementById("ruler-edit-start").value || "09:00";
-    const endVal = document.getElementById("ruler-edit-end").value || "10:00";
-    const titleVal = document.getElementById("ruler-edit-title").value.trim() || "Học tập / Làm việc";
-    const catVal = document.getElementById("ruler-edit-category")?.value || "";
-    const sMin = hhmmToMin(startVal);
-    const eMin = hhmmToMin(endVal);
-    const dur = eMin > sMin ? eMin - sMin : Math.max(5, 1440 - sMin + eMin);
+    if (state.rulerSaving) return;
     const targetDate = state.selectedDate || getLocalDateStr();
+    if (isDateLocked(targetDate)) {
+      showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+      return;
+    }
+    const startVal = (document.getElementById("ruler-edit-start")?.value || "").trim();
+    let endVal = (document.getElementById("ruler-edit-end")?.value || "").trim();
+    if (!startVal || !endVal) {
+      showBanner("Vui lòng nhập đầy đủ giờ bắt đầu và giờ kết thúc.", true);
+      return;
+    }
+    const sMin = hhmmToMin(startVal);
+    let eMin = hhmmToMin(endVal);
+    if (endVal === "00:00" && sMin > 0) {
+      eMin = 1440;
+      endVal = "23:59";
+    }
+    if (eMin <= sMin) {
+      showBanner("Giờ kết thúc phải lớn hơn giờ bắt đầu.", true);
+      return;
+    }
+    const dur = Math.max(5, eMin - sMin);
+    const catVal = document.getElementById("ruler-edit-category")?.value || "";
+    const rawTitle = (document.getElementById("ruler-edit-title")?.value || "").trim();
+    const effCatForTitle = catVal || state.rulerEditingActual?.category || state.rulerEditingRoutine?.category || (markDone ? "work" : "");
+    const titleVal = rawTitle || defaultTitleForCategory(effCatForTitle);
+
+    const btnPlan = document.getElementById("btn-ruler-save-plan");
+    const btnWork = document.getElementById("btn-ruler-save-work");
+    const prevPlanTxt = btnPlan?.textContent || "Lưu lịch";
+    const activeBtn = markDone ? btnWork : btnPlan;
+    state.rulerSaving = true;
+    if (btnPlan) btnPlan.disabled = true;
+    if (btnWork) btnWork.disabled = true;
+    if (activeBtn) activeBtn.textContent = "Đang lưu...";
+
     try {
       if (state.rulerEditingActual) {
         const ab = state.rulerEditingActual;
         const effCat = catVal || ab.category || "work";
-        const effEnd = endVal === "23:59" && ab.end_time === "24:00" ? "24:00" : endVal;
+        const effEnd = (endVal === "23:59" && (ab.end_time === "24:00" || eMin === 1440)) ? "24:00" : endVal;
         const patch = { start_time: startVal, end_time: effEnd, category: effCat, note: titleVal };
         const res = await api(`/api/proactive/actual/${ab.actual_id}`, {
           method: "PATCH",
@@ -2512,13 +2612,18 @@ function setupInteractiveRuler() {
         }
         editorBox.classList.add("hidden");
         state.rulerEditingActual = null;
+        state.rulerSelection = null;
+        ruler.querySelector(".ruler-drag-preview")?.remove();
         applyProactiveDayRefresh(res);
+        await loadAnalyticsHistory();
         showBanner(`Đã cập nhật Thực tế ${startVal}–${effEnd} (${timeGroupLabel(effCat)}) • Ctrl+Z`);
         return;
       }
       if (state.rulerEditingRoutine) {
         const effCat = catVal || (markDone ? "work" : "");
         await applyRoutineTimeOverride(state.rulerEditingRoutine, startVal, endVal, titleVal, effCat);
+        state.rulerSelection = null;
+        ruler.querySelector(".ruler-drag-preview")?.remove();
         return;
       }
       if (state.rulerEditingItemId && state.scheduleById[state.rulerEditingItemId]) {
@@ -2576,10 +2681,24 @@ function setupInteractiveRuler() {
       }
       editorBox.classList.add("hidden");
       state.rulerEditingItemId = null;
+      state.rulerEditingRoutine = null;
+      state.rulerEditingActual = null;
+      state.rulerSelection = null;
+      ruler.querySelector(".ruler-drag-preview")?.remove();
       await reloadCurrentScheduleScope();
-      showBanner(`${markDone ? "Đã ghi nhận Học/Làm" : "Đã cập nhật"} "${titleVal}" (${startVal}–${endVal}) • Ctrl+Z / Ctrl+Y`);
+      showBanner(`${markDone ? "Đã ghi nhận Học/Làm" : "Đã lưu lịch"} "${titleVal}" (${startVal}–${endVal}) • Ctrl+Z / Ctrl+Y`);
     } catch (err) {
-      showBanner(err.message, true);
+      showBanner(`Không thể lưu lịch: ${err?.message || "Lỗi không xác định"}`, true);
+    } finally {
+      state.rulerSaving = false;
+      if (btnPlan) {
+        btnPlan.disabled = false;
+        btnPlan.textContent = prevPlanTxt;
+      }
+      if (btnWork) {
+        btnWork.disabled = false;
+        if (markDone) btnWork.textContent = "Học/Làm";
+      }
     }
   };
 
@@ -2813,6 +2932,7 @@ async function loadTimeline() {
     state.scheduleById[u.id] = { ...u, item_id: u.id };
   }
   state.lastUntimedItems = data.untimed_tasks || [];
+  updateDateLockUI(data.is_locked ?? isDateLocked(data.date || state.selectedDate));
   renderNextAction(data.next_action);
   renderConflicts(data.conflicts);
   renderOverdueDrawer(data.overdue_pending || []);
@@ -2981,9 +3101,10 @@ function renderZigzagRoadmap(blocks) {
                  ondragend="onZigzagDragEnd(event)"
                  ${clickAttr}
                  ${dblClickAttr}
-                 title="${esc(b.title)}${isUntimed ? " (Chưa gán giờ — Click để sửa tên/giờ/nhóm)" : ` (${esc(b.start_time)}–${esc(b.end_time)}) • Click sửa tên/giờ/nhóm • Kéo-thả đổi vị trí`}">
+                 title="${esc(b.title)}${isElearningBlock(b) ? " (E-learning linh hoạt)" : isUntimed ? " (Chưa gán giờ — Click để sửa tên/giờ/nhóm)" : ` (${esc(b.start_time)}–${esc(b.end_time)}) • Click sửa tên/giờ/nhóm • Kéo-thả đổi vị trí`}">
               ${editCtrl}
               ${checkCtrl}
+              ${isElearningBlock(b) ? '<span class="badge-elearning">E-learning</span>' : ""}
               <span class="zigzag-node-title">${esc(b.title)}</span>
             </div>
             ${arrowEl}
@@ -3113,6 +3234,10 @@ async function saveInlineBlockTextEdit(block, rawTitle, rawCategory = "", rawSta
 }
 
 window.openZigzagInlineEdit = (idx) => {
+  if (isDateLocked(state.selectedDate)) {
+    showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+    return;
+  }
   state.zigzagInlineEditIdx = idx;
   renderZigzagRoadmap(state.lastTimelineBlocks || []);
   setTimeout(() => {
@@ -3316,6 +3441,7 @@ function renderTimeline(blocks) {
 
       const subParts = [
         timeNode,
+        isElearningBlock(b) ? '<span class="badge-elearning">E-learning</span>' : "",
         `<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span>`,
         b.goal_title ? `<span class="tl-goal-chip" title="Mục tiêu: ${esc(b.goal_title)}">${svgIcon("target", true)} ${esc(b.goal_title)}</span>` : "",
       ].filter(Boolean);
@@ -3541,7 +3667,7 @@ function renderUntimed(items) {
              <button type="button" class="btn btn-primary btn-xs" onclick="saveInlineTextEdit('${editKey}')">Lưu</button>
              <button type="button" class="btn btn-ghost btn-xs" onclick="cancelInlineTextEdit()">Hủy</button>
            </div>`
-        : `<div class="tl-title-editable" ondblclick="openInlineTextEdit('${editKey}', event)"><span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>`;
+        : `<div class="tl-title-editable" ondblclick="openInlineTextEdit('${editKey}', event)">${isElearningBlock(i) ? '<span class="badge-elearning">E-learning</span> ' : ""}<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>`;
       return `
       <div class="editor-row ${urg.cls} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
@@ -5662,14 +5788,71 @@ function applyPreferencesToUI(prefs) {
   }
 }
 
-function applyUiZoom(pct, { persist = false, showBadge = false } = {}) {
+function _clampCameraTranslation(scale, tx, ty) {
+  const vp = document.getElementById("camera-viewport");
+  const stage = document.getElementById("camera-stage");
+  if (!vp || !stage || scale <= 1) return { tx: 0, ty: 0 };
+  const vw = vp.clientWidth || window.innerWidth;
+  const vh = vp.clientHeight || window.innerHeight;
+  const sw = (stage.scrollWidth || vw) * scale;
+  const sh = (stage.scrollHeight || vh) * scale;
+  const minTx = Math.min(0, vw - sw);
+  const minTy = Math.min(0, vh - sh);
+  return {
+    tx: Math.max(minTx, Math.min(0, tx)),
+    ty: Math.max(minTy, Math.min(0, ty)),
+  };
+}
+
+function applyCameraTransform() {
+  const vp = document.getElementById("camera-viewport");
+  const stage = document.getElementById("camera-stage");
+  if (!stage) return;
+  const cam = state.cameraZoom || { scale: 1, tx: 0, ty: 0 };
+  if (Math.abs(cam.scale - 1) < 0.001) {
+    stage.style.transform = "none";
+    vp?.classList.remove("is-zoomed");
+  } else {
+    const clamped = _clampCameraTranslation(cam.scale, cam.tx, cam.ty);
+    cam.tx = clamped.tx;
+    cam.ty = clamped.ty;
+    stage.style.transform = `translate3d(${cam.tx.toFixed(1)}px, ${cam.ty.toFixed(1)}px, 0) scale(${cam.scale.toFixed(3)})`;
+    vp?.classList.add("is-zoomed");
+  }
+}
+
+function applyUiZoom(pct, { persist = false, showBadge = false, clientX = null, clientY = null } = {}) {
   const clamped = Math.max(75, Math.min(150, Math.round((Number(pct) || 100) / 5) * 5));
+  const oldScale = state.cameraZoom?.scale || 1;
+  const newScale = clamped / 100;
   state.uiZoomPct = clamped;
-  document.documentElement.style.zoom = (clamped / 100).toFixed(2);
+
+  const vp = document.getElementById("camera-viewport");
+  const stage = document.getElementById("camera-stage");
+  document.documentElement.style.zoom = "";
+
+  if (vp && stage) {
+    if (clamped === 100) {
+      state.cameraZoom = { scale: 1, tx: 0, ty: 0 };
+    } else {
+      const rect = vp.getBoundingClientRect();
+      const mx = Number.isFinite(clientX) ? (clientX - rect.left) : rect.width / 2;
+      const my = Number.isFinite(clientY) ? (clientY - rect.top) : rect.height / 2;
+      const curTx = state.cameraZoom?.tx || 0;
+      const curTy = state.cameraZoom?.ty || 0;
+      const ratio = newScale / Math.max(0.1, oldScale);
+      const nextTx = mx - (mx - curTx) * ratio;
+      const nextTy = my - (my - curTy) * ratio;
+      const cPos = _clampCameraTranslation(newScale, nextTx, nextTy);
+      state.cameraZoom = { scale: newScale, tx: cPos.tx, ty: cPos.ty };
+    }
+    applyCameraTransform();
+  }
+
   if (showBadge) {
     const badge = document.getElementById("zoom-toast-badge");
     if (badge) {
-      badge.textContent = `Thu phóng: ${clamped}%`;
+      badge.textContent = `Camera Zoom: ${clamped}%`;
       badge.classList.remove("hidden");
       if (state.zoomBadgeTimerId) clearTimeout(state.zoomBadgeTimerId);
       state.zoomBadgeTimerId = setTimeout(() => badge.classList.add("hidden"), 1500);
@@ -6001,6 +6184,9 @@ function rulerCopySelection() {
 }
 
 async function rulerDeleteSelection(fromCut = false) {
+  if (isDateLocked(state.selectedDate)) {
+    return showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+  }
   const sel = state.rulerSelection;
   if (!sel?.blockIndices?.length) return;
   const blks = sel.blockIndices.map((i) => (state.lastRulerBlocks || [])[i]).filter(Boolean);
@@ -6071,6 +6257,9 @@ async function rulerCutSelection() {
 }
 
 async function rulerPasteAtSelection() {
+  if (isDateLocked(state.selectedDate)) {
+    return showBanner("Ngày đã quá 5 ngày nên bị khóa chỉnh sửa (chỉ xem).", true);
+  }
   const clip = state.rulerClipboard;
   if (!clip?.items?.length) return showBanner("Bộ nhớ tạm trống — bấm Ctrl+C trước khi dán.", true);
   const targetDate = state.selectedDate || getLocalDateStr();
@@ -6901,12 +7090,15 @@ async function pollProactivePrompt(forceStatus = false) {
     const url = `/api/proactive/poll?client_idle_seconds=${idleSec}${forceStatus ? "&force_status=true" : ""}`;
     const res = await api(url);
     state.proactiveCadence = res.cadence || state.proactiveCadence;
-    if (res.should_prompt && res.prompt) {
+    const nextIso = res.next_prompt_at || res.next_inapp_prompt_at || res.cadence?.next_prompt_at;
+    const nextMs = nextIso ? Date.parse(nextIso) : NaN;
+    const workLocked = !forceStatus && res.cadence?.last_category === "work" && Number.isFinite(nextMs) && Date.now() < nextMs;
+    if (!workLocked && res.should_prompt && res.prompt) {
       state.proactivePrompt = res.prompt;
       if (forceStatus) state.proactiveCollapsed = false;
     } else {
       state.proactivePrompt = null;
-      if (res.cadence?.next_prompt_hhmm && res.cadence?.last_category && !state.proactiveStatusNote) {
+      if (res.cadence?.next_prompt_hhmm && res.cadence?.last_category) {
         state.proactiveStatusNote = `Đã ghi nhận ${timeGroupLabel(res.cadence.last_category)} • Hỏi lại lúc ${res.cadence.next_prompt_hhmm}`;
       }
     }
@@ -6986,13 +7178,81 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener(
     "wheel",
     (e) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 5 : -5;
-      applyUiZoom((state.uiZoomPct || 100) + delta, { persist: true, showBadge: true });
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 5 : -5;
+        applyUiZoom((state.uiZoomPct || 100) + delta, {
+          persist: true,
+          showBadge: true,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+        return;
+      }
+      // Smooth camera panning when zoomed > 100% and wheel isn't inside an independently scrollable list
+      const cam = state.cameraZoom;
+      if (cam && cam.scale > 1) {
+        const innerScroll = e.target.closest?.(".ruler-scroll-wrap, .analytics-history-list, .zigzag-roadmap-container, .capture-results-list, .knowledge-review-output, .modal-card");
+        if (!innerScroll) {
+          e.preventDefault();
+          const cPos = _clampCameraTranslation(cam.scale, cam.tx - (e.deltaX || 0), cam.ty - (e.deltaY || 0));
+          cam.tx = cPos.tx;
+          cam.ty = cPos.ty;
+          applyCameraTransform();
+        }
+      }
     },
     { passive: false }
   );
+
+  // Middle-mouse drag or Space+drag panning inside zoomed Camera Viewport
+  (() => {
+    const vp = document.getElementById("camera-viewport");
+    if (!vp) return;
+    let panActive = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panInitTx = 0;
+    let panInitTy = 0;
+    vp.addEventListener("pointerdown", (e) => {
+      const isMid = e.button === 1;
+      const isSpaceDrag = e.button === 0 && state.spacePanning;
+      if ((isMid || isSpaceDrag) && (state.cameraZoom?.scale || 1) > 1) {
+        e.preventDefault();
+        panActive = true;
+        panStartX = e.clientX;
+        panStartY = e.clientY;
+        panInitTx = state.cameraZoom.tx || 0;
+        panInitTy = state.cameraZoom.ty || 0;
+        vp.classList.add("is-panning");
+      }
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!panActive) return;
+      const cPos = _clampCameraTranslation(
+        state.cameraZoom.scale,
+        panInitTx + (e.clientX - panStartX),
+        panInitTy + (e.clientY - panStartY)
+      );
+      state.cameraZoom.tx = cPos.tx;
+      state.cameraZoom.ty = cPos.ty;
+      applyCameraTransform();
+    });
+    window.addEventListener("pointerup", () => {
+      if (panActive) {
+        panActive = false;
+        vp.classList.remove("is-panning");
+      }
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "")) {
+        state.spacePanning = true;
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Space") state.spacePanning = false;
+    });
+  })();
 
   document.addEventListener("keydown", async (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {

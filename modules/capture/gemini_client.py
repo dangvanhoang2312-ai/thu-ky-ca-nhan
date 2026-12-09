@@ -277,6 +277,9 @@ Yêu cầu người dùng: {prompt_line}
 {text_section}
 Hãy đọc kỹ ảnh đính kèm (nếu có) và nội dung trên, phân loại chính xác vào 1 trong 4 giá trị `category`:
 1. "schedule": Ảnh/văn bản chứa Lịch học, Lịch thi, Thời khóa biểu, Họp, Deadline, Hạn nộp. Hãy bóc tách đầy đủ từng mục vào `events`.
+   - QUAN TRỌNG phân biệt phòng học:
+     * Nếu phòng học là mã phòng số/tòa nhà thực tế (vd `B101`, `A302`, `C204`, `Phòng 405`): đặt `"is_elearning": false`, giữ nguyên `start_time`, `end_time`, `location` (tên phòng) và `item_type: "fixed_class"` (hoặc `"exam"` nếu là lịch thi).
+     * Nếu phòng học ghi `E-learning` (hoặc học trực tuyến tự làm bài trên hệ thống): đặt `"is_elearning": true`, `"location": "E-learning"`, `"item_type": "elearning"`, `"start_time": null`, `"end_time": null` (giờ làm bài linh hoạt, không ghim cố định lên trục 24h).
 2. "exercise": Ảnh/văn bản chứa Bài tập, Câu hỏi, Đề thi, Code, Toán. Hãy đưa ra gợi ý hoặc lời giải ngắn gọn, rõ ràng trong `solution_hints`.
 3. "note": Tài liệu, thông báo chung, kiến thức cần nhớ. Hãy tóm tắt ý chính ngắn gọn vào `suggested_title`, `key_points`, `summary`.
 4. "unclear": Ảnh quá mờ, thiếu dữ kiện, hoặc chưa rõ ý định người dùng. Hãy đặt câu hỏi làm rõ trong `clarifying_questions`.
@@ -292,9 +295,10 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
       "target_date": "YYYY-MM-DD",
       "start_time": "HH:MM hoặc null",
       "end_time": "HH:MM hoặc null",
-      "item_type": "fixed_class" | "exam" | "deadline",
+      "item_type": "fixed_class" | "elearning" | "exam" | "deadline",
       "priority": 1..5,
-      "location": "Phòng/địa điểm hoặc chuỗi rỗng"
+      "location": "Phòng/địa điểm hoặc chuỗi rỗng",
+      "is_elearning": false
     }}
   ],
   "question_preview": "Tóm tắt đề bài (nếu là exercise)",
@@ -387,9 +391,20 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
             end_time = ev.get("end_time")
             if end_time and not re.match(r"^\d{2}:\d{2}$", str(end_time)):
                 end_time = None
-            item_type = ev.get("item_type", "fixed_class")
-            if item_type not in ("fixed_class", "exam", "deadline", "task"):
+            item_type = str(ev.get("item_type", "fixed_class") or "fixed_class").strip()
+            if item_type not in ("fixed_class", "elearning", "exam", "deadline", "task"):
                 item_type = "fixed_class"
+            loc_str = str(ev.get("location", "") or "").strip()
+            is_el = bool(
+                ev.get("is_elearning")
+                or item_type == "elearning"
+                or re.search(r"\be[\s\-]?learning\b", f"{loc_str} {title}", re.I)
+            )
+            if is_el:
+                item_type = "elearning"
+                loc_str = "E-learning"
+                start_time = None
+                end_time = None
             fp = make_fingerprint(title, target_date, start_time)
             normalized_events.append(
                 {
@@ -399,7 +414,8 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
                     "end_time": end_time,
                     "item_type": item_type,
                     "priority": max(1, min(5, int(ev.get("priority", 4)))),
-                    "location": str(ev.get("location", "") or ""),
+                    "location": loc_str,
+                    "is_elearning": is_el,
                     "fingerprint": fp,
                     "already_exists": fp in existing_fps,
                 }

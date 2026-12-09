@@ -1,14 +1,42 @@
-"""Windows Toast Notification sender (winotify primary + PowerShell WinRT interactive 3-button fallback)."""
+"""Windows Toast Notification sender (WinRT ToastGeneric XML via EncodedCommand + HKCU AUMID registration)."""
 
 from __future__ import annotations
 
+import base64
 import logging
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 from xml.sax.saxutils import escape as xml_escape
 
 logger = logging.getLogger(__name__)
+
+POWERSHELL_FALLBACK_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def ensure_windows_aumid_registered(
+    app_id: str,
+    display_name: str = "Thư ký của Hoàng",
+    icon_path: str | Path | None = None,
+) -> bool:
+    """Register HKCU AppUserModelId so Windows 10/11 displays Toasts even under pythonw.exe."""
+    if sys.platform != "win32" or not app_id:
+        return False
+    try:
+        import winreg
+
+        key_path = rf"Software\Classes\AppUserModelId\{app_id}"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, display_name)
+            winreg.SetValueEx(key, "ShowInSettings", 0, winreg.REG_DWORD, 1)
+            if icon_path and Path(icon_path).exists():
+                winreg.SetValueEx(key, "IconUri", 0, winreg.REG_SZ, str(Path(icon_path).resolve()))
+        return True
+    except Exception as exc:
+        logger.debug("HKCU AUMID registration failed: %s", exc)
+        return False
 
 
 def build_proactive_toast_payload(
@@ -45,73 +73,147 @@ def build_proactive_toast_payload(
     }
 
 
+def _build_toast_xml(
+    title: str,
+    message: str,
+    on_click_url: str | None = None,
+    actions: list[dict[str, str]] | None = None,
+    icon_path: str | Path | None = None,
+) -> str:
+    """Build strictly XML-escaped Windows ToastGeneric payload (supports 3 buttons + app icon)."""
+    t_xml = xml_escape((title or "Thư ký của Hoàng")[:120])
+    m_xml = xml_escape((message or "")[:240])
+    launch_attr = ""
+    if on_click_url:
+        launch_attr = f' activationType="protocol" launch="{xml_escape(on_click_url)}"'
+
+    logo_xml = ""
+    if icon_path:
+        p = Path(icon_path)
+        if p.exists():
+            uri = xml_escape(p.resolve().as_uri())
+            logo_xml = f'<image placement="appLogoOverride" src="{uri}" />'
+
+    actions_xml = ""
+    if actions:
+        act_tags: list[str] = []
+        for act in actions[:3]:
+            lbl = xml_escape(str(act.get("label") or "").strip()[:48])
+            url = xml_escape(str(act.get("callback_url") or act.get("launch") or "").strip())
+            if lbl and url:
+                act_tags.append(f'<action content="{lbl}" arguments="{url}" activationType="protocol" />')
+        if act_tags:
+            actions_xml = f"<actions>{''.join(act_tags)}</actions>"
+    elif on_click_url:
+        actions_xml = (
+            f'<actions><action content="Mở Dashboard" '
+            f'arguments="{xml_escape(on_click_url)}" activationType="protocol" /></actions>'
+        )
+
+    return (
+        f'<toast{launch_attr} duration="short">'
+        f'<visual><binding template="ToastGeneric">'
+        f"{logo_xml}<text>{t_xml}</text><text>{m_xml}</text>"
+        f"</binding></visual>"
+        f"{actions_xml}"
+        f"</toast>"
+    )
+
+
+def _dispatch_winrt_ps_toast(toast_xml: str, app_id: str) -> tuple[bool, str]:
+    """Invoke Windows Runtime ToastNotificationManager via PowerShell -EncodedCommand (0 CMD windows)."""
+    xml_b64 = base64.b64encode(toast_xml.encode("utf-8")).decode("ascii")
+    safe_app_id = app_id.replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop';\n"
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;\n"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;\n"
+        f"$xmlText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}'));\n"
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;\n"
+        "$xml.LoadXml($xmlText);\n"
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);\n"
+        f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{safe_app_id}').Show($toast);\n"
+    )
+    encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creation_flags,
+        )
+        if proc.returncode == 0:
+            return True, ""
+        err_msg = (proc.stderr or proc.stdout or f"PowerShell exit {proc.returncode}").strip()
+        return False, err_msg[:300]
+    except Exception as exc:
+        return False, str(exc)[:300]
+
+
+def send_windows_toast_detailed(
+    title: str,
+    message: str,
+    app_id: str = "hoang.local.assistant.v2",
+    on_click_url: str | None = None,
+    actions: list[dict[str, str]] | None = None,
+    icon_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Display a native Windows 10/11 Toast Notification and return diagnostic status."""
+    resolved_icon = icon_path
+    if resolved_icon is None:
+        default_icon = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png"
+        if default_icon.exists():
+            resolved_icon = default_icon
+
+    ensure_windows_aumid_registered(app_id, display_name="Thư ký của Hoàng", icon_path=resolved_icon)
+    toast_xml = _build_toast_xml(
+        title=title,
+        message=message,
+        on_click_url=on_click_url,
+        actions=actions,
+        icon_path=resolved_icon,
+    )
+
+    ok, err = _dispatch_winrt_ps_toast(toast_xml, app_id)
+    if ok:
+        return {"ok": True, "method": "winrt_encoded_ps", "app_id": app_id, "error": ""}
+
+    # Fallback to Windows's built-in registered PowerShell AUMID if custom AUMID is blocked
+    if app_id != POWERSHELL_FALLBACK_APP_ID:
+        ok2, err2 = _dispatch_winrt_ps_toast(toast_xml, POWERSHELL_FALLBACK_APP_ID)
+        if ok2:
+            return {"ok": True, "method": "winrt_ps_fallback_aumid", "app_id": POWERSHELL_FALLBACK_APP_ID, "error": ""}
+        err = f"{err} | fallback: {err2}".strip(" |")
+
+    logger.warning("Windows Toast failed: %s", err)
+    return {"ok": False, "method": "winrt_encoded_ps", "app_id": app_id, "error": err or "Không thể gửi Windows Toast."}
+
+
 def send_windows_toast(
     title: str,
     message: str,
-    app_id: str = "LocalPersonalAssistant.Windows",
+    app_id: str = "hoang.local.assistant.v2",
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
+    icon_path: str | Path | None = None,
 ) -> bool:
     """Display a native Windows 10/11 Toast Notification (with optional 3 interactive action buttons)."""
-    try:
-        from winotify import Notification, audio
-
-        toast = Notification(
-            app_id=app_id,
-            title=title[:120],
-            msg=message[:240],
-            duration="short",
-        )
-        toast.set_audio(audio.Default, loop=False)
-        if actions:
-            for act in actions[:3]:
-                lbl = str(act.get("label") or "").strip()
-                url = str(act.get("callback_url") or act.get("launch") or "").strip()
-                if lbl and url:
-                    toast.add_actions(label=lbl[:48], launch=url)
-        elif on_click_url:
-            toast.add_actions(label="Mở Dashboard", launch=on_click_url)
-        toast.show()
-        return True
-    except Exception as exc:
-        logger.debug("winotify failed (%s); trying PowerShell WinRT toast fallback.", exc)
-
-    # Fallback via Windows Runtime Toast Generic XML in PowerShell (supports up to 3 action buttons)
-    t_xml = xml_escape(title[:100])
-    m_xml = xml_escape(message[:200])
-    actions_xml = ""
-    if actions:
-        act_tags = []
-        for act in actions[:3]:
-            lbl = xml_escape(str(act.get("label") or "")[:48])
-            url = xml_escape(str(act.get("callback_url") or act.get("launch") or ""))
-            if lbl and url:
-                act_tags.append(
-                    f'<action content="{lbl}" arguments="{url}" activationType="protocol" />'
-                )
-        if act_tags:
-            actions_xml = f"<actions>{''.join(act_tags)}</actions>"
-
-    toast_xml = (
-        f'<toast><visual><binding template="ToastGeneric">'
-        f"<text>{t_xml}</text><text>{m_xml}</text>"
-        f"</binding></visual>{actions_xml}</toast>"
-    ).replace("'", "''")
-    safe_app_id = app_id.replace("'", "''")
-    ps_cmd = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
-        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;"
-        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-        f"$xml.LoadXml('{toast_xml}');"
-        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
-        f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{safe_app_id}').Show($toast);"
+    res = send_windows_toast_detailed(
+        title=title,
+        message=message,
+        app_id=app_id,
+        on_click_url=on_click_url,
+        actions=actions,
+        icon_path=icon_path,
     )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-            capture_output=True,
-            timeout=8,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return bool(res["ok"])

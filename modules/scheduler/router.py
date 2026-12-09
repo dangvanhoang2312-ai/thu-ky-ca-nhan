@@ -7,15 +7,15 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from modules.scheduler.engine import FixedConflictError, SchedulerService
+from modules.scheduler.engine import DateLockedError, FixedConflictError, SchedulerService
 
 
 class ScheduleCreatePayload(BaseModel):
-    title: str = Field(..., min_length=1, max_length=250)
+    title: str = Field(default="", max_length=250)
     target_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     start_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
-    end_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
-    duration_minutes: int = Field(default=60, ge=5, le=720)
+    end_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+    duration_minutes: int = Field(default=60, ge=5, le=1440)
     item_type: str = "task"
     priority: int = Field(default=3, ge=1, le=5)
     source: str = "manual"
@@ -33,7 +33,7 @@ class ScheduleUpdatePayload(BaseModel):
     target_date: str | None = None
     start_time: str | None = None
     end_time: str | None = None
-    duration_minutes: int | None = Field(default=None, ge=5, le=720)
+    duration_minutes: int | None = Field(default=None, ge=5, le=1440)
     priority: int | None = Field(default=None, ge=1, le=5)
     status: str | None = None
     location: str | None = None
@@ -78,6 +78,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
             allow_override = bool(data.pop("allow_routine_override", True))
             auto_resolve = bool(data.pop("auto_resolve_conflicts", True))
             return service.add_item(**data, skip_if_duplicate=False, allow_routine_override=allow_override, auto_resolve_conflicts=auto_resolve)
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
@@ -93,6 +95,8 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
             allow_override = bool(data.pop("allow_routine_override", True))
             auto_resolve = bool(data.pop("auto_resolve_conflicts", True))
             updated = service.update_item(item_id, data, allow_routine_override=allow_override, auto_resolve_conflicts=auto_resolve)
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FixedConflictError as exc:
             raise HTTPException(
                 status_code=409,
@@ -106,19 +110,28 @@ def create_scheduler_router(service: SchedulerService) -> APIRouter:
 
     @router.post("/routine-override")
     def upsert_routine_override(payload: RoutineOverridePayload) -> dict[str, Any]:
-        return service.save_routine_override(**payload.model_dump())
+        try:
+            return service.save_routine_override(**payload.model_dump())
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.delete("/routine-override")
     def remove_routine_override(
         override_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
         routine_key: str = Query(..., min_length=1, max_length=64),
     ) -> dict[str, Any]:
-        return {"ok": service.delete_routine_override(override_date=override_date, routine_key=routine_key)}
+        try:
+            return {"ok": service.delete_routine_override(override_date=override_date, routine_key=routine_key)}
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.delete("/items/{item_id}")
     def delete_item(item_id: int) -> dict[str, Any]:
-        if not service.delete_item(item_id):
-            raise HTTPException(status_code=404, detail="Không tìm thấy mục lịch trình.")
-        return {"ok": True}
+        try:
+            if not service.delete_item(item_id):
+                raise HTTPException(status_code=404, detail="Không tìm thấy mục lịch trình.")
+            return {"ok": True}
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     return router

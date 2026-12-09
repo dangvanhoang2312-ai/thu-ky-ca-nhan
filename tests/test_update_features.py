@@ -283,3 +283,320 @@ def test_windows_startup_shortcut_and_shutdown_sleep_daytime_gaps(isolated_app, 
     assert "actualBarsHtml" not in app_js
     assert "Mở Thư ký" in tray_py and "Thoát hẳn" in tray_py
     assert "--start-minimized" in main_py
+
+
+def test_flow_20m_lock_unified_next_prompt_at(isolated_app) -> None:
+    _client, ctx, _tmp = isolated_app
+    proactive = ctx.get_service("proactive")
+    scheduler = ctx.get_service("scheduler")
+
+    now_0 = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    today_iso = now_0.strftime("%Y-%m-%d")
+
+    # Add an expired task to make sure even due tasks do NOT interrupt active 20p work Flow
+    scheduler.add_item(
+        title="Task đã qua giờ",
+        target_date=today_iso,
+        start_time="08:00",
+        end_time="08:30",
+        duration_minutes=30,
+        item_type="task",
+    )
+
+    resp = proactive.respond_status_checkin(category="work", channel="in_app", now_dt=now_0)
+    assert resp["ok"] is True
+    expected_next = (now_0 + timedelta(minutes=20)).isoformat(timespec="seconds")
+    assert resp["next_prompt_at"] == expected_next
+    assert resp["next_inapp_prompt_at"] == expected_next
+    assert resp["next_toast_prompt_at"] == expected_next
+
+    # Before 20m (e.g. +15m): both in-app poll AND Windows Toast must strictly suppress prompts
+    t_15 = now_0 + timedelta(minutes=15)
+    p15 = proactive.poll_next_prompt(now_dt=t_15, idle_seconds=0)
+    assert p15["should_prompt"] is False
+    assert p15["prompt"] is None
+    assert p15["next_prompt_at"] == expected_next
+
+    toast_15 = proactive.dispatch_windows_toast_checkin(now_dt=t_15, idle_seconds=0)
+    assert toast_15["sent"] is False
+    assert toast_15["reason"] == "cooldown_active"
+
+    # At/after +21m: prompt & toast resume normally
+    t_21 = now_0 + timedelta(minutes=21)
+    p21 = proactive.poll_next_prompt(now_dt=t_21, idle_seconds=0)
+    assert p21["should_prompt"] is True
+    assert p21["prompt"] is not None
+
+    toast_21 = proactive.dispatch_windows_toast_checkin(now_dt=t_21, idle_seconds=0)
+    assert toast_21["sent"] is True
+
+
+def test_windows_toast_xml_escaping_and_encoded_command(monkeypatch, isolated_app) -> None:
+    import base64
+    from modules.notifier import toast as toast_mod
+
+    client, _ctx, _tmp = isolated_app
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(toast_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(toast_mod, "ensure_windows_aumid_registered", lambda *a, **kw: True)
+
+    payload = toast_mod.build_proactive_toast_payload(
+        base_url="http://127.0.0.1:8765",
+        title="Test & Kiểm tra <Toast>",
+        message="Nội dung tiếng Việt 100%",
+        token="tok123",
+        ping_id=9,
+    )
+    res = toast_mod.send_windows_toast_detailed(
+        title=payload["title"],
+        message=payload["message"],
+        app_id="hoang.local.assistant.v2",
+        actions=payload["buttons"],
+    )
+    assert res["ok"] is True
+    assert captured_cmds, "subprocess.run should be invoked"
+    cmd = captured_cmds[0]
+    assert "-EncodedCommand" in cmd
+    b64_arg = cmd[cmd.index("-EncodedCommand") + 1]
+    decoded_ps = base64.b64decode(b64_arg).decode("utf-16le")
+    assert "ToastNotificationManager" in decoded_ps
+    # Verify XML payload inside base64 escapes '&' properly
+    xml_marker = "FromBase64String('"
+    start_i = decoded_ps.index(xml_marker) + len(xml_marker)
+    end_i = decoded_ps.index("')", start_i)
+    decoded_xml = base64.b64decode(decoded_ps[start_i:end_i]).decode("utf-8")
+    assert "&amp;" in decoded_xml
+    assert "Học tập &amp; Làm việc" in decoded_xml
+
+    # Also verify /api/notifier/test-toast returns diagnostic fields cleanly
+    api_res = client.post("/api/notifier/test-toast")
+    assert api_res.status_code == 200
+    body = api_res.json()
+    assert body["ok"] is True
+    assert len(body["buttons"]) == 3
+
+
+def test_overnight_sleep_d_minus_1_to_d_and_nap_threshold(isolated_app) -> None:
+    _client, ctx, _tmp = isolated_app
+    proactive = ctx.get_service("proactive")
+    journal = ctx.get_service("journal")
+
+    today_d = date.today()
+    yest_d = today_d - timedelta(days=1)
+    yest_str = yest_d.isoformat()
+    today_str = today_d.isoformat()
+
+    # Case 1: D-1 23:00-24:00 (1h) + D 00:00-06:30 (6.5h) + D 23:30-24:00 (0.5h) => D overnight = 7.5h
+    proactive.create_actual_log(yest_str, "23:00", "24:00", "sleep", note="Ngủ đêm hôm qua")
+    proactive.create_actual_log(today_str, "00:00", "06:30", "sleep", note="Ngủ sáng nay")
+    proactive.create_actual_log(today_str, "23:30", "24:00", "sleep", note="Ngủ khuya nay")
+
+    an = journal.compute_daily_time_analytics(target_date=today_str)
+    assert an["overnight_sleep_hours"] == 7.5
+    assert an["overnight_sleep_breakdown"]["prev_night_tail_minutes"] == 60
+    assert an["overnight_sleep_breakdown"]["day_sleep_minutes"] == 390
+    assert an["overnight_sleep_breakdown"]["excluded_late_tail_minutes"] == 30
+
+    hist = journal.list_analytics_history(limit=7)
+    today_hist = next(r for r in hist if r["date"] == today_str)
+    assert today_hist["sleep_hours"] == 7.5
+
+    # Case 2: D-1 22:00-24:00 (2h) + D 00:00-04:00 (4h) = 6.0h (> 5h) => NO nap suggestion!
+    with ctx.db.session() as conn:
+        conn.execute("DELETE FROM actual_time_logs")
+    proactive.create_actual_log(yest_str, "22:00", "24:00", "sleep")
+    proactive.create_actual_log(today_str, "00:00", "04:00", "sleep")
+    nap_6h = proactive.check_nap_recovery_suggestion(
+        now_dt=datetime(today_d.year, today_d.month, today_d.day, 9, 0)
+    )
+    assert nap_6h is None
+
+    # Case 3: D-1 23:00-24:00 (1h) + D 00:00-03:30 (3.5h) = 4.5h (<= 5h) => triggers nap suggestion!
+    with ctx.db.session() as conn:
+        conn.execute("DELETE FROM actual_time_logs")
+    proactive.create_actual_log(yest_str, "23:00", "24:00", "sleep")
+    proactive.create_actual_log(today_str, "00:00", "03:30", "sleep")
+    nap_45h = proactive.check_nap_recovery_suggestion(
+        now_dt=datetime(today_d.year, today_d.month, today_d.day, 9, 0)
+    )
+    assert nap_45h is not None
+    assert nap_45h["last_night_sleep_hours"] == 4.5
+
+
+def test_auto_merge_adjacent_ruler_blocks_and_empty_title_defaults(isolated_app) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_iso = date.today().isoformat()
+
+    # Empty titles auto-assign clean 3-group names
+    r_work = client.post(
+        "/api/scheduler/items",
+        json={"title": "   ", "target_date": today_iso, "start_time": "09:00", "end_time": "09:30", "time_category": "work"},
+    )
+    assert r_work.status_code == 200
+    assert r_work.json()["title"] == "Học tập & Làm việc"
+
+    r_sleep = client.post(
+        "/api/scheduler/items",
+        json={"title": "", "target_date": today_iso, "start_time": "12:00", "end_time": "12:30", "time_category": "sleep"},
+    )
+    assert r_sleep.status_code == 200
+    assert r_sleep.json()["title"] == "Cố định / Ngủ"
+
+    r_free = client.post(
+        "/api/scheduler/items",
+        json={"title": "", "target_date": today_iso, "start_time": "17:00", "end_time": "17:30", "time_category": "free"},
+    )
+    assert r_free.status_code == 200
+    assert r_free.json()["title"] == "Sinh hoạt & Rảnh"
+
+    # Two adjacent small "work" blocks 09:30-09:45 and 09:45-10:00 merge into the 09:00-10:00 block
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Đọc tài liệu", "target_date": today_iso, "start_time": "09:30", "end_time": "09:45", "time_category": "work"},
+    )
+    client.post(
+        "/api/scheduler/items",
+        json={"title": "Viết ghi chú", "target_date": today_iso, "start_time": "09:45", "end_time": "10:00", "time_category": "work"},
+    )
+
+    an = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
+    work_morning = [b for b in an["ruler_blocks"] if b["category"] == "work" and b["start_min"] == 540]
+    assert len(work_morning) == 1
+    assert work_morning[0]["end_min"] == 600
+    assert work_morning[0]["start_time"] == "09:00"
+    assert work_morning[0]["end_time"] == "10:00"
+    assert work_morning[0]["merged_count"] >= 3
+
+
+def test_five_day_edit_lock_backend_and_readonly_history(isolated_app) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_d = date.today()
+    day_5 = (today_d - timedelta(days=5)).isoformat()
+    day_6 = (today_d - timedelta(days=6)).isoformat()
+
+    # Day -5 is STILL editable (within 5 days)
+    ok_res = client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc ngày -5", "target_date": day_5, "start_time": "10:00", "end_time": "11:00"},
+    )
+    assert ok_res.status_code == 200
+    tl_5 = client.get(f"/api/scheduler/timeline?target_date={day_5}").json()
+    assert tl_5["is_locked"] is False
+
+    # Day -6 is LOCKED (> 5 days) -> HTTP 403 across scheduler, routine override, actual & journal
+    locked_sched = client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc ngày -6", "target_date": day_6, "start_time": "10:00", "end_time": "11:00"},
+    )
+    assert locked_sched.status_code == 403
+
+    locked_ov = client.post(
+        "/api/scheduler/routine-override",
+        json={"override_date": day_6, "routine_key": "sleep-default", "title": "Ngủ", "start_time": "00:00", "end_time": "07:00"},
+    )
+    assert locked_ov.status_code == 403
+
+    locked_act = client.post(
+        "/api/proactive/actual",
+        json={"log_date": day_6, "start_time": "09:00", "end_time": "10:00", "category": "work"},
+    )
+    assert locked_act.status_code == 403
+
+    locked_slp = client.post(
+        "/api/journal/sleep-hours",
+        json={"sleep_hours": 7.0, "target_date": day_6},
+    )
+    assert locked_slp.status_code == 403
+
+    tl_6 = client.get(f"/api/scheduler/timeline?target_date={day_6}").json()
+    assert tl_6["is_locked"] is True
+
+
+def test_elearning_vs_physical_room_capture_ruler_and_commute(isolated_app) -> None:
+    client, ctx, _tmp = isolated_app
+    capture_svc = ctx.get_service("capture")
+    proactive = ctx.get_service("proactive")
+    tomorrow_iso = (date.today() + timedelta(days=1)).isoformat()
+
+    raw_schedule = (
+        f"Lịch học {tomorrow_iso} 07:00 - 09:00 Giải tích 2 Phòng B101\n"
+        f"Lịch học {tomorrow_iso} 06:30 - 08:00 Tiếng Anh chuyên ngành Phòng E-learning"
+    )
+    cap = capture_svc.process_input(
+        input_type="text",
+        raw_text=raw_schedule,
+        user_prompt="Trích xuất lịch học",
+    )
+    analysis = cap["analysis"]
+    assert analysis["category"] == "schedule"
+    events = analysis["events"]
+    assert len(events) == 2
+
+    ev_b101 = next(e for e in events if "Giải tích" in e["title"])
+    ev_el = next(e for e in events if "Tiếng Anh" in e["title"])
+    assert ev_b101["is_elearning"] is False
+    assert ev_b101["location"] == "B101"
+    assert ev_b101["start_time"] == "07:00"
+    assert ev_el["is_elearning"] is True
+    assert ev_el["location"] == "E-learning"
+    assert ev_el["start_time"] is None
+
+    # Save schedule -> B101 appears on 24h ruler & adds 25p commute; E-learning ONLY in untimed/roadmap & 0 commute
+    conf = capture_svc.confirm_capture(cap["id"], action="save_schedule")
+    assert conf["saved_count"] == 2
+
+    tl = client.get(f"/api/scheduler/timeline?target_date={tomorrow_iso}").json()
+    assert any("Giải tích" in b["title"] for b in tl["timeline"])
+    assert not any("Tiếng Anh" in b["title"] for b in tl["timeline"])
+    el_untimed = next(u for u in tl["untimed_tasks"] if "Tiếng Anh" in u["title"])
+    assert el_untimed["is_elearning"] is True
+
+    an = client.get(f"/api/journal/time-analytics?target_date={tomorrow_iso}").json()
+    assert any("Giải tích" in b["title"] for b in an["ruler_blocks"])
+    assert not any("Tiếng Anh" in b["title"] for b in an["ruler_blocks"])
+
+    # Wake anchor picks 07:00 B101 (-15p prep -25p commute = 06:20), completely ignoring 06:30 E-learning!
+    now_eve = datetime.combine(date.today(), datetime.min.time()) + timedelta(hours=22)
+    wa = proactive.compute_tomorrow_wake_anchor(now_dt=now_eve)
+    assert "Giải tích" in (wa.get("earliest_event_title") or "")
+    assert wa["needs_commute"] is True
+    assert wa["wake_anchor_time"] == "06:20"
+
+
+def test_manual_text_context_parser_and_lexicon(isolated_app) -> None:
+    client, ctx, _tmp = isolated_app
+    voice_svc = ctx.get_service("voice")
+    voice_svc.learn_lexicon_entry("đồ an", "đồ án", category="work")
+
+    text = "Hôm nay sáng 8 rưỡi ôn Giải tích rồi chiều 2h đến 4h code đồ an, tối 19h tập gym"
+    intent = client.post("/api/voice/classify-intent", json={"transcript": text, "has_image": False}).json()
+    assert intent["intent"] == "schedule" and intent["confident"] is True
+
+    plan = client.post("/api/voice/plan", json={"transcript": text}).json()
+    assert plan["target_date"] == date.today().isoformat()
+    assert plan["detected_date_label"] == "Hôm nay"
+    items = plan["proposed_items"]
+    assert len(items) == 3
+
+    by_title = {it["title"]: it for it in items}
+    math_it = next(v for k, v in by_title.items() if "Giải tích" in k)
+    proj_it = next(v for k, v in by_title.items() if "đồ án" in k.lower())
+    gym_it = next(v for k, v in by_title.items() if "gym" in k.lower())
+
+    assert math_it["start_time"] == "08:30"
+    assert math_it["time_category"] == "work"
+    assert proj_it["start_time"] == "14:00"
+    assert proj_it["end_time"] == "16:00"
+    assert proj_it["time_category"] == "work"
+    assert gym_it["start_time"] == "19:00"
+    assert gym_it["time_category"] == "free"

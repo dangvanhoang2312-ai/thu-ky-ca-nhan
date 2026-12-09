@@ -2115,7 +2115,7 @@ def test_v212_full_customization_smart_conflict_15m_ruler_and_ram_voice_markdown
     client.post("/api/preferences/reset")
     an_15 = client.get(f"/api/journal/time-analytics?target_date={today_iso}").json()
     assert an_15["ruler_step_minutes"] == 5
-    assert any(rb["title"] == "Check mail 15p" and rb["start_time"] == "14:45" and rb["end_time"] == "15:00" for rb in an_15["ruler_blocks"])
+    assert any("Check mail 15p" in rb["title"] and rb["start_time"] == "14:00" and rb["end_time"] == "15:00" for rb in an_15["ruler_blocks"])
 
     # 3. RAM-only Voice Normalization & Compact Markdown SQLite Storage
     norm = normalize_vietnamese_voice_text("ừm... thư ký của Ho cần cần nộp đét lai cho gêm ni")
@@ -2648,11 +2648,12 @@ def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(c
         hb_bg = proactive.heartbeat(now_dt=t_poll, idle_seconds=0)
         assert hb_bg["pending_gap"] is None
 
-    # 2. Bug 2 Regression: Clicking "Học tập & Làm việc" with base=10 sets next_inapp_prompt_at = +20m (next_toast = +40m) and blocks prompts until then!
+    # 2. Bug 2 Regression: Clicking "Học tập & Làm việc" with base=10 sets unified next_prompt_at = +20m for both in-app & Toast and blocks prompts until then!
     t_work = _dt(today_d.year, today_d.month, today_d.day, 12, 30)
     res_w = proactive.respond_status_checkin("work", now_dt=t_work)
+    assert res_w["next_prompt_at"] == f"{today_iso}T12:50:00"
     assert res_w["next_inapp_prompt_at"] == f"{today_iso}T12:50:00"
-    assert res_w["next_toast_prompt_at"] == f"{today_iso}T13:10:00"
+    assert res_w["next_toast_prompt_at"] == f"{today_iso}T12:50:00"
     assert "Hỏi lại lúc 12:50" in res_w["status_message"]
 
     for m_off in (1, 10, 19):
@@ -2663,9 +2664,9 @@ def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(c
         assert p_before["should_prompt"] is False
         assert p_before["prompt"] is None
 
-    # Toast cooldown also blocks dispatch before +40m
+    # Toast cooldown also blocks dispatch before unified next_prompt_at (+20m)
     toast_early = proactive.dispatch_windows_toast_checkin(
-        now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 55),
+        now_dt=_dt(today_d.year, today_d.month, today_d.day, 12, 45),
         idle_seconds=0,
     )
     assert toast_early["sent"] is False and toast_early["reason"] == "cooldown_active"

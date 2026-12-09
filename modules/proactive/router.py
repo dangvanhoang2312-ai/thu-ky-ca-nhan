@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from modules.proactive.service import ProactiveService
+from modules.scheduler.engine import DateLockedError
 
 
 class HeartbeatPayload(BaseModel):
@@ -227,6 +228,8 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
                 category=payload.category,
                 note=payload.note,
             )
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -240,6 +243,8 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
                 category=payload.category,
                 note=payload.note,
             )
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -247,6 +252,8 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
     def remove_actual(log_id: int) -> dict[str, Any]:
         try:
             return service.delete_actual_log(log_id)
+        except DateLockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

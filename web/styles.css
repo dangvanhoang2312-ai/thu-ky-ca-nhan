@@ -81,6 +81,31 @@ html, body {
   gap: 6px;
 }
 
+.camera-viewport {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+}
+.camera-stage {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  transform-origin: 0 0;
+  will-change: transform;
+  scrollbar-width: none;
+}
+.camera-stage::-webkit-scrollbar { display: none; }
+.camera-viewport.is-zoomed .camera-stage {
+  overflow: visible;
+}
+.camera-viewport.is-panning {
+  cursor: grabbing;
+}
+
 .app-shell {
   max-width: 1280px;
   margin: 0 auto;
@@ -1303,7 +1328,7 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
   display: flex;
   align-items: center;
   padding: 0 5px;
-  overflow: hidden;
+  overflow: visible;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .ruler-block-hit.cat-sleep {
@@ -1386,22 +1411,72 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
 }
 .ruler-resize-handle {
   position: absolute;
-  left: -1px;
-  right: -1px;
-  height: 5px;
+  left: 0;
+  right: 0;
+  height: 10px;
+  background: transparent;
   cursor: ns-resize;
   touch-action: none;
-  z-index: 6;
+  z-index: 8;
   border-radius: 2px;
-  transition: background 0.12s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.ruler-block-hit.is-short .ruler-resize-handle {
+.ruler-resize-handle::after {
+  content: "";
+  width: 28px;
+  height: 2px;
+  border-radius: 99px;
+  background: rgba(56, 189, 248, 0.92);
+  opacity: 0;
+  transition: opacity 0.12s ease, height 0.12s ease;
+  pointer-events: none;
+}
+.ruler-block-hit:hover .ruler-resize-handle::after {
+  opacity: 0.72;
+}
+.ruler-resize-handle:hover::after {
+  opacity: 1;
   height: 3px;
 }
-.ruler-resize-handle.top { top: -1px; }
-.ruler-resize-handle.bottom { bottom: -1px; }
-.ruler-resize-handle:hover {
-  background: rgba(56, 189, 248, 0.9);
+.ruler-block-hit.is-short .ruler-resize-handle {
+  height: 8px;
+}
+.ruler-resize-handle.top { top: -5px; }
+.ruler-resize-handle.bottom { bottom: -5px; }
+.ruler-block-hit.is-short .ruler-resize-handle.top { top: -4px; }
+.ruler-block-hit.is-short .ruler-resize-handle.bottom { bottom: -4px; }
+.ruler-block-hit.is-locked-blk {
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+.day-ruler-track.is-date-locked {
+  cursor: not-allowed;
+}
+.date-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: #fcd34d;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-elearning {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  color: #ddd6fe;
+  font-size: 0.68rem;
+  font-weight: 600;
 }
 .conflict-modal-card {
   width: min(460px, 92vw);
