@@ -12,6 +12,7 @@ from typing import Any
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext
+from core.preferences import get_user_addressing
 from modules.capture.ocr_engine import (
     extract_text_from_html,
     extract_text_from_image,
@@ -443,6 +444,8 @@ class CaptureService:
 
         if self.gemini_analyzer is not None and self.gemini_analyzer.config_store.is_active():
             try:
+                prefs_mgr = self.ctx.get_service("preferences")
+                user_addr = get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})["full_address"]
                 analysis = self.gemini_analyzer.analyze(
                     raw_text=extracted,
                     user_prompt=user_prompt,
@@ -451,6 +454,7 @@ class CaptureService:
                     table_rows=table_rows,
                     file_path=primary_path,
                     file_paths=all_paths,
+                    user_address=user_addr,
                 )
                 if not extracted and analysis.get("extracted_text"):
                     extracted = str(analysis["extracted_text"])

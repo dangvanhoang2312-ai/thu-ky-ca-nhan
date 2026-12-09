@@ -53,6 +53,7 @@ class WebSearchClient:
         image_path: Path | None = None,
         force_mode: str | None = None,
         image_paths: list[Path] | None = None,
+        user_address: str = "",
     ) -> dict[str, Any]:
         """Query Google Search (via Gemini Grounding if enabled, or direct web search + OCR) for text + optional image(s)."""
         all_images: list[Path] = []
@@ -70,7 +71,12 @@ class WebSearchClient:
             )
 
         if force_mode != "direct_web" and self.gemini_store is not None and self.gemini_store.is_active():
-            return self._search_with_gemini_grounding(cleaned, image_path=image_path, image_paths=all_images)
+            return self._search_with_gemini_grounding(
+                cleaned,
+                image_path=image_path,
+                image_paths=all_images,
+                user_address=user_address,
+            )
 
         return self._search_direct_web(cleaned, image_path=image_path, image_paths=all_images)
 
@@ -87,6 +93,7 @@ class WebSearchClient:
         question: str,
         image_path: Path | None = None,
         image_paths: list[Path] | None = None,
+        user_address: str = "",
     ) -> dict[str, Any]:
         assert self.gemini_store is not None
         cfg = self.gemini_store.load()
@@ -98,11 +105,12 @@ class WebSearchClient:
             if p is not None and p not in all_images:
                 all_images.append(p)
 
+        addr_hint = f" Xưng 'em' và gọi người dùng là '{user_address}'." if user_address else ""
         prompt = (
             "Hãy phân tích kỹ câu hỏi"
             + (f" và {len(all_images)} hình ảnh đính kèm" if len(all_images) > 1 else (" và hình ảnh đính kèm" if all_images else ""))
             + ", tra cứu Google khi cần thông tin thực tế/cập nhật, rồi trả lời rõ ràng, súc tích bằng tiếng Việt "
-            f"(tối đa 5-7 câu hoặc gạch đầu dòng ngắn):\n{question}"
+            f"(tối đa 5-7 câu hoặc gạch đầu dòng ngắn).{addr_hint}\n{question}"
         )
 
         parts: list[dict[str, Any]] = []

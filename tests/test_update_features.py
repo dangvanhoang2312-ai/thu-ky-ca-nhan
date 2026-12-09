@@ -259,7 +259,7 @@ def test_windows_startup_shortcut_and_shutdown_sleep_daytime_gaps(isolated_app, 
     assert day_gap["reason"] == "shutdown_day"
     assert day_gap["start_time"] == "14:00"
     assert day_gap["end_time"] == "16:10"
-    assert "Từ 14:00–16:10 máy tắt, anh tính vào nhóm nào?" in day_gap["message"]
+    assert "Từ 14:00–16:10 máy tắt, anh Hoàng tính vào nhóm nào?" in day_gap["message"]
 
     # Resolve once -> never asks again!
     res_day = proactive.resolve_gap_segments(
@@ -600,3 +600,167 @@ def test_manual_text_context_parser_and_lexicon(isolated_app) -> None:
     assert proj_it["time_category"] == "work"
     assert gym_it["start_time"] == "19:00"
     assert gym_it["time_category"] == "free"
+
+
+def test_nuanced_29_word_mood_single_and_cross_group_combo(isolated_app) -> None:
+    client, ctx, _tmp = isolated_app
+
+    # 1. Verify exact 5 mood groups (29 unique Vietnamese words) & 4 intensities
+    cat = client.get("/api/proactive/mood-catalog").json()
+    groups = cat["groups"]
+    assert len(groups) == 5
+    all_words = [w for g in groups for w in g["words"]]
+    assert len(all_words) == 29
+    assert len(set(all_words)) == 29
+    assert cat["intensities"] == ["thoáng qua", "âm ỉ", "trào dâng", "dữ dội"]
+
+    # 2. Single word + intensity
+    r1 = client.post(
+        "/api/proactive/mood",
+        json={"words": ["Bất an"], "intensity": "âm ỉ"},
+    ).json()
+    assert r1["ok"] is True
+    assert r1["phrase"] == "Bất an"
+    assert r1["intensity"] == "âm ỉ"
+    assert r1["entry"]["mood_words"] == "Bất an"
+    assert r1["entry"]["intensity"] == "âm ỉ"
+    assert "Bất an (âm ỉ)" in r1["entry"]["compact_note"]
+
+    # 3. Cross-group 2-word combo ("Vừa [A] vừa [B]") + intensity
+    r2 = client.post(
+        "/api/proactive/mood",
+        json={"words": ["Chơi vơi", "Hụt hẫng"], "intensity": "trào dâng"},
+    ).json()
+    assert r2["ok"] is True
+    assert r2["phrase"] == "Vừa Chơi vơi vừa Hụt hẫng"
+    assert r2["groups"] == ["roi_boi", "buon"]
+    assert r2["intensity"] == "trào dâng"
+    assert r2["entry"]["mood_words"] == "Chơi vơi|Hụt hẫng"
+    assert "Vừa Chơi vơi vừa Hụt hẫng (trào dâng)" in r2["entry"]["compact_note"]
+
+    # 4. Self-reflection Q&A summarizes the nuanced emotion shifts concisely
+    qa = client.post(
+        "/api/qa/ask",
+        json={"question": "Cảm xúc hôm nay của mình biến động thế nào?"},
+    ).json()
+    assert qa["search_engine"] == "local_self_analytics"
+    assert "Vừa Chơi vơi vừa Hụt hẫng" in qa["answer"]
+    assert "trào dâng" in qa["answer"]
+
+
+def test_dynamic_user_profile_addressing_male_and_female(isolated_app) -> None:
+    from core.preferences import get_user_addressing
+    from modules.notifier.service import NotifierService
+
+    client, ctx, _tmp = isolated_app
+    proactive = ctx.get_service("proactive")
+
+    # 1. Default profile: Hoàng / male -> anh Hoàng
+    prefs0 = client.get("/api/preferences").json()
+    assert prefs0["profile"] == {"user_name": "Hoàng", "gender": "male"}
+    assert get_user_addressing(prefs0)["full_address"] == "anh Hoàng"
+
+    # 2. Switch to female profile ("Lan", "female") -> chị Lan / Chị Lan / Thư ký của Lan
+    upd = client.patch(
+        "/api/preferences",
+        json={"profile": {"user_name": "Lan", "gender": "female"}},
+    ).json()
+    assert upd["profile"] == {"user_name": "Lan", "gender": "female"}
+    assert upd["urgency_tiers"]["tier_4"]["label"] == "Em nhắc chị"
+    assert get_user_addressing(upd)["full_address"] == "chị Lan"
+    assert get_user_addressing(upd)["app_title"] == "Thư ký của Lan"
+
+    today_d = date.today()
+    today_iso = today_d.isoformat()
+
+    # 3. Proactive status check, task check, summary reminder, sleep warning & toast use "chị Lan"
+    poll = proactive.poll_next_prompt(
+        force_status=True,
+        idle_seconds=0,
+        now_dt=datetime(today_d.year, today_d.month, today_d.day, 10, 0),
+    )
+    assert "chị Lan" in poll["prompt"]["message"]
+
+    t_lazy = client.post(
+        "/api/scheduler/items",
+        json={"title": "Đọc tài liệu", "target_date": today_iso, "start_time": "08:00", "end_time": "09:00"},
+    ).json()
+    res_lazy = client.post("/api/proactive/task-check", json={"task_id": t_lazy["id"], "decision": "not_done"}).json()
+    assert "chị Lan" in res_lazy["message"]
+    assert res_lazy["follow_up_question"] == "Đẩy vào hôm sau nhé chị Lan?"
+
+    res_done = client.post("/api/proactive/task-check", json={"task_id": t_lazy["id"], "decision": "done"}).json()
+    assert res_done["ok"] is True
+
+    eve = proactive.check_summary_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 21, 30), consume=False)
+    assert eve is not None and eve["message"] == "Chị Lan ơi vào tổng kết ngày đi"
+
+    sw = proactive.check_causal_sleep_warning(now_dt=datetime(today_d.year, today_d.month, today_d.day, 23, 55), consume=False)
+    assert sw is not None and ("chị Lan" in sw["message"] or "chị Lan" in sw.get("headline", ""))
+
+    toast_res = proactive.dispatch_windows_toast_checkin(force=True, now_dt=datetime(today_d.year, today_d.month, today_d.day, 11, 0))
+    assert toast_res["payload"]["title"] == "Thư ký của Lan hỏi thăm"
+    assert "chị Lan" in toast_res["payload"]["message"]
+
+    notifier = NotifierService(ctx, send_os_toast=False)
+    test_toast = notifier.notify_next_action_now()
+    assert test_toast["title"] == "Thư ký của Lan (Test thông báo)"
+    assert "chị Lan" in test_toast["message"]
+
+
+def test_minimalist_daily_notes_and_preserved_tab3_data(isolated_app) -> None:
+    client, ctx, _tmp = isolated_app
+    today_iso = date.today().isoformat()
+    yday_iso = (date.today() - timedelta(days=1)).isoformat()
+
+    # Seed existing Lịch sử lưu lịch (captures) & 5W1H Review kiến thức
+    cap = client.post("/api/capture/text", json={"raw_text": "Họp nhóm đồ án lúc 15:00 ngày mai"}).json()
+    assert cap.get("id") is not None
+    kr = client.post(
+        "/api/journal/knowledge-review",
+        json={"content": "Hôm nay học về HTTP cache và ETag giúp giảm băng thông.", "target_date": today_iso, "use_gemini": False},
+    ).json()
+    assert kr["ok"] is True
+
+    # Create minimalist daily notes (auto-dated today + explicit yesterday)
+    n1 = client.post("/api/journal/daily-notes", json={"content": "Ghi chú nhanh: kiểm tra đề cương"}).json()
+    assert n1["ok"] is True
+    assert n1["note"]["note_date"] == today_iso
+    assert "kiểm tra đề cương" in n1["note"]["content"]
+
+    n2 = client.post(
+        "/api/journal/daily-notes",
+        json={"content": "Ghi chú hôm qua cần nhớ", "note_date": yday_iso},
+    ).json()
+    assert n2["ok"] is True and n2["note"]["note_date"] == yday_iso
+
+    # Edit note content while preserving note_date
+    patched = client.patch(
+        f"/api/journal/daily-notes/{n1['note']['id']}",
+        json={"content": "Ghi chú nhanh: đã cập nhật đề cương"},
+    ).json()
+    assert patched["note"]["note_date"] == today_iso
+    assert patched["note"]["content"] == "Ghi chú nhanh: đã cập nhật đề cương"
+
+    # List grouped by date + filter by date
+    all_notes = client.get("/api/journal/daily-notes").json()
+    assert len(all_notes["items"]) == 2
+    assert [g["note_date"] for g in all_notes["grouped"]] == [today_iso, yday_iso]
+
+    only_yday = client.get(f"/api/journal/daily-notes?note_date={yday_iso}").json()
+    assert len(only_yday["items"]) == 1 and only_yday["items"][0]["id"] == n2["note"]["id"]
+
+    # Confirm Lịch sử lưu lịch & 5W1H Review kiến thức remain 100% preserved
+    captures_after = client.get("/api/capture/recent").json()
+    assert any(c["id"] == cap["id"] for c in captures_after)
+    kr_after = client.get(f"/api/journal/knowledge-review?target_date={today_iso}").json()
+    assert "ETag" in kr_after["condensed_text"]
+
+    # Verify UI HTML contains Tab 3 'Ghi chú', 'Lịch sử lưu lịch', profile fields & keyboard confirm markers
+    html = client.get("/").text
+    assert 'data-main-tab="ai">Ghi chú</button>' in html
+    assert "<h3>Lịch sử lưu lịch</h3>" in html
+    assert 'id="quick-notes-panel"' in html
+    assert 'id="pref-profile-name"' in html
+    assert 'id="pref-profile-gender"' in html
+    assert 'data-kbd-confirm="true"' in html

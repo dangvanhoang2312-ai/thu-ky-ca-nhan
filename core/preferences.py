@@ -61,6 +61,10 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "system": {
         "run_on_windows_startup": False,
     },
+    "profile": {
+        "user_name": "Hoàng",
+        "gender": "male",  # "male" -> "anh", "female" -> "chị"
+    },
 }
 
 BACKUP_TABLES: tuple[str, ...] = (
@@ -70,6 +74,7 @@ BACKUP_TABLES: tuple[str, ...] = (
     "free_time_activities",
     "schedule_items",
     "notes",
+    "daily_notes",
     "qa_categories",
     "qa_items",
     "daily_knowledge_reviews",
@@ -226,7 +231,51 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
     merged["system"] = {
         "run_on_windows_startup": bool(sys_cfg.get("run_on_windows_startup", False)),
     }
+
+    # 10. User profile & dynamic addressing
+    prof = merged.get("profile") if isinstance(merged.get("profile"), dict) else {}
+    user_name = str(prof.get("user_name") or "Hoàng").strip()[:40] or "Hoàng"
+    g_raw = str(prof.get("gender") or "male").strip().lower()
+    gender = "female" if g_raw in ("female", "nữ", "nu", "chi", "chị") else "male"
+    merged["profile"] = {
+        "user_name": user_name,
+        "gender": gender,
+    }
     return merged
+
+
+def get_user_addressing(prefs: dict[str, Any] | None = None) -> dict[str, str]:
+    """Return dynamic Vietnamese addressing tokens built from user profile (default: anh Hoàng)."""
+    raw_prof = (prefs.get("profile") if isinstance(prefs, dict) and "profile" in prefs else prefs) or {}
+    if not isinstance(raw_prof, dict):
+        raw_prof = {}
+    user_name = str(raw_prof.get("user_name") or "Hoàng").strip()[:40] or "Hoàng"
+    g_raw = str(raw_prof.get("gender") or "male").strip().lower()
+    gender = "female" if g_raw in ("female", "nữ", "nu", "chi", "chị") else "male"
+    pronoun = "chị" if gender == "female" else "anh"
+    pronoun_cap = "Chị" if gender == "female" else "Anh"
+    return {
+        "user_name": user_name,
+        "gender": gender,
+        "pronoun": pronoun,
+        "pronoun_cap": pronoun_cap,
+        "full_address": f"{pronoun} {user_name}",
+        "full_address_cap": f"{pronoun_cap} {user_name}",
+        "app_title": f"Thư ký của {user_name}",
+    }
+
+
+def format_user_address(
+    prefs: dict[str, Any] | None = None,
+    *,
+    capitalize: bool = False,
+    include_name: bool = True,
+) -> str:
+    """Format user addressing phrase dynamically from profile."""
+    addr = get_user_addressing(prefs)
+    if include_name:
+        return addr["full_address_cap"] if capitalize else addr["full_address"]
+    return addr["pronoun_cap"] if capitalize else addr["pronoun"]
 
 
 class PreferencesManager:
@@ -251,9 +300,20 @@ class PreferencesManager:
             loaded = {}
         return sanitize_preferences(loaded if isinstance(loaded, dict) else {})
 
+    def get_addressing(self) -> dict[str, str]:
+        """Return resolved dynamic addressing dict for the current user profile."""
+        return get_user_addressing(self.get_all())
+
     def update(self, partial: dict[str, Any]) -> dict[str, Any]:
         current = self.get_all()
         merged = sanitize_preferences(_deep_merge(current, partial or {}))
+        if isinstance(partial, dict) and "profile" in partial:
+            tiers_partial = partial.get("urgency_tiers") if isinstance(partial.get("urgency_tiers"), dict) else {}
+            if "tier_4" not in tiers_partial:
+                cur_t4_lbl = str((current.get("urgency_tiers") or {}).get("tier_4", {}).get("label") or "").strip()
+                if cur_t4_lbl in ("Em nhắc anh", "Em nhắc chị", ""):
+                    new_pronoun = get_user_addressing(merged)["pronoun"]
+                    merged["urgency_tiers"]["tier_4"]["label"] = f"Em nhắc {new_pronoun}"
         now = utc_now_iso()
         with self.db.session() as conn:
             conn.execute(

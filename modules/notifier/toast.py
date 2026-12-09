@@ -167,6 +167,7 @@ def send_windows_toast_detailed(
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
+    display_name: str | None = None,
 ) -> dict[str, Any]:
     """Display a native Windows 10/11 Toast Notification and return diagnostic status."""
     resolved_icon = icon_path
@@ -175,7 +176,11 @@ def send_windows_toast_detailed(
         if default_icon.exists():
             resolved_icon = default_icon
 
-    ensure_windows_aumid_registered(app_id, display_name="Thư ký của Hoàng", icon_path=resolved_icon)
+    ensure_windows_aumid_registered(
+        app_id,
+        display_name=(display_name or "Thư ký của Hoàng"),
+        icon_path=resolved_icon,
+    )
     toast_xml = _build_toast_xml(
         title=title,
         message=message,
@@ -206,6 +211,7 @@ def send_windows_toast(
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
+    display_name: str | None = None,
 ) -> bool:
     """Display a native Windows 10/11 Toast Notification (with optional 3 interactive action buttons)."""
     res = send_windows_toast_detailed(
@@ -215,5 +221,6 @@ def send_windows_toast(
         on_click_url=on_click_url,
         actions=actions,
         icon_path=icon_path,
+        display_name=display_name,
     )
     return bool(res["ok"])

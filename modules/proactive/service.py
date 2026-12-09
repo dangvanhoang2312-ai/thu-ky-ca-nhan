@@ -11,6 +11,7 @@ from typing import Any
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext
+from core.preferences import get_user_addressing
 from modules.notifier.toast import build_proactive_toast_payload, send_windows_toast
 from modules.scheduler.engine import (
     DateLockedError,
@@ -46,17 +47,59 @@ def get_windows_idle_seconds() -> float:
 
 
 FLOW_CELEBRATIONS: tuple[str, ...] = (
-    "Gọn gàng. Một nhịp Flow trọn vẹn vừa khép lại với «{title}» — giữ nhịp này nhé anh.",
-    "Đẹp rồi anh. «{title}» đã xong êm ru, đầu óc nhẹ đi một phần để bước tiếp.",
+    "Gọn gàng. Một nhịp Flow trọn vẹn vừa khép lại với «{title}» — giữ nhịp này nhé {addr}.",
+    "Đẹp rồi {addr}. «{title}» đã xong êm ru, đầu óc nhẹ đi một phần để bước tiếp.",
     "Chuẩn chỉnh. Hoàn tất «{title}» đúng chất tập trung — nghỉ mắt 1 phút rồi đi tiếp nhé.",
     "Một điểm cộng thật cho hôm nay: «{title}» đã chốt xong.",
 )
 
 LAZY_NUDGES: tuple[str, ...] = (
-    "Đã ghi +1 lần lười cho «{title}». Trì hoãn hôm nay chỉ làm ngày mai nặng thêm thôi anh — kéo lại nhịp ngay nhé.",
-    "Ghi nhận +1 lần lệch kế hoạch với «{title}». Mỗi lần bỏ ngang là một lần tự nợ chính mình đó anh.",
-    "Đã cộng +1 lần lười («{title}»). Đừng để danh sách tồn đọng phình to thêm — xử lý gọn hoặc chốt dời rõ ràng nhé anh.",
+    "Đã ghi +1 lần lười cho «{title}». Trì hoãn hôm nay chỉ làm ngày mai nặng thêm thôi {addr} — kéo lại nhịp ngay nhé.",
+    "Ghi nhận +1 lần lệch kế hoạch với «{title}». Mỗi lần bỏ ngang là một lần tự nợ chính mình đó {addr}.",
+    "Đã cộng +1 lần lười («{title}»). Đừng để danh sách tồn đọng phình to thêm — xử lý gọn hoặc chốt dời rõ ràng nhé {addr}.",
 )
+
+MOOD_GROUPS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "roi_boi",
+        "label": "Rối bời & Mông lung",
+        "valence": 2,
+        "words": ("Chơi vơi", "Mông lung", "Lửng lơ", "Ngổn ngang", "Bế tắc", "Giằng xé"),
+    },
+    {
+        "key": "buon",
+        "label": "Buồn & Tổn thương",
+        "valence": 2,
+        "words": ("Hụt hẫng", "Tủi thân", "Chạnh lòng", "Trống rỗng", "Day dứt", "Ngậm ngùi"),
+    },
+    {
+        "key": "tuc_gian",
+        "label": "Tức giận & Khó chịu",
+        "valence": 2,
+        "words": ("Ấm ức", "Bứt rứt", "Ngột ngạt", "Bức bối", "Phẫn uất", "Hậm hực"),
+    },
+    {
+        "key": "lo_au",
+        "label": "Lo âu & Sợ hãi",
+        "valence": 2,
+        "words": ("Bất an", "Thấp thỏm", "Hoang mang", "E dè", "Choáng ngợp"),
+    },
+    {
+        "key": "binh_yen",
+        "label": "Bình yên & Tích cực",
+        "valence": 5,
+        "words": ("Nhẹ nhõm", "Thanh thản", "Lâng lâng", "Mãn nguyện", "Hứng khởi", "Đồng điệu"),
+    },
+)
+
+MOOD_INTENSITIES: tuple[str, ...] = ("thoáng qua", "âm ỉ", "trào dâng", "dữ dội")
+
+MOOD_GROUP_LABELS: dict[str, str] = {g["key"]: g["label"] for g in MOOD_GROUPS}
+MOOD_WORD_TO_GROUP: dict[str, tuple[str, str, str, int]] = {
+    w.lower(): (w, g["key"], g["label"], int(g["valence"]))
+    for g in MOOD_GROUPS
+    for w in g["words"]
+}
 
 MOOD_RULES: tuple[tuple[str, int, str, re.Pattern[str]], ...] = (
     ("focused", 5, "Tập trung / Flow", re.compile(r"\b(tập trung|flow|vào guồng|hiệu quả|sáng suốt|mượt|năng lượng)\b", re.I)),
@@ -69,8 +112,8 @@ MOOD_RULES: tuple[tuple[str, int, str, re.Pattern[str]], ...] = (
 
 PERSONAL_Q_PATTERN = re.compile(
     r"(?:"
-    r"\b(?:hôm nay|hôm qua|tuần này|tháng này|dạo này)\b.*\b(?:mình|tôi|anh|em|bản thân)\b|"
-    r"\b(?:mình|tôi|anh|bản thân)\b.*\b(?:làm được gì|đã làm gì|lười|sai lầm|cảm xúc|tâm trạng|hiệu suất|tiến độ|tổng kết|biến động|bao nhiêu giờ|bao nhiêu lần)\b|"
+    r"\b(?:hôm nay|hôm qua|tuần này|tháng này|dạo này)\b.*\b(?:mình|tôi|anh|chị|em|bản thân)\b|"
+    r"\b(?:mình|tôi|anh|chị|bản thân)\b.*\b(?:làm được gì|đã làm gì|lười|sai lầm|cảm xúc|tâm trạng|hiệu suất|tiến độ|tổng kết|biến động|bao nhiêu giờ|bao nhiêu lần)\b|"
     r"\b(?:cảm xúc|tâm trạng)\s+(?:hôm nay|hôm qua|tuần này|của mình|của tôi)\b|"
     r"\b(?:lười|lệch kế hoạch|sai lầm)\s+(?:bao nhiêu|mấy lần)\b"
     r")",
@@ -104,6 +147,89 @@ def analyze_mood_text(mood_label: str = "", note: str = "", score: int | None = 
         if pat.search(raw):
             return m_key, (int(score) if score is not None else sc), vi_lbl
     return "calm", (int(score) if score is not None else 3), "Bình thường"
+
+
+def format_mood_expression(
+    words: list[str] | None = None,
+    intensity: str = "",
+    mood_label: str = "",
+    note: str = "",
+    score: int | None = None,
+) -> dict[str, Any]:
+    """Build 1-word or cross-group 2-word ('Vừa A vừa B') nuanced mood metadata with intensity."""
+    cleaned_words: list[str] = []
+    groups: list[str] = []
+    valences: list[int] = []
+    seen: set[str] = set()
+    for raw_w in (words or []):
+        w_str = str(raw_w or "").strip()
+        if not w_str:
+            continue
+        low = w_str.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        info = MOOD_WORD_TO_GROUP.get(low)
+        if info:
+            canon_w, g_key, _g_lbl, val = info
+            cleaned_words.append(canon_w)
+            if g_key not in groups:
+                groups.append(g_key)
+            valences.append(val)
+        else:
+            cleaned_words.append(w_str[:32])
+            if "custom" not in groups:
+                groups.append("custom")
+            valences.append(3)
+        if len(cleaned_words) >= 2:
+            break
+
+    int_clean = ""
+    int_low = (intensity or "").strip().lower()
+    for candidate in MOOD_INTENSITIES:
+        if int_low == candidate:
+            int_clean = candidate
+            break
+
+    if cleaned_words:
+        if not int_clean:
+            int_clean = "âm ỉ"
+        phrase = f"Vừa {cleaned_words[0]} vừa {cleaned_words[1]}" if len(cleaned_words) == 2 else cleaned_words[0]
+        if score is not None:
+            eff_score = max(1, min(5, int(score)))
+        else:
+            avg_v = sum(valences) / len(valences)
+            if avg_v >= 4.0:
+                eff_score = 4 if int_clean == "thoáng qua" else 5
+            elif avg_v <= 2.2:
+                if int_clean == "dữ dội":
+                    eff_score = 1
+                elif int_clean == "thoáng qua":
+                    eff_score = 3
+                else:
+                    eff_score = 2
+            else:
+                eff_score = 3
+        return {
+            "is_nuanced": True,
+            "words": cleaned_words,
+            "groups": groups,
+            "intensity": int_clean,
+            "phrase": phrase,
+            "mood_label": "+".join(groups) or (mood_label or "nuanced"),
+            "score": eff_score,
+        }
+
+    m_key, m_score, vi_lbl = analyze_mood_text(mood_label=mood_label, note=note, score=score)
+    return {
+        "is_nuanced": False,
+        "words": [],
+        "groups": [],
+        "intensity": int_clean,
+        "phrase": vi_lbl,
+        "mood_label": m_key,
+        "score": max(1, min(5, int(m_score))),
+    }
 
 
 def _snap_5_floor(m: int) -> int:
@@ -230,6 +356,9 @@ class ProactiveService:
     def _get_all_prefs(self) -> dict[str, Any]:
         prefs_mgr = self.ctx.get_service("preferences")
         return prefs_mgr.get_all() if prefs_mgr else {}
+
+    def _addr(self) -> dict[str, str]:
+        return get_user_addressing(self._get_all_prefs())
 
     def _subtract_logged_actual_intervals(
         self,
@@ -442,6 +571,7 @@ class ProactiveService:
                     disp_end = "24:00" if e_hb_min >= 1440 else minutes_to_time(e_hb_min)
                     total_h = round(total_sleep_min / 60.0, 2)
                     triggers_nap = total_sleep_min <= 300
+                    addr = self._addr()
                     st["pending_shutdown_sleep"] = {
                         "gap_id": sd_gap_id,
                         "date": today_str,
@@ -456,7 +586,7 @@ class ProactiveService:
                         "triggers_nap": triggers_nap,
                         "message": (
                             f"Máy tắt từ {disp_start}–{disp_end} (~{total_h}h) — "
-                            f"tính là giấc ngủ thực tế nhé anh?"
+                            f"tính là giấc ngủ thực tế nhé {addr['full_address']}?"
                             + (" (Ngủ ≤ 5h, sẽ gợi ý ngủ bù trưa)" if triggers_nap else "")
                         ),
                     }
@@ -488,6 +618,7 @@ class ProactiveService:
                                 chunks_sd = _build_5m_chunks(eff_s, eff_e)
                             s_lbl = minutes_to_time(eff_s)
                             e_lbl = "24:00" if eff_e >= 1440 else minutes_to_time(eff_e)
+                            addr = self._addr()
                             st["pending_gap"] = {
                                 "gap_id": sd_gap_id,
                                 "date": today_str,
@@ -496,7 +627,7 @@ class ProactiveService:
                                 "start_time": s_lbl,
                                 "end_time": e_lbl,
                                 "reason": "shutdown_day",
-                                "message": f"Từ {s_lbl}–{e_lbl} máy tắt, anh tính vào nhóm nào?",
+                                "message": f"Từ {s_lbl}–{e_lbl} máy tắt, {addr['full_address']} tính vào nhóm nào?",
                                 "suggested_chunks": chunks_sd,
                             }
 
@@ -525,6 +656,7 @@ class ProactiveService:
                         chunks = _build_5m_chunks(eff_s, eff_e)
                     s_lbl = minutes_to_time(eff_s)
                     e_lbl = "24:00" if eff_e >= 1440 else minutes_to_time(eff_e)
+                    addr = self._addr()
                     st["pending_gap"] = {
                         "gap_id": gap_id,
                         "date": today_str,
@@ -533,7 +665,7 @@ class ProactiveService:
                         "start_time": s_lbl,
                         "end_time": e_lbl,
                         "reason": "idle_return",
-                        "message": f"Nãy giờ anh làm gì mà không trả lời em? Từ {s_lbl}–{e_lbl} anh vắng mặt, tính vào nhóm nào?",
+                        "message": f"Nãy giờ {addr['full_address']} làm gì mà không trả lời em? Từ {s_lbl}–{e_lbl} {addr['pronoun']} vắng mặt, tính vào nhóm nào?",
                         "suggested_chunks": chunks,
                     }
 
@@ -586,6 +718,7 @@ class ProactiveService:
         e_str = "24:00" if e_min >= 1440 else minutes_to_time(e_min)
         gap_id = f"ignored:{today_str}:{s_min}:{e_min}"
 
+        addr = self._addr()
         gap = {
             "gap_id": gap_id,
             "date": today_str,
@@ -594,7 +727,7 @@ class ProactiveService:
             "start_time": s_str,
             "end_time": e_str,
             "reason": "unanswered_ping",
-            "message": f"Nãy giờ anh làm gì mà không trả lời em? Từ {s_str}–{e_str} anh vắng mặt, tính vào nhóm nào?",
+            "message": f"Nãy giờ {addr['full_address']} làm gì mà không trả lời em? Từ {s_str}–{e_str} {addr['pronoun']} vắng mặt, tính vào nhóm nào?",
             "suggested_chunks": _build_5m_chunks(s_min, e_min),
         }
         st["active_date"] = today_str
@@ -1633,6 +1766,7 @@ class ProactiveService:
         asked_map[str(task_id)] = now.isoformat(timespec="minutes")
         st["asked_tasks"] = asked_map
 
+        addr = self._addr()
         result: dict[str, Any] = {"ok": True, "task_id": task_id, "decision": dec, "title": title}
 
         if dec == "done":
@@ -1646,7 +1780,9 @@ class ProactiveService:
                 task_id=task_id,
                 note=f"Hoàn thành: {title}",
             )
-            celebrate = FLOW_CELEBRATIONS[task_id % len(FLOW_CELEBRATIONS)].format(title=title)
+            celebrate = FLOW_CELEBRATIONS[task_id % len(FLOW_CELEBRATIONS)].format(
+                title=title, addr=addr["full_address"]
+            )
             self._record_discipline(today_str, "task_done", title=title, message=celebrate, task_id=task_id)
             result["message"] = celebrate
             result["celebration"] = celebrate
@@ -1691,7 +1827,7 @@ class ProactiveService:
             else:
                 scheduler_svc.update_item(task_id, {"duration_minutes": remaining}, allow_routine_override=True, auto_resolve_conflicts=False)
 
-            msg = f"Đã ghi nhận {done_mins}p thực làm cho «{title}». Phần còn lại (~{remaining}p) đã giữ lại để anh làm tiếp."
+            msg = f"Đã ghi nhận {done_mins}p thực làm cho «{title}». Phần còn lại (~{remaining}p) đã giữ lại để {addr['full_address']} làm tiếp."
             if pushed_slot:
                 msg = f"Đã ghi nhận {done_mins}p thực làm cho «{title}», phần còn lại ({remaining}p) đã tự dời sang {pushed_slot['start_time']}–{pushed_slot['end_time']}."
             self._record_discipline(today_str, "task_partial", title=title, message=msg, task_id=task_id)
@@ -1702,13 +1838,15 @@ class ProactiveService:
             result["actual_log"] = logged
 
         else:  # not_done -> +1 laziness & ask to push to tomorrow
-            nudge = LAZY_NUDGES[task_id % len(LAZY_NUDGES)].format(title=title)
+            nudge = LAZY_NUDGES[task_id % len(LAZY_NUDGES)].format(
+                title=title, addr=addr["full_address"]
+            )
             disc = self._record_discipline(today_str, "laziness", title=title, message=nudge, task_id=task_id)
             result["message"] = nudge
             result["laziness_added"] = 1
             result["discipline_event"] = disc
             result["ask_push_tomorrow"] = not move_to_tomorrow
-            result["follow_up_question"] = "Đẩy vào hôm sau nhé anh?"
+            result["follow_up_question"] = f"Đẩy vào hôm sau nhé {addr['full_address']}?"
             if move_to_tomorrow:
                 next_day = (date.fromisoformat(today_str) + timedelta(days=1)).isoformat()
                 scheduler_svc.update_item(
@@ -1782,13 +1920,14 @@ class ProactiveService:
                 rem_counts[key] = cnt + 1
                 st["summary_reminds"] = rem_counts
                 self._save_state(st)
+            addr = self._addr()
             return {
                 "type": "summary_reminder",
                 "slot": "evening",
                 "target_date": today_str,
                 "reminder_number": cnt + 1,
                 "max_reminders": 2,
-                "message": "Anh ơi vào tổng kết ngày đi",
+                "message": f"{addr['full_address_cap']} ơi vào tổng kết ngày đi",
             }
 
         # 2. Morning / daytime (<21:00): if yesterday forgot summary -> remind max 2 times; off once done
@@ -1801,44 +1940,95 @@ class ProactiveService:
                 rem_counts[key] = cnt + 1
                 st["summary_reminds"] = rem_counts
                 self._save_state(st)
+            addr = self._addr()
             return {
                 "type": "summary_reminder",
                 "slot": "morning",
                 "target_date": yesterday_str,
                 "reminder_number": cnt + 1,
                 "max_reminders": 2,
-                "message": "Anh ơi hôm qua chưa tổng kết kìa",
+                "message": f"{addr['full_address_cap']} ơi hôm qua chưa tổng kết kìa",
             }
         return None
 
     # ==================== 6. COMPACT MOOD / EMOTION TRACKING ====================
+    def get_mood_catalog(self) -> dict[str, Any]:
+        """Return the 5 mood groups (29 Vietnamese nuanced words) and 4 intensities."""
+        return {
+            "groups": [
+                {"key": g["key"], "label": g["label"], "words": list(g["words"])}
+                for g in MOOD_GROUPS
+            ],
+            "intensities": list(MOOD_INTENSITIES),
+        }
+
     def record_mood(
         self,
         mood_label: str = "",
         note: str = "",
         score: int | None = None,
+        words: list[str] | None = None,
+        intensity: str = "",
         now_dt: datetime | None = None,
     ) -> dict[str, Any]:
-        """Analyze and store a brief emotion/state check-in in compact Markdown."""
+        """Analyze and store a nuanced 1-or-2-word + intensity or brief emotion check-in in compact SQLite form."""
         now = now_dt or datetime.now()
         d_str = now.strftime("%Y-%m-%d")
         t_str = now.strftime("%H:%M")
-        m_key, m_score, vi_lbl = analyze_mood_text(mood_label=mood_label, note=note, score=score)
-        clean_note = compact_markdown(note or "", max_len=160)
-        compact_md = f"- **{t_str} [{vi_lbl}]:** {clean_note}" if clean_note else f"- **{t_str} [{vi_lbl}]**"
+        parsed = format_mood_expression(
+            words=words,
+            intensity=intensity,
+            mood_label=mood_label,
+            note=note,
+            score=score,
+        )
+        m_key = parsed["mood_label"]
+        m_score = int(parsed["score"])
+        vi_lbl = parsed["phrase"]
+        eff_words = parsed["words"]
+        eff_groups = parsed["groups"]
+        eff_int = parsed["intensity"]
+
+        if parsed["is_nuanced"]:
+            compact_md = f"- **{t_str}** {vi_lbl} ({eff_int})"
+        else:
+            clean_note = compact_markdown(note or "", max_len=160)
+            compact_md = f"- **{t_str} [{vi_lbl}]:** {clean_note}" if clean_note else f"- **{t_str} [{vi_lbl}]**"
+
         with self.ctx.db.session() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO mood_entries(entry_date, entry_time, mood_label, score, compact_note, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO mood_entries(
+                    entry_date, entry_time, mood_label, score, compact_note,
+                    mood_words, mood_groups, intensity, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (d_str, t_str, m_key, max(1, min(5, int(m_score))), compact_md, utc_now_iso()),
+                (
+                    d_str,
+                    t_str,
+                    m_key,
+                    max(1, min(5, m_score)),
+                    compact_md,
+                    "|".join(eff_words),
+                    ",".join(eff_groups),
+                    eff_int,
+                    utc_now_iso(),
+                ),
             )
             row = conn.execute("SELECT * FROM mood_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
         st = self._load_state()
         st["pings_since_mood"] = 0
         self._save_state(st)
-        return {"ok": True, "entry": dict(row), "label_vi": vi_lbl}
+        return {
+            "ok": True,
+            "entry": dict(row),
+            "label_vi": vi_lbl,
+            "phrase": vi_lbl,
+            "words": eff_words,
+            "groups": eff_groups,
+            "intensity": eff_int,
+        }
 
     def list_moods(self, start_date: str | None = None, end_date: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         with self.ctx.db.session() as conn:
@@ -2000,27 +2190,28 @@ class ProactiveService:
         if not (0.5 <= rem <= 8.5):
             return None
 
+        addr = self._addr()
         wake_hhmm = anchor["wake_anchor_time"]
         if rem >= 8.0:
             tier = 1
             tier_key = "tier_1"
             severity = "good"
-            headline = "Ngủ lúc này đủ 8 tiếng — ngon luôn anh!"
+            headline = f"Ngủ lúc này đủ 8 tiếng — ngon luôn {addr['full_address']}!"
         elif rem >= 7.0:
             tier = 2
             tier_key = "tier_2"
             severity = "ok"
-            headline = "Còn khoảng 7 tiếng — vẫn coi là ok đấy, tắt máy đi ngủ thôi anh."
+            headline = f"Còn khoảng 7 tiếng — vẫn coi là ok đấy, tắt máy đi ngủ thôi {addr['full_address']}."
         elif rem >= 6.0:
             tier = 3
             tier_key = "tier_3"
             severity = "warn"
-            headline = f"Còn khoảng 6 tiếng — không ổn rồi nha anh, mai dậy lúc {wake_hhmm} đấy!"
+            headline = f"Còn khoảng 6 tiếng — không ổn rồi nha {addr['full_address']}, mai dậy lúc {wake_hhmm} đấy!"
         else:
             tier = 4
             tier_key = "tier_4"
             severity = "critical"
-            headline = "Còn có ~5 tiếng — báo động đỏ rồi, ngủ ngay và mai nhớ ngủ bù liền cho em!"
+            headline = f"Còn có ~5 tiếng — báo động đỏ rồi {addr['full_address']}, ngủ ngay và mai nhớ ngủ bù liền cho em!"
 
         night_key = f"{anchor['wake_date']}:{tier_key}"
         st = self._load_state()
@@ -2224,6 +2415,7 @@ class ProactiveService:
 
         default_opt = next((o for o in options if o["duration_minutes"] == 45), options[0])
         h_lbl = f"{sleep_h:.1f}h" if sleep_h is not None else "≤ 5h"
+        addr = self._addr()
         return {
             "type": "nap_suggestion",
             "date": today_str,
@@ -2234,7 +2426,7 @@ class ProactiveService:
             "options": options,
             "title": "Đề xuất Ngủ bù trưa",
             "message": (
-                f"Đêm qua ngủ chỉ ~{h_lbl} (≤ 5 tiếng). Trưa nay anh trống khung "
+                f"Đêm qua ngủ chỉ ~{h_lbl} (≤ 5 tiếng). Trưa nay {addr['full_address']} trống khung "
                 f"{default_opt['start_time']}–{default_opt['end_time']}, chèn Ngủ bù {default_opt['duration_minutes']}p nhé?"
             ),
         }
@@ -2507,7 +2699,8 @@ class ProactiveService:
                     self._save_state(st)
                     return {**base_resp, "should_prompt": True, "prompt": sum_rem}
 
-        # Priority 3: Due / Past-end pending task verification ("Công việc '...' anh đã làm chưa?")
+        # Priority 3: Due / Past-end pending task verification
+        addr = self._addr()
         scheduler_svc = self.ctx.get_service("scheduler")
         asked_map = dict(st.get("asked_tasks") or {})
         if scheduler_svc and not force_status:
@@ -2526,7 +2719,7 @@ class ProactiveService:
                             "start_time": it.get("start_time"),
                             "end_time": it.get("end_time"),
                             "duration_minutes": int(it.get("duration_minutes") or 60),
-                            "message": f"Công việc «{it['title']}» anh đã làm chưa?",
+                            "message": f"Công việc «{it['title']}» {addr['full_address']} đã làm chưa?",
                         },
                     }
 
@@ -2539,7 +2732,7 @@ class ProactiveService:
                 "should_prompt": True,
                 "prompt": {
                     "type": "mood_check",
-                    "message": "Lúc này trạng thái và cảm xúc của anh thế nào?",
+                    "message": f"Lúc này {addr['full_address']} đang cảm thấy thế nào?",
                 },
             }
 
@@ -2556,7 +2749,7 @@ class ProactiveService:
                 "should_prompt": True,
                 "prompt": {
                     "type": "status_check",
-                    "message": "Hiện tại anh đang làm gì?",
+                    "message": f"Hiện tại {addr['full_address']} đang làm gì?",
                     "flow_mode": cadence["flow_mode"],
                     "next_interval_minutes": cadence["in_app_interval_minutes"],
                 },
@@ -2603,10 +2796,11 @@ class ProactiveService:
 
         token = self.ctx.security.issue_session_token() if self.ctx.security else None
         base_url = f"http://{self.ctx.config.host}:{self.ctx.config.port}"
+        addr = self._addr()
         payload = build_proactive_toast_payload(
             base_url=base_url,
-            title="Thư ký của Hoàng hỏi thăm",
-            message="Hiện tại anh đang làm gì? Bấm trực tiếp để cập nhật ngầm vào app.",
+            title=f"{addr['app_title']} hỏi thăm",
+            message=f"Hiện tại {addr['full_address']} đang làm gì? Bấm trực tiếp để cập nhật ngầm vào app.",
             token=token,
             ping_id=ping_id,
         )
@@ -2618,6 +2812,7 @@ class ProactiveService:
                 message=payload["message"],
                 app_id=self.ctx.config.app_id,
                 actions=payload["buttons"],
+                display_name=addr["app_title"],
             )
 
         st["last_toast_date"] = today_str
@@ -2704,7 +2899,8 @@ class ProactiveService:
             )
         moods = self.list_moods(start_date=start_d, end_date=end_d, limit=25)
 
-        lines: list[str] = [f"Tổng quan cá nhân — {scope_lbl}:"]
+        addr = self._addr()
+        lines: list[str] = [f"Tổng quan cá nhân của {addr['full_address']} — {scope_lbl}:"]
         lines.append(
             f"- Giờ thực làm (Actual): {perf.get('actual_work_hours', 0)}h / mục tiêu {perf.get('target_work_hours', 8)}h "
             f"(Hiệu suất thực: {perf.get('efficiency_pct', 0)}%)"
@@ -2727,8 +2923,29 @@ class ProactiveService:
         if moods or "cảm xúc" in low or "tâm trạng" in low:
             if moods:
                 avg_sc = round(sum(int(m.get("score") or 3) for m in moods) / len(moods), 1)
-                mood_chain = " → ".join(f"{m['entry_time']} ({_mood_vi(m['mood_label'])})" for m in moods[:6])
-                lines.append(f"- Biến động cảm xúc ({len(moods)} mốc, TB {avg_sc}/5): {mood_chain}")
+                mood_parts: list[str] = []
+                group_counts: dict[str, int] = {}
+                for m in moods[:8]:
+                    m_words = [w.strip() for w in str(m.get("mood_words") or "").split("|") if w.strip()]
+                    if m_words:
+                        phrase = f"Vừa {m_words[0]} vừa {m_words[1]}" if len(m_words) >= 2 else m_words[0]
+                        m_int = str(m.get("intensity") or "").strip()
+                        lbl_txt = f"{phrase} • {m_int}" if m_int else phrase
+                    else:
+                        lbl_txt = _mood_vi(m.get("mood_label"))
+                    mood_parts.append(f"{m['entry_time']} ({lbl_txt})")
+                for m in moods:
+                    for gk in str(m.get("mood_groups") or "").split(","):
+                        gk_c = gk.strip()
+                        if gk_c and gk_c in MOOD_GROUP_LABELS:
+                            group_counts[MOOD_GROUP_LABELS[gk_c]] = group_counts.get(MOOD_GROUP_LABELS[gk_c], 0) + 1
+                mood_chain = " → ".join(mood_parts[:6])
+                top_grp = (
+                    f" • Nổi bật: {max(group_counts.items(), key=lambda kv: kv[1])[0]}"
+                    if group_counts
+                    else ""
+                )
+                lines.append(f"- Biến động cảm xúc ({len(moods)} mốc, TB {avg_sc}/5{top_grp}): {mood_chain}")
             else:
                 lines.append("- Biến động cảm xúc: Chưa có ghi nhận cảm xúc nào trong giai đoạn này.")
 

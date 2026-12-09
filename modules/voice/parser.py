@@ -444,6 +444,9 @@ class VoicePlannerService:
         goals_svc = self.ctx.get_service("goals")
         goal_titles = [g["title"] for g in (goals_svc.get_current_context().get("goals", []) if goals_svc else [])[:6]]
         goal_hint = f"\nCác mục tiêu/môn học hiện tại: {', '.join(goal_titles)}." if goal_titles else ""
+        prefs_mgr = self.ctx.get_service("preferences") if self.ctx else None
+        from core.preferences import get_user_addressing
+        app_title = get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})["app_title"]
 
         b64_data = ""
         ram_buf = bytearray(audio_bytes)
@@ -458,7 +461,7 @@ class VoicePlannerService:
                             {
                                 "text": (
                                     "Nghe chính xác đoạn ghi âm tiếng Việt (có thể nói liền một mạch nhiều công việc/khung giờ, nói nhanh hoặc giọng vùng miền), lọc bỏ tạp âm/khoảng lặng và chuyển thành văn bản tiếng Việt rõ ràng, đúng chính tả. "
-                                    "Tự nối các mảnh câu nếu ngập ngừng, bỏ tiếng đệm ('ừm', 'ờ', 'à'), và chuẩn hóa đúng tên riêng/thuật ngữ (ví dụ: 'Thư ký của Hoàng', 'deadline', 'Gemini', 'Pomodoro'). "
+                                    f"Tự nối các mảnh câu nếu ngập ngừng, bỏ tiếng đệm ('ừm', 'ờ', 'à'), và chuẩn hóa đúng tên riêng/thuật ngữ (ví dụ: '{app_title}', 'deadline', 'Gemini', 'Pomodoro'). "
                                     f"{goal_hint}{lex_hint}\n"
                                     "Chỉ trả về đúng nội dung văn bản đã chuẩn hóa, không thêm bình luận hay dấu ngoặc kép."
                                 )
@@ -612,8 +615,11 @@ class VoicePlannerService:
                 if b.get("item_type") != "free_optimized"
             ) or "Trống"
             lex_txt = self.lexicon_markdown(limit=20)
+            prefs_mgr = self.ctx.get_service("preferences") if self.ctx else None
+            from core.preferences import get_user_addressing
+            addr = get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})
             prompt = (
-                f"Hôm nay: {now.strftime('%Y-%m-%d %H:%M')}. Ngày đích mặc định: {resolved_date}.\n"
+                f"Hôm nay: {now.strftime('%Y-%m-%d %H:%M')}. Ngày đích mặc định: {resolved_date}. Người dùng: {addr['full_address']}.\n"
                 f"Mục tiêu hiện tại: {goals_txt}\n"
                 f"Lịch đã có trong ngày {resolved_date}: {busy_txt}\n"
                 f"Từ điển cá nhân:\n{lex_txt}\n\n"

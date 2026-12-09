@@ -48,7 +48,9 @@ class TaskCheckRespondPayload(BaseModel):
 
 
 class MoodPayload(BaseModel):
-    mood_label: str = Field(default="", max_length=32)
+    mood_label: str = Field(default="", max_length=64)
+    words: list[str] = Field(default_factory=list, max_length=2)
+    intensity: str = Field(default="", max_length=24)
     note: str = Field(default="", max_length=300)
     score: int | None = Field(default=None, ge=1, le=5)
 
@@ -146,10 +148,11 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if silent == 1:
+            app_title = service._addr()["app_title"]
             html = (
                 "<!doctype html><html><head><meta charset='utf-8'><title>Đã cập nhật</title></head>"
                 "<body style='background:#0f172a;color:#e2e8f0;font-family:Segoe UI,sans-serif;padding:16px;'>"
-                "<p>Đã ghi nhận trạng thái vào Thư ký của Hoàng.</p>"
+                f"<p>Đã ghi nhận trạng thái vào {app_title}.</p>"
                 "<script>window.close();</script></body></html>"
             )
             return HTMLResponse(content=html, status_code=200)
@@ -194,10 +197,16 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
         rem = service.check_summary_reminder(consume=consume)
         return {"reminder": rem}
 
+    @router.get("/mood-catalog")
+    def get_mood_catalog() -> dict[str, Any]:
+        return service.get_mood_catalog()
+
     @router.post("/mood")
     def post_mood(payload: MoodPayload) -> dict[str, Any]:
         return service.record_mood(
             mood_label=payload.mood_label,
+            words=payload.words,
+            intensity=payload.intensity,
             note=payload.note,
             score=payload.score,
         )

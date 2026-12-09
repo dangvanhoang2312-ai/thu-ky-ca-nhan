@@ -259,6 +259,7 @@ class GeminiVisionAnalyzer:
         raw_text: str,
         user_prompt: str,
         goals_ctx: dict[str, Any],
+        user_address: str = "",
     ) -> str:
         today_str = date.today().isoformat()
         active_goals = [
@@ -268,8 +269,9 @@ class GeminiVisionAnalyzer:
         goals_block = "\n".join(active_goals) if active_goals else "- (Người dùng chưa thiết lập mục tiêu)"
         prompt_line = user_prompt.strip() if user_prompt.strip() else "(Không có câu lệnh kèm theo — hãy TỰ SUY LUẬN ngữ cảnh)"
         text_section = f"\nVăn bản/HTML đính kèm:\n{raw_text[:8000]}\n" if raw_text.strip() else ""
+        addr_line = f" Xưng 'em' và gọi người dùng là '{user_address}'." if user_address else ""
 
-        return f"""Bạn là trợ lý cá nhân tiếng Việt thông minh. Hôm nay là ngày {today_str}.
+        return f"""Bạn là trợ lý cá nhân tiếng Việt thông minh. Hôm nay là ngày {today_str}.{addr_line}
 Mục tiêu hiện tại của người dùng (CHỈ đối chiếu từ đây, không giả định dữ liệu cũ):
 {goals_block}
 
@@ -340,11 +342,17 @@ Trả về DUY NHẤT một JSON object hợp lệ (tiếng Việt) theo đúng 
         table_rows: list[list[str]] | None = None,
         file_path: Path | None = None,
         file_paths: list[Path] | None = None,
+        user_address: str = "",
     ) -> dict[str, Any]:
         if not self.config_store.is_active():
             raise RuntimeError("Gemini API chưa được bật hoặc chưa có API Key.")
 
-        prompt_text = self._build_prompt(raw_text=raw_text, user_prompt=user_prompt, goals_ctx=goals_ctx)
+        prompt_text = self._build_prompt(
+            raw_text=raw_text,
+            user_prompt=user_prompt,
+            goals_ctx=goals_ctx,
+            user_address=user_address,
+        )
         body = {
             "contents": [{"role": "user", "parts": self._build_parts(prompt_text, file_path, file_paths)}],
             "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},

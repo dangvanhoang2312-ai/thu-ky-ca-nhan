@@ -128,6 +128,26 @@
       <!-- TAB 1: Full UI & Urgency Customization -->
       <div class="settings-pane active" data-spane="customize">
         <div class="settings-section">
+          <h4>Hồ sơ người dùng (Xưng hô)</h4>
+          <div class="pref-inline-grid">
+            <label class="pref-field">
+              <span class="muted-xs">Tên người dùng</span>
+              <input type="text" id="pref-profile-name" value="Hoàng" maxlength="40" placeholder="Tên của bạn (VD: Hoàng, Lan...)" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Giới tính / Xưng hô</span>
+              <select id="pref-profile-gender">
+                <option value="male" selected>Nam (xưng hô: anh)</option>
+                <option value="female">Nữ (xưng hô: chị)</option>
+              </select>
+            </label>
+          </div>
+          <div class="muted-xs" id="pref-profile-preview" style="margin-top:4px;">Thư ký sẽ gọi: anh Hoàng</div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
           <h4>Mức độ gấp (4 mức tự động theo số ngày) &amp; 2 nhóm riêng</h4>
           <div class="pref-tiers-grid">
             <div class="pref-tier-row">
@@ -387,7 +407,7 @@
           </button>
         </div>
         <div class="settings-row muted-xs" style="margin-top:8px;">
-          <span>Thư ký của Hoàng</span>
+          <span id="settings-brand-name">Thư ký của Hoàng</span>
           <span>Sinh nhật: <strong id="app-birthday-val">05/12/2026</strong></span>
         </div>
       </div>
@@ -476,7 +496,7 @@
     <nav class="main-nav-tabs" id="main-view-tabs" aria-label="Điều hướng chính">
       <button type="button" class="main-nav-tab active" data-main-tab="schedule">Lịch trình</button>
       <button type="button" class="main-nav-tab" data-main-tab="analytics">Hiệu suất</button>
-      <button type="button" class="main-nav-tab" data-main-tab="ai">Phản hồi AI</button>
+      <button type="button" class="main-nav-tab" data-main-tab="ai">Ghi chú</button>
       <div id="focus-timer-pill" class="focus-timer-pill hidden" aria-live="polite">
         <span class="focus-live-dot"></span>
         <span id="focus-timer-title" class="focus-timer-title">Tập trung</span>
@@ -783,13 +803,13 @@
         </div>
       </section>
 
-      <!-- TAB 3: 50/50 Split AI Feedback & Daily Knowledge Review -->
+      <!-- TAB 3: Lịch sử lưu lịch | Ghi chú tối giản | Review kiến thức trong ngày -->
       <aside class="col-right main-tab-pane" data-tab-panel="ai">
         <div class="ai-split-grid">
           <div class="panel assistant-panel ai-split-left">
             <div class="panel-head">
               <div class="panel-title-group">
-                <h3>Phản hồi AI</h3>
+                <h3>Lịch sử lưu lịch</h3>
               </div>
             </div>
 
@@ -802,6 +822,27 @@
               </div>
               <div id="capture-results-list" class="capture-results-list"></div>
             </div>
+          </div>
+
+          <div class="panel quick-notes-panel ai-split-mid" id="quick-notes-panel">
+            <div class="panel-head">
+              <div class="panel-title-group">
+                <h3>Ghi chú</h3>
+                <span id="quick-note-today-badge" class="mini-stats">--/--</span>
+              </div>
+              <div class="quick-note-filter-wrap">
+                <input type="date" id="quick-note-filter-date" class="date-pill" title="Lọc ghi chú theo ngày" />
+                <button type="button" id="btn-clear-note-filter" class="btn-link hidden">Tất cả</button>
+              </div>
+            </div>
+            <div class="quick-note-compose">
+              <textarea id="quick-note-input" rows="3" placeholder="Gõ ghi chú nhanh... (tự lưu kèm ngày ghi; Enter lưu, Shift+Enter xuống dòng)"></textarea>
+              <div class="row-actions" style="justify-content:space-between;margin-top:0;">
+                <span class="muted-xs">Tự lưu kèm ngày ghi • Không tự động xóa</span>
+                <button type="button" id="btn-save-quick-note" class="btn btn-primary btn-sm" data-kbd-confirm="true">Lưu ghi chú</button>
+              </div>
+            </div>
+            <div id="quick-notes-list" class="quick-notes-list"></div>
           </div>
 
           <div class="panel knowledge-review-panel ai-split-right" id="knowledge-review-panel">
@@ -850,7 +891,7 @@
       <div class="row-actions" style="justify-content:flex-end;">
         <button type="button" id="btn-conflict-cancel" class="btn btn-ghost btn-sm">Không</button>
         <button type="button" id="btn-conflict-use-free" class="btn btn-secondary btn-sm hidden">Dùng khung trống</button>
-        <button type="button" id="btn-conflict-allow-override" class="btn btn-primary btn-sm">Có / Đồng ý</button>
+        <button type="button" id="btn-conflict-allow-override" class="btn btn-primary btn-sm" data-kbd-confirm="true">Có / Đồng ý</button>
       </div>
     </div>
   </div>
@@ -873,7 +914,7 @@
   <div id="delete-confirm-popover" class="delete-popover hidden" role="dialog" aria-live="polite">
     <div class="delete-popover-msg">Bạn có thực sự muốn hủy cái này không?</div>
     <div class="delete-popover-actions">
-      <button type="button" id="btn-confirm-delete-yes" class="btn btn-danger btn-sm">Đồng ý xóa</button>
+      <button type="button" id="btn-confirm-delete-yes" class="btn btn-danger btn-sm" data-kbd-confirm="true">Đồng ý xóa</button>
       <button type="button" id="btn-confirm-delete-no" class="btn btn-ghost btn-sm">Không</button>
     </div>
   </div>

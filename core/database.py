@@ -250,10 +250,23 @@ CREATE TABLE IF NOT EXISTS mood_entries (
     mood_label TEXT NOT NULL DEFAULT 'neutral',
     score INTEGER NOT NULL DEFAULT 3,
     compact_note TEXT NOT NULL,
+    mood_words TEXT NOT NULL DEFAULT '',
+    mood_groups TEXT NOT NULL DEFAULT '',
+    intensity TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mood_entries_date ON mood_entries(entry_date, id DESC);
+
+CREATE TABLE IF NOT EXISTS daily_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_date TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_notes_date ON daily_notes(note_date DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS proactive_pings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -324,6 +337,13 @@ class DatabaseManager:
             sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(schedule_items)").fetchall()}
             if "time_category" not in sched_cols:
                 conn.execute("ALTER TABLE schedule_items ADD COLUMN time_category TEXT NOT NULL DEFAULT ''")
+            mood_cols = {r["name"] for r in conn.execute("PRAGMA table_info(mood_entries)").fetchall()}
+            if "mood_words" not in mood_cols:
+                conn.execute("ALTER TABLE mood_entries ADD COLUMN mood_words TEXT NOT NULL DEFAULT ''")
+            if "mood_groups" not in mood_cols:
+                conn.execute("ALTER TABLE mood_entries ADD COLUMN mood_groups TEXT NOT NULL DEFAULT ''")
+            if "intensity" not in mood_cols:
+                conn.execute("ALTER TABLE mood_entries ADD COLUMN intensity TEXT NOT NULL DEFAULT ''")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Fetch a single setting value by key."""

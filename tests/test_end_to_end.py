@@ -2476,7 +2476,7 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     assert hb_back["is_idle"] is False
     gap = hb_back["pending_gap"]
     assert gap is not None
-    assert "Nãy giờ anh làm gì mà không trả lời em?" in gap["message"]
+    assert "Nãy giờ anh Hoàng làm gì mà không trả lời em?" in gap["message"]
     assert len(gap["suggested_chunks"]) >= 2
 
     # Batch-split gap into 2 chunks at once (10:00-10:15 work, 10:15-10:45 free)
@@ -2542,7 +2542,7 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     res_lazy = client.post("/api/proactive/task-check", json={"task_id": t_lazy["id"], "decision": "not_done"}).json()
     assert res_lazy["laziness_added"] == 1
     assert res_lazy["ask_push_tomorrow"] is True
-    assert res_lazy["follow_up_question"] == "Đẩy vào hôm sau nhé anh?"
+    assert res_lazy["follow_up_question"] == "Đẩy vào hôm sau nhé anh Hoàng?"
     push_tmr = client.post(f"/api/proactive/task-push-tomorrow/{t_lazy['id']}").json()
     assert push_tmr["ok"] is True and push_tmr["new_date"] == tomorrow_iso
 
@@ -2561,7 +2561,7 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     e1 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
     e2 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
     e3 = proactive.check_summary_reminder(now_dt=eve_time, consume=True)
-    assert e1 is not None and e1["message"] == "Anh ơi vào tổng kết ngày đi" and e1["reminder_number"] == 1
+    assert e1 is not None and e1["message"] == "Anh Hoàng ơi vào tổng kết ngày đi" and e1["reminder_number"] == 1
     assert e2 is not None and e2["reminder_number"] == 2
     assert e3 is None  # Strictly max 2 times!
 
@@ -2569,7 +2569,7 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     m1 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
     m2 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
     m3 = proactive.check_summary_reminder(now_dt=morn_time, consume=True)
-    assert m1 is not None and m1["message"] == "Anh ơi hôm qua chưa tổng kết kìa"
+    assert m1 is not None and m1["message"] == "Anh Hoàng ơi hôm qua chưa tổng kết kìa"
     assert m2 is not None and m2["reminder_number"] == 2
     assert m3 is None  # Strictly max 2 times!
 
@@ -2626,7 +2626,7 @@ def test_v2151_fix_repeating_gap_flow_cooldown_and_immediate_actual_ruler_sync(c
     proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 0), idle_seconds=600)
     ret = proactive.heartbeat(now_dt=_dt(today_d.year, today_d.month, today_d.day, 10, 30), idle_seconds=1)
     assert ret["pending_gap"] is not None
-    assert "Nãy giờ anh làm gì mà không trả lời em?" in ret["pending_gap"]["message"]
+    assert "Nãy giờ anh Hoàng làm gì mà không trả lời em?" in ret["pending_gap"]["message"]
 
     resolved = proactive.resolve_gap_segments(
         segments=[

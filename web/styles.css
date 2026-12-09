@@ -924,19 +924,95 @@ input[type="time"].clean-time.is-empty-time:not(:focus)::-webkit-datetime-edit-a
 .zigzag-turn.right .zigzag-turn-arrow { grid-column: 7; }
 .zigzag-turn.left .zigzag-turn-arrow { grid-column: 1; }
 
-/* 50/50 AI Feedback & Daily Knowledge Review */
+/* Tab 3: Lịch sử lưu lịch | Ghi chú | Review kiến thức trong ngày */
 .ai-split-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 0.95fr 1.15fr 1fr;
   gap: 12px;
   flex: 1;
   min-height: 410px;
 }
-.ai-split-left, .ai-split-right {
+.ai-split-grid.no-kr {
+  grid-template-columns: 1fr 1.2fr;
+}
+.ai-split-left, .ai-split-mid, .ai-split-right {
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.quick-note-filter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.quick-note-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.quick-note-compose textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 66px;
+}
+.quick-notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 440px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.quick-notes-list::-webkit-scrollbar { display: none; }
+.quick-note-date-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.quick-note-date-head {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #7dd3fc;
+  letter-spacing: 0.02em;
+  padding-bottom: 2px;
+  border-bottom: 1px dashed rgba(56, 189, 248, 0.22);
+}
+.quick-note-item {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.quick-note-item:hover {
+  border-color: rgba(56, 189, 248, 0.4);
+}
+.quick-note-content {
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.quick-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.quick-note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .kr-compose {
   display: flex;
@@ -3011,6 +3087,128 @@ body.density-comfortable .panel { padding: 16px 18px; }
 .hist-goal-tag {
   color: #c4b5fd;
   font-weight: 600;
+}
+
+/* Nuanced 5-Group / 29-Word Mood Picker inside Proactive Card */
+.mood-groups-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mood-group-btn {
+  flex: 1 1 calc(50% - 5px);
+  min-width: 128px;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(30, 41, 59, 0.72);
+  color: var(--text);
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.mood-group-btn:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(30, 41, 59, 0.96);
+}
+.mood-group-btn.is-expanded {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  color: #e0f2fe;
+}
+.mood-group-btn.has-picked {
+  border-color: rgba(167, 139, 250, 0.75);
+}
+.mood-group-count {
+  font-size: 0.65rem;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.28);
+  color: #ede9fe;
+}
+.mood-words-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+}
+.mood-word-btn {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.8);
+  color: #cbd5e1;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+.mood-word-btn:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #f8fafc;
+}
+.mood-word-btn.is-selected {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+  font-weight: 700;
+}
+.mood-selected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  font-size: 0.75rem;
+  color: #ede9fe;
+}
+.mood-intensity-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mood-intensity-btn {
+  flex: 1 1 auto;
+  padding: 3px 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.65);
+  color: #cbd5e1;
+  font-size: 0.7rem;
+  cursor: pointer;
+  text-align: center;
+}
+.mood-intensity-btn.is-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  color: #e0f2fe;
+  font-weight: 700;
+}
+
+/* Keyboard Arrow Navigation Focus Highlight on Dark Theme */
+body.kbd-nav-active button:focus,
+body.kbd-nav-active [tabindex]:focus,
+button:focus-visible,
+.tl-item:focus-visible,
+.editor-row:focus-visible,
+.zigzag-node:focus-visible,
+.quick-note-item:focus-visible,
+.mood-group-btn:focus-visible,
+.mood-word-btn:focus-visible,
+.mood-intensity-btn:focus-visible {
+  outline: 2px solid #38bdf8 !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.28) !important;
 }
 
 @media (max-width: 960px) {

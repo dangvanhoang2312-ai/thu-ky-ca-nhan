@@ -133,8 +133,32 @@ const state = {
   proactivePendingTomorrowTaskId: null,
   proactivePollTimerId: null,
   proactiveStatusNote: "",
+  proactiveMoodExpandedGroup: null,
+  proactiveMoodSelectedWords: [],
+  proactiveMoodIntensity: "âm ỉ",
+  dailyNotes: [],
+  dailyNotesGrouped: [],
+  dailyNoteFilterDate: "",
   lastUserActivityAt: Date.now(),
 };
+
+function getUserAddressing(prefsObj = null) {
+  const p = (prefsObj || state.prefs || {}).profile || {};
+  const name = String(p.user_name || "Hoàng").trim() || "Hoàng";
+  const gRaw = String(p.gender || "male").trim().toLowerCase();
+  const gender = (gRaw === "female" || gRaw === "nữ" || gRaw === "nu") ? "female" : "male";
+  const pronoun = gender === "female" ? "chị" : "anh";
+  const pronounCap = gender === "female" ? "Chị" : "Anh";
+  return {
+    name,
+    gender,
+    pronoun,
+    pronounCap,
+    full: `${pronoun} ${name}`,
+    fullCap: `${pronounCap} ${name}`,
+    appTitle: `Thư ký của ${name}`,
+  };
+}
 
 function classifyUrgency(targetDateStr, itemType = "task") {
   const groups = state.prefs?.groups || {};
@@ -158,7 +182,7 @@ function classifyUrgency(targetDateStr, itemType = "task") {
   if (daysLeft >= t1Days) return { code: "tier_1", label: tiers.tier_1?.label || "Cứ từ từ", cls: "tier-1" };
   if (daysLeft >= t2Days) return { code: "tier_2", label: tiers.tier_2?.label || "Chuẩn bị dần đi", cls: "tier-2" };
   if (daysLeft >= t3Days) return { code: "tier_3", label: tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi", cls: "tier-3" };
-  return { code: "tier_4", label: tiers.tier_4?.label || "Em nhắc anh", cls: "tier-4" };
+  return { code: "tier_4", label: tiers.tier_4?.label || `Em nhắc ${getUserAddressing().pronoun}`, cls: "tier-4" };
 }
 
 function priorityLabel(p) {
@@ -168,7 +192,7 @@ function priorityLabel(p) {
     1: tiers.tier_1?.label || "Cứ từ từ",
     2: tiers.tier_2?.label || "Chuẩn bị dần đi",
     3: tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi",
-    4: tiers.tier_4?.label || "Em nhắc anh",
+    4: tiers.tier_4?.label || `Em nhắc ${getUserAddressing().pronoun}`,
   };
   return map[n];
 }
@@ -1019,6 +1043,7 @@ function switchMainTab(tabName) {
     reloadCurrentScheduleScope();
   } else if (tabName === "ai") {
     loadKnowledgeReview();
+    loadDailyNotes();
   }
 }
 
@@ -3091,6 +3116,7 @@ function renderZigzagRoadmap(blocks) {
               : "";
           return `
             <div class="zigzag-node ${colorCls} ${isDone ? "is-done" : ""} ${isUntimed ? "is-untimed" : ""}"
+                 tabindex="0"
                  style="grid-column:${cardCol};grid-row:1;"
                  draggable="true"
                  data-zz-idx="${flatIdx}"
@@ -3477,7 +3503,7 @@ function renderTimeline(blocks) {
         : `<div class="tl-title ${textEditKey ? "tl-title-editable" : ""}" ${textEditKey ? `ondblclick="openInlineTextEdit('${safeEditKey}', event)" title="Double-click hoặc bấm bút chì để sửa chữ"` : ""}>${esc(b.title)}</div>`;
 
       return `
-        <div class="tl-item ${urg.cls} ${isDone ? "is-done" : ""}" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
+        <div class="tl-item ${urg.cls} ${isDone ? "is-done" : ""}" tabindex="0" ${isItem ? `data-ctx-type="schedule" data-ctx-id="${b.item_id}"` : ""}>
           <div class="tl-body">
             <div class="tl-title-row">
               ${renderStatusRingSvg(isDone, isNowActive)}
@@ -3669,7 +3695,7 @@ function renderUntimed(items) {
            </div>`
         : `<div class="tl-title-editable" ondblclick="openInlineTextEdit('${editKey}', event)">${isElearningBlock(i) ? '<span class="badge-elearning">E-learning</span> ' : ""}<span class="prio-pill ${urg.cls}">${esc(urg.label)}</span> ${esc(i.title)}</div>`;
       return `
-      <div class="editor-row ${urg.cls} ${i.status === "done" ? "is-done" : ""}" data-ctx-type="schedule" data-ctx-id="${i.id}">
+      <div class="editor-row ${urg.cls} ${i.status === "done" ? "is-done" : ""}" tabindex="0" data-ctx-type="schedule" data-ctx-id="${i.id}">
         <div class="tl-body">
           ${titleHtml}
           <div class="tl-sub"><span class="tl-est-time">Chưa gán giờ (${i.duration_minutes || 60}p)</span></div>
@@ -5402,7 +5428,7 @@ async function loadAllInitialData() {
   syncDateIfMidnightPassed();
   await loadPreferences();
   await loadGoalsContext();
-  await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadGeminiConfig()]);
+  await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadDailyNotes(), loadGeminiConfig()]);
 }
 
 /* ==================== PHASE 2 UX: FOCUS POMODORO PILL & COMMAND PALETTE (CTRL+K) ==================== */
@@ -5419,7 +5445,7 @@ function renderFocusTimerUi() {
   if (!ft.active) {
     pill.classList.add("hidden");
     hair?.classList.add("hidden");
-    document.title = "Thư ký của Hoàng";
+    document.title = getUserAddressing().appTitle;
     return;
   }
   pill.classList.remove("hidden");
@@ -5435,7 +5461,7 @@ function renderFocusTimerUi() {
     const pct = Math.min(100, Math.max(0, ((ft.totalSec - ft.remainingSec) / Math.max(1, ft.totalSec)) * 100));
     fill.style.width = `${pct.toFixed(1)}%`;
   }
-  document.title = `${mmss} • ${ft.title || "Thư ký của Hoàng"}`;
+  document.title = `${mmss} • ${ft.title || getUserAddressing().appTitle}`;
 }
 
 function stopFocusTimer(silent = false) {
@@ -5496,7 +5522,7 @@ function getCommandPaletteCommands() {
   return [
     { id: "tab_schedule", label: "Chuyển sang tab Lịch trình", hint: "Phím 1", run: () => switchMainTab("schedule") },
     { id: "tab_analytics", label: "Chuyển sang tab Hiệu suất", hint: "Phím 2", run: () => switchMainTab("analytics") },
-    { id: "tab_ai", label: "Chuyển sang tab Phản hồi AI", hint: "Phím 3", run: () => switchMainTab("ai") },
+    { id: "tab_ai", label: "Chuyển sang tab Ghi chú", hint: "Phím 3", run: () => switchMainTab("ai") },
     {
       id: "focus_25",
       label: "Bắt đầu tập trung 25p (Việc ưu tiên)",
@@ -5756,12 +5782,23 @@ function applyPreferencesToUI(prefs) {
     const el = document.getElementById(id);
     if (el && val) el.textContent = val;
   };
+  const addr = getUserAddressing(prefs);
+  if (!state.focusTimer?.active) {
+    document.title = addr.appTitle;
+  }
+  const brandEl = document.querySelector(".brand-title");
+  if (brandEl) brandEl.textContent = addr.appTitle;
+  const settingsBrand = document.getElementById("settings-brand-name");
+  if (settingsBrand) settingsBrand.textContent = addr.appTitle;
+  const profPrev = document.getElementById("pref-profile-preview");
+  if (profPrev) profPrev.textContent = `Thư ký sẽ gọi: ${addr.full}`;
+
   setText("leg-fixed", groups.fixed?.label || "Hàng ngày");
   setText("leg-deadline", groups.deadline?.label || "Deadline");
   setText("leg-tier1", tiers.tier_1?.label || "Cứ từ từ");
   setText("leg-tier2", tiers.tier_2?.label || "Chuẩn bị dần đi");
   setText("leg-tier3", tiers.tier_3?.label || "Sắp tới rồi, sắp tới rồi");
-  setText("leg-tier4", tiers.tier_4?.label || "Em nhắc anh");
+  setText("leg-tier4", tiers.tier_4?.label || `Em nhắc ${addr.pronoun}`);
 
   document.body.classList.remove("font-compact", "font-large", "density-compact", "density-comfortable");
   if (disp.font_scale === "compact") document.body.classList.add("font-compact");
@@ -5777,6 +5814,7 @@ function applyPreferencesToUI(prefs) {
   document.getElementById("zigzag-roadmap-panel")?.classList.toggle("hidden", disp.show_zigzag === false);
   document.getElementById("analytics-history-panel")?.classList.toggle("hidden", disp.show_history === false);
   document.getElementById("knowledge-review-panel")?.classList.toggle("hidden", disp.show_knowledge_review === false);
+  document.querySelector(".ai-split-grid")?.classList.toggle("no-kr", disp.show_knowledge_review === false);
   const finEst = document.getElementById("timeline-finish-est");
   if (finEst && disp.show_finish_estimate === false) finEst.classList.add("hidden");
 
@@ -5886,6 +5924,13 @@ function populatePreferencesForm(prefs) {
   const m = prefs.model_888 || {};
   const d = prefs.display || {};
 
+  const prof = prefs.profile || {};
+  setVal("pref-profile-name", prof.user_name || "Hoàng");
+  setVal("pref-profile-gender", prof.gender === "female" ? "female" : "male");
+  const addr = getUserAddressing(prefs);
+  const profPrev = document.getElementById("pref-profile-preview");
+  if (profPrev) profPrev.textContent = `Thư ký sẽ gọi: ${addr.full}`;
+
   setVal("pref-tier1-color", t.tier_1?.color);
   setVal("pref-tier1-label", t.tier_1?.label);
   setVal("pref-tier1-days", t.tier_1?.min_days);
@@ -5933,12 +5978,18 @@ function populatePreferencesForm(prefs) {
 function collectPreferencesFromUI() {
   const val = (id, fb = "") => document.getElementById(id)?.value ?? fb;
   const chk = (id) => Boolean(document.getElementById(id)?.checked);
+  const profName = String(val("pref-profile-name", "Hoàng")).trim() || "Hoàng";
+  const profGender = val("pref-profile-gender", "male") === "female" ? "female" : "male";
   return {
+    profile: {
+      user_name: profName,
+      gender: profGender,
+    },
     urgency_tiers: {
       tier_1: { label: val("pref-tier1-label", "Cứ từ từ"), color: val("pref-tier1-color", "#94a3b8"), min_days: Number(val("pref-tier1-days", 16)) },
       tier_2: { label: val("pref-tier2-label", "Chuẩn bị dần đi"), color: val("pref-tier2-color", "#2dd4bf"), min_days: Number(val("pref-tier2-days", 8)) },
       tier_3: { label: val("pref-tier3-label", "Sắp tới rồi, sắp tới rồi"), color: val("pref-tier3-color", "#38bdf8"), min_days: Number(val("pref-tier3-days", 4)) },
-      tier_4: { label: val("pref-tier4-label", "Em nhắc anh"), color: val("pref-tier4-color", "#f59e0b"), min_days: 0 },
+      tier_4: { label: val("pref-tier4-label", `Em nhắc ${profGender === "female" ? "chị" : "anh"}`), color: val("pref-tier4-color", "#f59e0b"), min_days: 0 },
     },
     groups: {
       fixed: { label: val("pref-group-fixed-label", "Hàng ngày"), color: val("pref-group-fixed-color", "#a78bfa") },
@@ -6015,6 +6066,20 @@ function setupPreferencesHandlers() {
   document.querySelectorAll("#settings-tabs .settings-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchSettingsTab(btn.dataset.stab));
   });
+
+  const refreshProfilePreview = () => {
+    const nm = String(document.getElementById("pref-profile-name")?.value || "Hoàng").trim() || "Hoàng";
+    const gd = document.getElementById("pref-profile-gender")?.value === "female" ? "female" : "male";
+    const pr = gd === "female" ? "chị" : "anh";
+    const prevEl = document.getElementById("pref-profile-preview");
+    if (prevEl) prevEl.textContent = `Thư ký sẽ gọi: ${pr} ${nm}`;
+    const t4Input = document.getElementById("pref-tier4-label");
+    if (t4Input && (t4Input.value === "Em nhắc anh" || t4Input.value === "Em nhắc chị")) {
+      t4Input.value = `Em nhắc ${pr}`;
+    }
+  };
+  document.getElementById("pref-profile-name")?.addEventListener("input", refreshProfilePreview);
+  document.getElementById("pref-profile-gender")?.addEventListener("change", refreshProfilePreview);
 
   const handleSavePrefs = async () => {
     try {
@@ -6386,7 +6451,7 @@ function paintVoiceApprovalBanner() {
           <input type="text" class="voice-approval-title-input" id="va-title-${idx}" value="${esc(it.title)}" title="Có thể sửa chính tả trước khi bấm Ôkê — AI sẽ tự học" />
           <select class="voice-approval-goal-sel" id="va-goal-${idx}" title="Mục tiêu liên quan">${goalOpts}</select>
           <div class="voice-approval-actions">
-            <button type="button" class="btn btn-success btn-sm" onclick="approveVoiceProposalItem(${idx})">Ôkê</button>
+            <button type="button" class="btn btn-success btn-sm" ${pend.items.length === 1 ? 'data-kbd-confirm="true"' : ""} onclick="approveVoiceProposalItem(${idx})">Ôkê</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="discardVoiceProposalItem(${idx})">Vứt</button>
           </div>
         </div>
@@ -6397,7 +6462,7 @@ function paintVoiceApprovalBanner() {
   const batchHtml =
     pend.items.length > 1
       ? `<div class="row-actions" style="margin:0;">
-           <button type="button" class="btn btn-success btn-sm" onclick="approveAllVoiceProposals()">Ôkê tất cả (${pend.items.length})</button>
+           <button type="button" class="btn btn-success btn-sm" data-kbd-confirm="true" onclick="approveAllVoiceProposals()">Ôkê tất cả (${pend.items.length})</button>
            <button type="button" class="btn btn-ghost btn-sm" onclick="discardAllVoiceProposals()">Vứt tất cả</button>
          </div>`
       : "";
@@ -6557,6 +6622,15 @@ window.deleteLexiconItem = async (id) => {
   await loadVoiceLexicon();
 };
 
+const MOOD_GROUPS_CATALOG = [
+  { key: "roi_boi", label: "Rối bời & Mông lung", words: ["Chơi vơi", "Mông lung", "Lửng lơ", "Ngổn ngang", "Bế tắc", "Giằng xé"] },
+  { key: "buon", label: "Buồn & Tổn thương", words: ["Hụt hẫng", "Tủi thân", "Chạnh lòng", "Trống rỗng", "Day dứt", "Ngậm ngùi"] },
+  { key: "tuc_gian", label: "Tức giận & Khó chịu", words: ["Ấm ức", "Bứt rứt", "Ngột ngạt", "Bức bối", "Phẫn uất", "Hậm hực"] },
+  { key: "lo_au", label: "Lo âu & Sợ hãi", words: ["Bất an", "Thấp thỏm", "Hoang mang", "E dè", "Choáng ngợp"] },
+  { key: "binh_yen", label: "Bình yên & Tích cực", words: ["Nhẹ nhõm", "Thanh thản", "Lâng lâng", "Mãn nguyện", "Hứng khởi", "Đồng điệu"] },
+];
+const MOOD_INTENSITY_LIST = ["thoáng qua", "âm ỉ", "trào dâng", "dữ dội"];
+
 /* ==================== PROACTIVE FLOW ASSISTANT (BOTTOM-LEFT CORNER) & DAY/WEEK/MONTH PERF ==================== */
 function renderProactiveCornerCard() {
   const card = document.getElementById("proactive-corner-card");
@@ -6606,12 +6680,13 @@ function renderProactiveCornerCard() {
   if (prompt.type === "sleep_warning" && prompt.severity) {
     card.classList.add(`sleep-tier-${prompt.severity}`);
   }
+  const addr = getUserAddressing();
   let bodyHtml = "";
   if (prompt.type === "sleep_warning") {
     bodyHtml = `
       <div class="proactive-corner-msg"><strong>${esc(prompt.title || "Cảnh báo giấc ngủ")}</strong><br/>${esc(prompt.message)}</div>
       <div class="proactive-btn-grid">
-        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveStatus('sleep')">Ghi nhận bắt đầu Ngủ</button>
+        <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitProactiveStatus('sleep')">Ghi nhận bắt đầu Ngủ</button>
         <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Đã hiểu, chuẩn bị ngủ</button>
       </div>
     `;
@@ -6629,11 +6704,11 @@ function renderProactiveCornerCard() {
     bodyHtml = `
       <div class="proactive-corner-msg">
         <strong>${esc(prompt.title || "Đề xuất Ngủ bù trưa")}</strong><br/>
-        Đêm qua ngủ ~${esc(String(prompt.last_night_sleep_hours ?? "≤5"))}h. Chèn Ngủ bù khung <strong>${esc(slotText)}</strong> nhé anh?
+        Đêm qua ngủ ~${esc(String(prompt.last_night_sleep_hours ?? "≤5"))}h. Chèn Ngủ bù khung <strong>${esc(slotText)}</strong> nhé ${esc(addr.full)}?
       </div>
       <div class="proactive-btn-grid" style="margin-bottom:4px;">${pillsHtml}</div>
       <div class="proactive-btn-grid">
-        <button type="button" class="btn btn-primary btn-xs" onclick="submitNapSuggestion('accept')">Ôkê</button>
+        <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitNapSuggestion('accept')">Ôkê</button>
         <button type="button" class="btn btn-ghost btn-xs" onclick="submitNapSuggestion('dismiss')">Vứt</button>
       </div>
     `;
@@ -6647,7 +6722,7 @@ function renderProactiveCornerCard() {
           <input type="time" id="pro-sd-end" value="${esc(prompt.end_time === "24:00" ? "23:59" : (prompt.end_time || "06:00"))}" style="font-size:0.75rem;padding:3px 6px;flex:1;" />
         </div>
         <div class="proactive-btn-grid">
-          <button type="button" class="btn btn-primary btn-xs" onclick="submitShutdownSleep('adjust')">Lưu giờ ngủ</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitShutdownSleep('adjust')">Lưu giờ ngủ</button>
           <button type="button" class="btn btn-ghost btn-xs" onclick="toggleShutdownSleepEdit(false)">Hủy</button>
         </div>
       `;
@@ -6655,18 +6730,21 @@ function renderProactiveCornerCard() {
       bodyHtml = `
         <div class="proactive-corner-msg">${esc(prompt.message)}</div>
         <div class="proactive-btn-grid">
-          <button type="button" class="btn btn-primary btn-xs" onclick="submitShutdownSleep('confirm')">Ôkê</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitShutdownSleep('confirm')">Ôkê</button>
           <button type="button" class="btn btn-secondary btn-xs" onclick="toggleShutdownSleepEdit(true)">Chỉnh lại</button>
         </div>
       `;
     }
   } else if (prompt.type === "status_check") {
     bodyHtml = `
-      <div class="proactive-corner-msg">${esc(prompt.message || "Hiện tại anh đang làm gì?")}</div>
+      <div class="proactive-corner-msg">${esc(prompt.message || `Hiện tại ${addr.full} đang làm gì?`)}</div>
       <div class="proactive-btn-grid">
         <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('sleep')">Cố định / Ngủ</button>
         <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveStatus('work')">Học tập &amp; Làm việc</button>
         <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('free')">Sinh hoạt &amp; Rảnh</button>
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" class="btn btn-ghost btn-xs" onclick="openManualMoodCheckin()">Ghi cảm xúc</button>
       </div>
     `;
   } else if (prompt.type === "idle_gap") {
@@ -6689,7 +6767,7 @@ function renderProactiveCornerCard() {
             .join("")}
         </div>
         <div class="proactive-btn-grid">
-          <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveGapChunks()">Lưu tất cả khung (${chunks.length})</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitProactiveGapChunks()">Lưu tất cả khung (${chunks.length})</button>
           <button type="button" class="btn btn-ghost btn-xs" onclick="toggleProactiveGapSplit(false)">Gộp lại 1 nhóm</button>
         </div>
       `
@@ -6708,9 +6786,9 @@ function renderProactiveCornerCard() {
   } else if (prompt.type === "task_check") {
     if (state.proactivePendingTomorrowTaskId === prompt.task_id) {
       bodyHtml = `
-        <div class="proactive-corner-msg">${esc(prompt.follow_up_msg || "Đẩy vào hôm sau nhé anh?")}</div>
+        <div class="proactive-corner-msg">${esc(prompt.follow_up_msg || `Đẩy vào hôm sau nhé ${addr.full}?`)}</div>
         <div class="proactive-btn-grid">
-          <button type="button" class="btn btn-primary btn-xs" onclick="confirmPushTaskTomorrow(${prompt.task_id}, true)">Ôkê</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="confirmPushTaskTomorrow(${prompt.task_id}, true)">Ôkê</button>
           <button type="button" class="btn btn-ghost btn-xs" onclick="confirmPushTaskTomorrow(${prompt.task_id}, false)">Vứt</button>
         </div>
       `;
@@ -6728,22 +6806,63 @@ function renderProactiveCornerCard() {
     bodyHtml = `
       <div class="proactive-corner-msg">${esc(prompt.message)}</div>
       <div class="proactive-btn-grid">
-        <button type="button" class="btn btn-primary btn-xs" onclick="openDailySummaryFromProactive('${esc(prompt.target_date || "")}')">Tổng kết ngay (15p)</button>
+        <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="openDailySummaryFromProactive('${esc(prompt.target_date || "")}')">Tổng kết ngay (15p)</button>
         <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Để lát nữa</button>
       </div>
     `;
   } else if (prompt.type === "mood_check") {
+    const picked = Array.isArray(state.proactiveMoodSelectedWords) ? state.proactiveMoodSelectedWords : [];
+    const expKey = state.proactiveMoodExpandedGroup || "";
+    const curInt = state.proactiveMoodIntensity || "âm ỉ";
+
+    const groupsHtml = MOOD_GROUPS_CATALOG.map((g) => {
+      const cnt = g.words.filter((w) => picked.includes(w)).length;
+      const isExp = expKey === g.key;
+      return `
+        <button type="button" class="mood-group-btn ${isExp ? "is-expanded" : ""} ${cnt ? "has-picked" : ""}" onclick="toggleMoodGroup('${g.key}')">
+          <span>${esc(g.label)}</span>
+          ${cnt ? `<span class="mood-group-count">${cnt}</span>` : ""}
+        </button>
+      `;
+    }).join("");
+
+    const activeGrp = MOOD_GROUPS_CATALOG.find((g) => g.key === expKey);
+    const drawerHtml = activeGrp
+      ? `<div class="mood-words-drawer">
+           ${activeGrp.words
+             .map(
+               (w) =>
+                 `<button type="button" class="mood-word-btn ${picked.includes(w) ? "is-selected" : ""}" onclick="toggleMoodWord('${esc(w)}')">${esc(w)}</button>`
+             )
+             .join("")}
+         </div>`
+      : "";
+
+    const phraseTxt = picked.length === 2 ? `Vừa ${picked[0]} vừa ${picked[1]}` : (picked[0] || "");
+    const selectedHtml = picked.length
+      ? `
+        <div class="mood-selected-bar">
+          <span><strong>${esc(phraseTxt)}</strong></span>
+          <button type="button" class="btn-link" onclick="clearNuancedMoodSelection()">Bỏ chọn</button>
+        </div>
+        <div class="mood-intensity-row">
+          ${MOOD_INTENSITY_LIST.map(
+            (iv) =>
+              `<button type="button" class="mood-intensity-btn ${curInt === iv ? "is-active" : ""}" onclick="selectMoodIntensity('${esc(iv)}')">${esc(iv)}</button>`
+          ).join("")}
+        </div>
+        <div class="proactive-btn-grid">
+          <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitNuancedProactiveMood()">Ôkê</button>
+          <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Để sau</button>
+        </div>
+      `
+      : `<div class="muted-xs">Chọn 1 nhóm để xổ từ, có thể ghép chéo tối đa 2 từ.</div>`;
+
     bodyHtml = `
-      <div class="proactive-corner-msg">${esc(prompt.message || "Lúc này trạng thái và cảm xúc của anh thế nào?")}</div>
-      <div class="proactive-btn-grid">
-        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveMood('focused')">Tập trung</button>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveMood('happy')">Vui / Khỏe</button>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveMood('calm')">Ổn</button>
-        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('tired')">Mệt</button>
-        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('stressed')">Áp lực</button>
-        <button type="button" class="btn btn-ghost btn-xs" onclick="submitProactiveMood('distracted')">Xao nhãng</button>
-      </div>
-      <input type="text" id="pro-mood-note" placeholder="Ghi nhanh vài chữ (tùy chọn)..." style="font-size:0.75rem;padding:4px 7px;" />
+      <div class="proactive-corner-msg">${esc(prompt.message || `Lúc này ${addr.full} đang cảm thấy thế nào?`)}</div>
+      <div class="mood-groups-grid">${groupsHtml}</div>
+      ${drawerHtml}
+      ${selectedHtml}
     `;
   }
 
@@ -7021,7 +7140,7 @@ window.submitProactiveTaskCheck = async (taskId, decision) => {
     if (decision === "not_done" && res.ask_push_tomorrow) {
       state.proactivePendingTomorrowTaskId = taskId;
       if (state.proactivePrompt) {
-        state.proactivePrompt.follow_up_msg = `${res.message} ${res.follow_up_question || "Đẩy vào hôm sau nhé anh?"}`;
+        state.proactivePrompt.follow_up_msg = `${res.message} ${res.follow_up_question || `Đẩy vào hôm sau nhé ${getUserAddressing().full}?`}`;
       }
       renderProactiveCornerCard();
     } else {
@@ -7069,6 +7188,69 @@ window.openDailySummaryFromProactive = async (targetDate) => {
   await generateAndShowDailySummary();
 };
 
+window.openManualMoodCheckin = () => {
+  const addr = getUserAddressing();
+  state.proactiveMoodExpandedGroup = null;
+  state.proactiveMoodSelectedWords = [];
+  state.proactiveMoodIntensity = "âm ỉ";
+  state.proactiveCollapsed = false;
+  state.proactivePrompt = {
+    type: "mood_check",
+    message: `Lúc này ${addr.full} đang cảm thấy thế nào?`,
+  };
+  renderProactiveCornerCard();
+};
+
+window.toggleMoodGroup = (groupKey) => {
+  state.proactiveMoodExpandedGroup = state.proactiveMoodExpandedGroup === groupKey ? null : groupKey;
+  renderProactiveCornerCard();
+};
+
+window.toggleMoodWord = (word) => {
+  const cur = Array.isArray(state.proactiveMoodSelectedWords) ? [...state.proactiveMoodSelectedWords] : [];
+  const idx = cur.indexOf(word);
+  if (idx >= 0) {
+    cur.splice(idx, 1);
+  } else if (cur.length < 2) {
+    cur.push(word);
+  } else {
+    cur[0] = cur[1];
+    cur[1] = word;
+  }
+  state.proactiveMoodSelectedWords = cur;
+  renderProactiveCornerCard();
+};
+
+window.selectMoodIntensity = (val) => {
+  state.proactiveMoodIntensity = val;
+  renderProactiveCornerCard();
+};
+
+window.clearNuancedMoodSelection = () => {
+  state.proactiveMoodSelectedWords = [];
+  renderProactiveCornerCard();
+};
+
+window.submitNuancedProactiveMood = async () => {
+  const words = Array.isArray(state.proactiveMoodSelectedWords) ? state.proactiveMoodSelectedWords : [];
+  if (!words.length) return;
+  const intensity = state.proactiveMoodIntensity || "âm ỉ";
+  try {
+    const res = await api("/api/proactive/mood", {
+      method: "POST",
+      body: JSON.stringify({ words, intensity }),
+    });
+    state.proactivePrompt = null;
+    state.proactiveMoodExpandedGroup = null;
+    state.proactiveMoodSelectedWords = [];
+    state.proactiveMoodIntensity = "âm ỉ";
+    renderProactiveCornerCard();
+    showBanner(`Đã lưu cảm xúc: ${res.phrase || res.label_vi} (${res.intensity || intensity})`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
 window.submitProactiveMood = async (moodLabel) => {
   const note = document.getElementById("pro-mood-note")?.value?.trim() || "";
   try {
@@ -7083,6 +7265,315 @@ window.submitProactiveMood = async (moodLabel) => {
     showBanner(err.message, true);
   }
 };
+
+/* ==================== TAB 3: MINIMALIST DAILY NOTES ==================== */
+async function loadDailyNotes() {
+  const listEl = document.getElementById("quick-notes-list");
+  if (!listEl) return;
+  const todayBadge = document.getElementById("quick-note-today-badge");
+  if (todayBadge) todayBadge.textContent = formatDayMonth(getLocalDateStr());
+  const fd = state.dailyNoteFilterDate || "";
+  const url = fd ? `/api/journal/daily-notes?note_date=${encodeURIComponent(fd)}` : "/api/journal/daily-notes";
+  try {
+    const res = await api(url);
+    state.dailyNotes = res.items || [];
+    state.dailyNotesGrouped = res.grouped || [];
+    renderDailyNotes();
+  } catch (_) {}
+}
+
+function renderDailyNotes() {
+  const listEl = document.getElementById("quick-notes-list");
+  if (!listEl) return;
+  const groups = state.dailyNotesGrouped || [];
+  if (!groups.length) {
+    listEl.innerHTML = `<div class="empty-state">Chưa có ghi chú nào.</div>`;
+    return;
+  }
+  listEl.innerHTML = groups
+    .map((grp) => {
+      const dateLbl = formatDayMonth(grp.note_date);
+      const itemsHtml = (grp.notes || [])
+        .map((n) => {
+          const hm = (n.created_at || "").slice(11, 16) || "";
+          return `
+            <div class="quick-note-item" tabindex="0" data-note-id="${n.id}">
+              <div class="quick-note-content">${esc(n.content)}</div>
+              <div class="quick-note-meta">
+                <span class="muted-xs">${esc(dateLbl)}${hm ? ` • ${esc(hm)}` : ""}</span>
+                <div class="quick-note-actions">
+                  <button type="button" class="btn-icon" onclick="editQuickDailyNote(${n.id})" title="Sửa ghi chú">${svgIcon("edit", true)}</button>
+                  <button type="button" class="btn-icon" onclick="deleteQuickDailyNote(${n.id}, this)" title="Xóa ghi chú">${svgIcon("x", true)}</button>
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div class="quick-note-date-group">
+          <div class="quick-note-date-head">${esc(dateLbl)}</div>
+          ${itemsHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function saveQuickDailyNote() {
+  const inp = document.getElementById("quick-note-input");
+  if (!inp) return;
+  const content = (inp.value || "").trim();
+  if (!content) return;
+  try {
+    const fd = state.dailyNoteFilterDate || getLocalDateStr();
+    await api("/api/journal/daily-notes", {
+      method: "POST",
+      body: JSON.stringify({ content, note_date: fd }),
+    });
+    inp.value = "";
+    await loadDailyNotes();
+    showBanner(`Đã lưu ghi chú ngày ${formatDayMonth(fd)}`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+}
+
+window.editQuickDailyNote = async (noteId) => {
+  const found = (state.dailyNotes || []).find((n) => Number(n.id) === Number(noteId));
+  if (!found) return;
+  const next = window.prompt("Sửa nội dung ghi chú:", found.content || "");
+  if (next === null) return;
+  const clean = next.trim();
+  if (!clean) return;
+  try {
+    await api(`/api/journal/daily-notes/${noteId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content: clean }),
+    });
+    await loadDailyNotes();
+    showBanner("Đã cập nhật ghi chú.");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deleteQuickDailyNote = (noteId, btnEl) => {
+  requestConfirmDelete(btnEl, async () => {
+    await api(`/api/journal/daily-notes/${noteId}`, { method: "DELETE" });
+    await loadDailyNotes();
+    showBanner("Đã xóa ghi chú.");
+  });
+};
+
+function setupQuickNotesHandlers() {
+  document.getElementById("btn-save-quick-note")?.addEventListener("click", saveQuickDailyNote);
+  document.getElementById("quick-note-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      saveQuickDailyNote();
+    }
+  });
+  const filterInp = document.getElementById("quick-note-filter-date");
+  const clearBtn = document.getElementById("btn-clear-note-filter");
+  filterInp?.addEventListener("change", async () => {
+    state.dailyNoteFilterDate = filterInp.value || "";
+    clearBtn?.classList.toggle("hidden", !state.dailyNoteFilterDate);
+    await loadDailyNotes();
+  });
+  clearBtn?.addEventListener("click", async () => {
+    state.dailyNoteFilterDate = "";
+    if (filterInp) filterInp.value = "";
+    clearBtn.classList.add("hidden");
+    await loadDailyNotes();
+  });
+}
+
+/* ==================== APP-WIDE ARROW KEY & ENTER NAVIGATION ==================== */
+function _isElemVisible(el) {
+  if (!el || !el.isConnected) return false;
+  if (el.disabled || el.closest(".hidden")) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function _getKeyboardNavScope() {
+  const delPop = document.getElementById("delete-confirm-popover");
+  if (delPop && !delPop.classList.contains("hidden")) return delPop;
+  const conflictM = document.getElementById("conflict-confirm-modal");
+  if (conflictM && !conflictM.classList.contains("hidden")) return conflictM;
+
+  const modalIds = ["quick-edit-modal", "settings-modal", "goals-modal", "summary-modal", "onboarding-modal", "pin-lock-screen"];
+  for (const id of modalIds) {
+    const m = document.getElementById(id);
+    if (m && !m.classList.contains("hidden")) return m;
+  }
+  return document;
+}
+
+function _collectNavItems(scope) {
+  const selector = [
+    "button",
+    ".main-nav-tab",
+    ".scope-tab",
+    ".perf-scope-tab",
+    ".settings-tab",
+    ".tl-item[tabindex]",
+    ".editor-row[tabindex]",
+    ".zigzag-node[tabindex]",
+    ".quick-note-item[tabindex]",
+    ".mood-group-btn",
+    ".mood-word-btn",
+    ".mood-intensity-btn",
+  ].join(",");
+
+  const seen = new Set();
+  const list = [];
+  if (scope === document) {
+    const roots = [
+      document.getElementById("proactive-corner-card"),
+      document.getElementById("voice-approval-banner"),
+      document.querySelector(".topbar"),
+      document.getElementById("main-view-tabs"),
+      document.querySelector(".main-tab-pane.active"),
+      document.getElementById("proactive-corner-mini"),
+    ].filter((r) => r && !r.classList.contains("hidden"));
+    for (const root of roots) {
+      root.querySelectorAll(selector).forEach((el) => {
+        if (!seen.has(el) && _isElemVisible(el)) {
+          seen.add(el);
+          list.push(el);
+        }
+      });
+    }
+  } else {
+    scope.querySelectorAll(selector).forEach((el) => {
+      if (!seen.has(el) && _isElemVisible(el)) {
+        seen.add(el);
+        list.push(el);
+      }
+    });
+  }
+  return list;
+}
+
+function _moveArrowFocus(dirKey) {
+  const scope = _getKeyboardNavScope();
+  const items = _collectNavItems(scope);
+  if (!items.length) return false;
+
+  document.body.classList.add("kbd-nav-active");
+  const active = document.activeElement;
+  if (!active || !items.includes(active)) {
+    const first = dirKey === "ArrowUp" || dirKey === "ArrowLeft" ? items[items.length - 1] : items[0];
+    first.focus();
+    first.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return true;
+  }
+
+  const cur = active.getBoundingClientRect();
+  const cx = cur.left + cur.width / 2;
+  const cy = cur.top + cur.height / 2;
+
+  let best = null;
+  let bestScore = Infinity;
+
+  for (const el of items) {
+    if (el === active) continue;
+    const r = el.getBoundingClientRect();
+    const ex = r.left + r.width / 2;
+    const ey = r.top + r.height / 2;
+    const dx = ex - cx;
+    const dy = ey - cy;
+
+    let valid = false;
+    let primary = 0;
+    let cross = 0;
+    if (dirKey === "ArrowRight") {
+      valid = dx > 4;
+      primary = dx;
+      cross = Math.abs(dy);
+    } else if (dirKey === "ArrowLeft") {
+      valid = dx < -4;
+      primary = -dx;
+      cross = Math.abs(dy);
+    } else if (dirKey === "ArrowDown") {
+      valid = dy > 4;
+      primary = dy;
+      cross = Math.abs(dx);
+    } else if (dirKey === "ArrowUp") {
+      valid = dy < -4;
+      primary = -dy;
+      cross = Math.abs(dx);
+    }
+    if (!valid) continue;
+
+    const weight = (dirKey === "ArrowLeft" || dirKey === "ArrowRight") ? 3.5 : 2.5;
+    const score = primary + cross * weight;
+    if (score < bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  if (!best) {
+    const idx = items.indexOf(active);
+    const step = (dirKey === "ArrowUp" || dirKey === "ArrowLeft") ? -1 : 1;
+    best = items[(idx + step + items.length) % items.length];
+  }
+
+  if (best) {
+    best.focus();
+    best.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return true;
+  }
+  return false;
+}
+
+function _activateFocusedOrConfirm() {
+  const scope = _getKeyboardNavScope();
+  const active = document.activeElement;
+  if (active && scope.contains(active) && _isElemVisible(active)) {
+    if (active.tagName === "BUTTON" || active.classList.contains("mood-group-btn") || active.classList.contains("mood-word-btn") || active.classList.contains("mood-intensity-btn")) {
+      active.click();
+      return true;
+    }
+    if (active.classList.contains("zigzag-node")) {
+      const edBtn = active.querySelector(".zigzag-node-edit");
+      if (edBtn) edBtn.click();
+      else active.click();
+      return true;
+    }
+    if (active.classList.contains("tl-item") || active.classList.contains("editor-row")) {
+      const actBtn = active.querySelector(".check-btn, .tl-btn-edit-text, button");
+      if (actBtn) actBtn.click();
+      else active.click();
+      return true;
+    }
+  }
+
+  const prioritySelectors = [
+    "#delete-confirm-popover:not(.hidden) [data-kbd-confirm='true']",
+    "#conflict-confirm-modal:not(.hidden) [data-kbd-confirm='true']",
+    "#voice-approval-banner:not(.hidden) [data-kbd-confirm='true']",
+    "#proactive-corner-card:not(.hidden) [data-kbd-confirm='true']",
+    ".overlay:not(.hidden) [data-kbd-confirm='true']",
+  ];
+  for (const sel of prioritySelectors) {
+    const btn = document.querySelector(sel);
+    if (btn && _isElemVisible(btn)) {
+      btn.click();
+      return true;
+    }
+  }
+  return false;
+}
+
+function setupKeyboardNavigation() {
+  window.addEventListener("pointerdown", () => {
+    document.body.classList.remove("kbd-nav-active");
+  }, { passive: true });
+}
 
 async function pollProactivePrompt(forceStatus = false) {
   try {
@@ -7142,10 +7633,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupQAHandlers();
   setupGeminiHandlers();
   setupNotesHandlers();
+  setupQuickNotesHandlers();
   setupRightClickContextMenu();
   setupPhase2Enhancements();
   setupPreferencesHandlers();
   setupProactiveAssistant();
+  setupKeyboardNavigation();
 
   document.getElementById("btn-conflict-allow-override")?.addEventListener("click", window.confirmFlexibleRoutineOverride);
   document.getElementById("btn-conflict-use-free")?.addEventListener("click", window.applySuggestedFreeSlot);
@@ -7278,8 +7771,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeQuickEditModal();
       closeCommandPalette();
       closeConflictModal();
+      closeSettingsModal();
+      closeGoalsModal();
+      closeSummaryModal();
       clearRulerSelection();
       document.getElementById("custom-cal-popover")?.classList.add("hidden");
+      const proCard = document.getElementById("proactive-corner-card");
+      if (proCard && !proCard.classList.contains("hidden")) {
+        window.collapseProactiveCard?.();
+      }
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
@@ -7292,7 +7792,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     const active = document.activeElement;
     const isTyping =
       active &&
-      (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT");
+      (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT" || active.isContentEditable);
+    const isCmdOpen = !document.getElementById("cmd-palette-modal")?.classList.contains("hidden");
+
+    if (!isTyping && !isCmdOpen && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+        if (_moveArrowFocus(e.key)) {
+          e.preventDefault();
+          return;
+        }
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        if (_activateFocusedOrConfirm()) {
+          e.preventDefault();
+          return;
+        }
+      }
+    }
     const isAnalyticsActive = Boolean(document.querySelector('[data-tab-panel="analytics"].active'));
     const hasNativeTextSel = Boolean(window.getSelection && window.getSelection().toString().trim());
 

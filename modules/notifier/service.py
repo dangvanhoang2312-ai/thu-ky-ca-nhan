@@ -10,6 +10,7 @@ from fastapi import APIRouter
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext
+from core.preferences import get_user_addressing
 from modules.notifier.toast import (
     build_proactive_toast_payload,
     send_windows_toast,
@@ -25,6 +26,10 @@ class NotifierService:
         self.send_os_toast = send_os_toast
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _addr(self) -> dict[str, str]:
+        prefs_mgr = self.ctx.get_service("preferences")
+        return get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})
 
     def _already_sent(self, dedup_key: str) -> bool:
         with self.ctx.db.session() as conn:
@@ -54,6 +59,7 @@ class NotifierService:
                 message=message,
                 app_id=self.ctx.config.app_id,
                 on_click_url=url,
+                display_name=self._addr()["app_title"],
             )
         if dedup_key:
             self._record_sent(dedup_key, f"{title}: {message}")
@@ -97,11 +103,12 @@ class NotifierService:
                     dispatched.append({"type": "due_task", "title": title, "message": msg})
 
         # 2. Notify when entering an optimized free slot with a Current-Goals suggestion
+        addr = self._addr()
         for free_b in data.get("free_slots", []):
             if free_b["start_min"] <= now_min < free_b["end_min"] and free_b.get("suggestion"):
                 sug = free_b["suggestion"]
                 dedup_key = f"free:{today_str}:{free_b['start_time']}"
-                title = f"Bạn đang có {free_b['end_min'] - now_min} phút rảnh"
+                title = f"{addr['full_address_cap']} đang có {free_b['end_min'] - now_min} phút rảnh"
                 msg = f"Gợi ý theo mục tiêu ({sug['goal_title']}): {sug['title']}"
                 if self.notify(title, msg, dedup_key=dedup_key):
                     dispatched.append({"type": "free_slot", "title": title, "message": msg})
@@ -153,11 +160,12 @@ class NotifierService:
 
         base_url = f"http://{self.ctx.config.host}:{self.ctx.config.port}"
         token = self.ctx.security.issue_session_token() if self.ctx.security else None
-        title = "Thư ký của Hoàng (Test thông báo)"
+        addr = self._addr()
+        title = f"{addr['app_title']} (Test thông báo)"
         msg = (
-            f"Việc tiếp theo: {na_title}. Chọn nhanh trạng thái bên dưới nhé!"
+            f"Việc tiếp theo của {addr['full_address']}: {na_title}. Chọn nhanh trạng thái bên dưới nhé!"
             if na_title
-            else "Thông báo Windows Toast 3 nút hoạt động ổn định! Chọn nhanh bên dưới để thử."
+            else f"Thông báo Windows Toast 3 nút cho {addr['full_address']} hoạt động ổn định! Chọn nhanh bên dưới để thử."
         )
         payload = build_proactive_toast_payload(
             base_url=base_url,
@@ -173,6 +181,7 @@ class NotifierService:
                 on_click_url=f"{base_url}/",
                 actions=payload["buttons"],
                 icon_path=self.ctx.config.assets_dir / "icon.png",
+                display_name=addr["app_title"],
             )
         else:
             res = {"ok": True, "method": "mock_disabled", "app_id": self.ctx.config.app_id, "error": ""}

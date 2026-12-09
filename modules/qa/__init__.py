@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext, BaseModule
+from core.preferences import get_user_addressing
 from modules.capture.gemini_client import IMAGE_EXTENSIONS
 from modules.qa.classifier import SemanticQAClassifier
 from modules.qa.diagnostics import QAError, diagnose_qa_failure
@@ -124,11 +125,14 @@ class QAService:
                     "reason": "Câu hỏi về dữ liệu cá nhân trong ứng dụng — trả lời trực tiếp từ SQLite cục bộ.",
                 }
             else:
+                prefs_mgr = self.ctx.get_service("preferences")
+                user_addr = get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})["full_address"]
                 search_res = self.search_client.answer_question(
                     cleaned_q,
                     image_path=primary_img,
                     force_mode=force_mode,
                     image_paths=all_images,
+                    user_address=user_addr,
                 )
                 from modules.voice.parser import compact_markdown, normalize_vietnamese_voice_text
 

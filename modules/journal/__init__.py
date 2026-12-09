@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from core.database import utc_now_iso
 from core.plugin_manager import AppContext, BaseModule
+from core.preferences import get_user_addressing
 from modules.capture.gemini_client import (
     GeminiConfigStore,
     _extract_json_block,
@@ -149,12 +150,25 @@ class TimeCheckinPayload(BaseModel):
     target_date: str | None = None
 
 
+class DailyNoteCreatePayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    note_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class DailyNoteUpdatePayload(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 class JournalService:
     """Automatically records daily progress events, 24h time analytics, check-ins, and summaries."""
 
     def __init__(self, ctx: AppContext) -> None:
         self.ctx = ctx
         self._busy_deferred_boot_nonce: str | None = None
+
+    def _addr(self) -> dict[str, str]:
+        prefs_mgr = self.ctx.get_service("preferences")
+        return get_user_addressing(prefs_mgr.get_all() if prefs_mgr else {})
 
     def _current_boot_nonce(self) -> str:
         sec = getattr(self.ctx, "security", None) or self.ctx.get_service("security")
@@ -1721,8 +1735,9 @@ class JournalService:
         cfg = store.load()
 
         if use_gemini and cfg.get("enabled") and cfg.get("api_key"):
+            addr = self._addr()
             prompt = (
-                "Bạn là trợ lý học tập tối giản. Dựa đúng vào nội dung bên dưới, chắt lọc thành ĐÚNG 3 phần CỤ THỂ (tuyệt đối không viết chung chung/mơ hồ):\n"
+                f"Bạn là trợ lý học tập tối giản của {addr['full_address']} (xưng 'em' và gọi '{addr['full_address']}'). Dựa đúng vào nội dung bên dưới, chắt lọc thành ĐÚNG 3 phần CỤ THỂ (tuyệt đối không viết chung chung/mơ hồ):\n"
                 "1) core_5w1h: Ý cốt lõi sắc nét nêu rõ các yếu tố 5W1H (Cái gì, Ai, Tại sao, Khi nào, Cơ chế/Cách làm) có thật trong bài.\n"
                 "2) application: Ứng dụng vào đâu (chỉ rõ môn học, dự án hoặc công việc thực tế).\n"
                 "3) review_points: Điểm cần xem lại (lỗ hổng, công thức hoặc khái niệm cần ôn tiếp).\n"
@@ -1821,11 +1836,12 @@ class JournalService:
         store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
         cfg = store.load()
         if cfg.get("enabled") and cfg.get("api_key"):
+            addr = self._addr()
             done_titles = ", ".join(t["title"] for t in completed_tasks[:5]) or "Không có"
             pend_titles = ", ".join(t["title"] for t in pending_tasks[:5]) or "Không có"
             kr_txt = "; ".join(knowledge_review.get("core_points") or [])[:320] or "Chưa ghi nhận"
             prompt = (
-                "Viết 1 đoạn nhận xét thẳng thắn, ngắn gọn (tối đa 3 câu) bằng tiếng Việt về ngày hôm nay:\n"
+                f"Viết 1 đoạn nhận xét thẳng thắn, ngắn gọn (tối đa 3 câu) bằng tiếng Việt về ngày hôm nay (xưng 'em', gọi '{addr['full_address']}'):\n"
                 "- Câu 1: Điểm làm tốt thực tế.\n"
                 "- Câu 2: Điểm bị lệch kế hoạch hoặc chưa xong.\n"
                 "- Câu 3: Gợi ý cụ thể cho ngày mai.\n"
@@ -2166,6 +2182,75 @@ class JournalService:
         d["details"] = json.loads(d.pop("summary_json", "{}") or "{}")
         return d
 
+    # ==================== MINIMALIST DAILY NOTES (DEDICATED TABLE, NEVER AUTO-DELETED) ====================
+    def create_daily_note(self, content: str, note_date: str | None = None) -> dict[str, Any]:
+        """Save a minimalist daily note auto-tagged with the recorded date."""
+        clean = (content or "").strip()
+        if not clean:
+            raise ValueError("Nội dung ghi chú không được để trống.")
+        resolved_date = note_date or date.today().isoformat()
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO daily_notes(note_date, content, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (resolved_date, clean, now, now),
+            )
+            row = conn.execute("SELECT * FROM daily_notes WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return {"ok": True, "note": dict(row)}
+
+    def list_daily_notes(self, note_date: str | None = None, limit: int = 200) -> dict[str, Any]:
+        """List minimalist daily notes grouped by note_date (descending)."""
+        with self.ctx.db.session() as conn:
+            if note_date:
+                rows = conn.execute(
+                    "SELECT * FROM daily_notes WHERE note_date = ? ORDER BY id DESC LIMIT ?",
+                    (note_date, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM daily_notes ORDER BY note_date DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        items = self.ctx.db.rows_to_dicts(rows)
+        grouped: list[dict[str, Any]] = []
+        bucket: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            nd = str(it.get("note_date") or "")
+            if nd not in bucket:
+                bucket[nd] = []
+                grouped.append({"note_date": nd, "notes": bucket[nd]})
+            bucket[nd].append(it)
+        return {"items": items, "grouped": grouped}
+
+    def update_daily_note(self, note_id: int, content: str) -> dict[str, Any] | None:
+        """Manually update content of a daily note (preserves note_date)."""
+        clean = (content or "").strip()
+        if not clean:
+            raise ValueError("Nội dung ghi chú không được để trống.")
+        now = utc_now_iso()
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT * FROM daily_notes WHERE id = ?", (note_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE daily_notes SET content = ?, updated_at = ? WHERE id = ?",
+                (clean, now, note_id),
+            )
+            updated = conn.execute("SELECT * FROM daily_notes WHERE id = ?", (note_id,)).fetchone()
+        return {"ok": True, "note": dict(updated)}
+
+    def delete_daily_note(self, note_id: int) -> dict[str, Any] | None:
+        """Manually delete a daily note (only when user explicitly clicks delete)."""
+        with self.ctx.db.session() as conn:
+            row = conn.execute("SELECT * FROM daily_notes WHERE id = ?", (note_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM daily_notes WHERE id = ?", (note_id,))
+        return {"ok": True, "deleted_id": note_id}
+
 
 def create_journal_router(service: JournalService) -> APIRouter:
     router = APIRouter(prefix="/api/journal", tags=["journal"])
@@ -2306,6 +2391,37 @@ def create_journal_router(service: JournalService) -> APIRouter:
     @router.post("/knowledge-review/restore")
     def restore_knowledge_review(payload: KnowledgeReviewRestorePayload) -> dict[str, Any]:
         return service.restore_knowledge_review(payload.model_dump())
+
+    @router.get("/daily-notes")
+    def list_daily_notes(
+        note_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return service.list_daily_notes(note_date=note_date, limit=limit)
+
+    @router.post("/daily-notes")
+    def create_daily_note(payload: DailyNoteCreatePayload) -> dict[str, Any]:
+        try:
+            return service.create_daily_note(content=payload.content, note_date=payload.note_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.patch("/daily-notes/{note_id}")
+    def patch_daily_note(note_id: int, payload: DailyNoteUpdatePayload) -> dict[str, Any]:
+        try:
+            updated = service.update_daily_note(note_id=note_id, content=payload.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Không tìm thấy ghi chú.")
+        return updated
+
+    @router.delete("/daily-notes/{note_id}")
+    def delete_daily_note(note_id: int) -> dict[str, Any]:
+        res = service.delete_daily_note(note_id=note_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Không tìm thấy ghi chú.")
+        return res
 
     @router.get("/progress")
     def get_progress_table(
