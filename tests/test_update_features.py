@@ -331,24 +331,28 @@ def test_flow_20m_lock_unified_next_prompt_at(isolated_app) -> None:
     assert toast_21["sent"] is True
 
 
-def test_windows_toast_xml_escaping_and_encoded_command(monkeypatch, isolated_app) -> None:
-    import base64
+def test_windows_toast_xml_escaping_and_no_browser_urls(monkeypatch, isolated_app) -> None:
+    import windows_toasts
     from modules.notifier import toast as toast_mod
 
-    client, _ctx, _tmp = isolated_app
-    captured_cmds: list[list[str]] = []
+    client, ctx, _tmp = isolated_app
+    shown_toasts: list[tuple[str, object]] = []
 
-    class _FakeProc:
-        returncode = 0
-        stdout = ""
-        stderr = ""
+    class _FakeToaster:
+        def __init__(self, app_text: str, notifierAUMID: str | None = None) -> None:
+            self.app_text = app_text
+            self.notifierAUMID = notifierAUMID
+            self.on_activated = None
 
-    def _fake_run(cmd, **kwargs):
-        captured_cmds.append(list(cmd))
-        return _FakeProc()
+        def _activator_clsid(self):
+            return None
 
-    monkeypatch.setattr(toast_mod.subprocess, "run", _fake_run)
+        def show_toast(self, toast_obj) -> None:
+            shown_toasts.append((str(self.notifierAUMID or ""), toast_obj))
+
+    monkeypatch.setattr(toast_mod, "_TOASTER_CACHE", {})
     monkeypatch.setattr(toast_mod, "ensure_windows_aumid_registered", lambda *a, **kw: True)
+    monkeypatch.setattr(windows_toasts, "InteractableWindowsToaster", _FakeToaster)
 
     payload = toast_mod.build_proactive_toast_payload(
         base_url="http://127.0.0.1:8765",
@@ -357,33 +361,197 @@ def test_windows_toast_xml_escaping_and_encoded_command(monkeypatch, isolated_ap
         token="tok123",
         ping_id=9,
     )
+    assert len(payload["buttons"]) == 3
+    for btn in payload["buttons"]:
+        assert "callback_url" not in btn
+        assert "http://" not in btn["arguments"] and "https://" not in btn["arguments"]
+        assert "action=status" in btn["arguments"]
+
+    xml_str = toast_mod._build_toast_xml(
+        title=payload["title"],
+        message=payload["message"],
+        on_click_url="http://127.0.0.1:8765/",
+        actions=payload["buttons"],
+    )
+    assert "Test &amp; Kiểm tra &lt;Toast&gt;" in xml_str
+    assert "Học tập &amp; Làm việc" in xml_str
+    assert "http://" not in xml_str and "https://" not in xml_str
+    assert 'activationType="protocol"' not in xml_str
+    assert "launch=" not in xml_str
+
+    notifier = ctx.get_service("notifier")
     res = toast_mod.send_windows_toast_detailed(
         title=payload["title"],
         message=payload["message"],
         app_id="hoang.local.assistant.v2",
+        on_click_url="http://127.0.0.1:8765/",
         actions=payload["buttons"],
+        on_activated=notifier.handle_toast_activation,
     )
     assert res["ok"] is True
-    assert captured_cmds, "subprocess.run should be invoked"
-    cmd = captured_cmds[0]
-    assert "-EncodedCommand" in cmd
-    b64_arg = cmd[cmd.index("-EncodedCommand") + 1]
-    decoded_ps = base64.b64decode(b64_arg).decode("utf-16le")
-    assert "ToastNotificationManager" in decoded_ps
-    # Verify XML payload inside base64 escapes '&' properly
-    xml_marker = "FromBase64String('"
-    start_i = decoded_ps.index(xml_marker) + len(xml_marker)
-    end_i = decoded_ps.index("')", start_i)
-    decoded_xml = base64.b64decode(decoded_ps[start_i:end_i]).decode("utf-8")
-    assert "&amp;" in decoded_xml
-    assert "Học tập &amp; Làm việc" in decoded_xml
+    assert res["method"] == "winrt_inprocess"
+    assert len(shown_toasts) == 1
+    toast_obj = shown_toasts[0][1]
+    assert toast_obj.launch_action is None
+    assert len(toast_obj.actions) == 3
+    for act in toast_obj.actions:
+        assert "http://" not in act.arguments and "https://" not in act.arguments
 
-    # Also verify /api/notifier/test-toast returns diagnostic fields cleanly
+    # Verify sanitize_toast_arguments blocks protocol URLs
+    assert toast_mod.sanitize_toast_arguments("http://127.0.0.1:8765/api/proactive/toast-action") == ""
+    assert toast_mod.sanitize_toast_arguments("https://example.com") == ""
+
+    # Verify /api/notifier/test-toast returns diagnostic fields with zero URLs
     api_res = client.post("/api/notifier/test-toast")
     assert api_res.status_code == 200
     body = api_res.json()
     assert body["ok"] is True
     assert len(body["buttons"]) == 3
+    for btn in body["buttons"]:
+        assert "http://" not in str(btn)
+
+
+def test_windows_toast_inprocess_callbacks_update_sqlite_without_browser(monkeypatch, isolated_app) -> None:
+    import time
+    from types import SimpleNamespace
+    import windows_toasts
+    from modules.notifier import toast as toast_mod
+
+    client, ctx, _tmp = isolated_app
+    notifier = ctx.get_service("notifier")
+    proactive = ctx.get_service("proactive")
+    assert notifier is not None and proactive is not None
+
+    emitted_events: list[dict] = []
+    ctx.subscribe_event("toast_action_handled", lambda p: emitted_events.append(p))
+
+    shown_toasts: list[object] = []
+
+    class _FakeToaster:
+        def __init__(self, app_text: str, notifierAUMID: str | None = None) -> None:
+            self.on_activated = None
+
+        def _activator_clsid(self):
+            return None
+
+        def show_toast(self, toast_obj) -> None:
+            shown_toasts.append(toast_obj)
+
+    monkeypatch.setattr(toast_mod, "_TOASTER_CACHE", {})
+    monkeypatch.setattr(toast_mod, "ensure_windows_aumid_registered", lambda *a, **kw: True)
+    monkeypatch.setattr(windows_toasts, "InteractableWindowsToaster", _FakeToaster)
+
+    # 1. Dispatch 3-button Toast via Windows Toast layer and simulate WinRT on_activated click for "work"
+    proactive.send_os_toast = True
+    toast_out = client.post("/api/proactive/dispatch-toast?force=true").json()
+    assert toast_out["sent"] is True
+    assert toast_out["os_toast_dispatched"] is True
+    assert len(shown_toasts) == 1
+
+    work_btn = next(a for a in shown_toasts[0].actions if a.content == "Học tập & Làm việc")
+    shown_toasts[0].on_activated(SimpleNamespace(arguments=work_btn.arguments))
+
+    # Wait briefly for the daemon callback thread to finish SQLite update
+    for _ in range(30):
+        if len(emitted_events) >= 1:
+            break
+        time.sleep(0.02)
+    assert len(emitted_events) == 1
+    assert emitted_events[0]["action"] == "status"
+    assert emitted_events[0]["category"] == "work"
+
+    cad = client.get("/api/proactive/cadence").json()
+    assert cad["last_category"] == "work"
+    assert cad["in_app_interval_minutes"] == 20.0
+
+    # Verify frontend poll & ui-sync endpoint expose the toast_event_seq without browser navigation
+    sync_res = client.get("/api/notifier/ui-sync").json()
+    assert sync_res["toast_event_seq"] >= 1
+    assert sync_res["last_toast_event"]["category"] == "work"
+
+    poll_res = client.get("/api/proactive/poll").json()
+    assert poll_res["toast_event_seq"] == sync_res["toast_event_seq"]
+
+    # 2. Simulate in-process callbacks for sleep & free status buttons + SQLite actual_time_logs
+    today_d = date.today()
+    t_0900 = datetime(today_d.year, today_d.month, today_d.day, 9, 0)
+    t_0915 = datetime(today_d.year, today_d.month, today_d.day, 9, 15)
+    r_s1 = notifier.handle_toast_activation("action=status&category=sleep&channel=toast", now_dt=t_0900)
+    assert r_s1["handled"] is True
+    r_s2 = notifier.handle_toast_activation("action=status&category=free&channel=toast", now_dt=t_0915)
+    assert r_s2["handled"] is True and r_s2["result"]["confirmed_interval"]["category"] == "free"
+
+    # 3. Simulate Ôkê / Vứt buttons for nap suggestion, shutdown_sleep, task_push_tomorrow
+    nap_payload = toast_mod.build_confirm_toast_payload(
+        action="nap",
+        title="Đề xuất Ngủ bù trưa",
+        message="Chèn Ngủ bù 45p nhé?",
+        extra_params={"duration_minutes": 45, "start_time": "12:30", "target_date": today_d.isoformat()},
+    )
+    assert [b["label"] for b in nap_payload["buttons"]] == ["Ôkê", "Vứt"]
+    r_nap = notifier.handle_toast_activation(nap_payload["buttons"][0]["arguments"], now_dt=t_0915)
+    assert r_nap["handled"] is True and r_nap["result"]["accepted"] is True
+
+    # Verify nap was persisted in actual_time_logs
+    with ctx.db.session() as conn:
+        nap_rows = conn.execute(
+            "SELECT * FROM actual_time_logs WHERE log_date = ? AND source = 'nap_recovery'",
+            (today_d.isoformat(),),
+        ).fetchall()
+        assert len(nap_rows) >= 1
+
+    # Shutdown sleep dismiss & task push tomorrow accept
+    sd_payload = toast_mod.build_confirm_toast_payload(
+        action="shutdown_sleep",
+        title="Xác nhận giờ ngủ",
+        message="Đêm qua ngủ lúc 00:00?",
+        ok_decision="confirm",
+        dismiss_decision="dismiss",
+    )
+    r_sd = notifier.handle_toast_activation(sd_payload["buttons"][1]["arguments"], now_dt=t_0915)
+    assert r_sd["handled"] is True and r_sd["result"]["dismissed"] is True
+
+    task_res = client.post(
+        "/api/scheduler/items",
+        json={"title": "Việc test Toast đẩy ngày mai", "target_date": today_d.isoformat(), "duration_minutes": 30},
+    ).json()
+    task_id = task_res["id"]
+    push_payload = toast_mod.build_confirm_toast_payload(
+        action="task_push_tomorrow",
+        title="Đẩy việc sang ngày mai",
+        message="Đẩy vào hôm sau nhé?",
+        extra_params={"task_id": task_id},
+    )
+    r_push = notifier.handle_toast_activation(push_payload["buttons"][0]["arguments"], now_dt=t_0915)
+    assert r_push["handled"] is True
+    tomorrow_iso = (today_d + timedelta(days=1)).isoformat()
+    assert r_push["result"]["new_date"] == tomorrow_iso
+
+    # 4. Simulate sleep_warning & summary_reminder toast buttons
+    sw_payload = toast_mod.build_confirm_toast_payload(
+        action="sleep_warning",
+        title="Cảnh báo giấc ngủ",
+        message="Ngủ ngay nhé!",
+        ok_label="Ghi nhận bắt đầu Ngủ",
+        dismiss_label="Đã hiểu",
+        ok_decision="start_sleep",
+        dismiss_decision="ack",
+        extra_params={"night_key": f"{tomorrow_iso}:tier_4"},
+    )
+    r_sw = notifier.handle_toast_activation(sw_payload["buttons"][0]["arguments"], now_dt=t_0915)
+    assert r_sw["handled"] is True
+    assert f"{tomorrow_iso}:tier_4" in list(proactive._load_state().get("sleep_warnings_sent") or [])
+
+    sum_payload = toast_mod.build_confirm_toast_payload(
+        action="summary_reminder",
+        title="Nhắc tổng kết ngày",
+        message="Vào tổng kết ngày đi",
+        ok_label="Ôkê",
+        dismiss_label="Để lát nữa",
+        extra_params={"slot": "evening", "target_date": today_d.isoformat()},
+    )
+    r_sum = notifier.handle_toast_activation(sum_payload["buttons"][0]["arguments"], now_dt=t_0915)
+    assert r_sum["handled"] is True and r_sum["ui_event"]["open_summary"] is True
 
 
 def test_overnight_sleep_d_minus_1_to_d_and_nap_threshold(isolated_app) -> None:

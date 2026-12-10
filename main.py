@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import io
+import json
 import os
 import socket
 import sys
@@ -79,6 +80,8 @@ def main() -> None:
     state: dict[str, object] = {
         "server": None,
         "window": None,
+        "window_loaded": False,
+        "window_visible": not bool(args.start_minimized),
         "quitting": False,
     }
 
@@ -89,6 +92,7 @@ def main() -> None:
                 win.show()
                 win.restore()
                 win.maximize()
+                state["window_visible"] = True
                 return
             except Exception:
                 pass
@@ -120,6 +124,28 @@ def main() -> None:
         modules=modules,
         start_backgrounds=not args.headless,
     )
+
+    def _notify_window_toast_update(event_payload: object) -> None:
+        """Silently refresh open UI when a Windows Toast button is clicked — never steal focus or open browser."""
+        win = state.get("window")
+        if (
+            win is None
+            or not state.get("window_loaded")
+            or not state.get("window_visible")
+            or state.get("quitting")
+        ):
+            return
+        payload_js = json.dumps(event_payload if isinstance(event_payload, dict) else {}, ensure_ascii=False)
+
+        def _push_js() -> None:
+            try:
+                win.evaluate_js(f"window.onNativeToastAction && window.onNativeToastAction({payload_js});")
+            except Exception:
+                pass
+
+        threading.Thread(target=_push_js, daemon=True, name="ToastUiSync").start()
+
+    _ctx.subscribe_event("toast_action_handled", _notify_window_toast_update)
 
     uv_config = uvicorn.Config(
         app=app,
@@ -273,22 +299,30 @@ def main() -> None:
         if not state["quitting"]:
             try:
                 window.hide()
+                state["window_visible"] = False
                 return False
             except Exception:
                 return True
         return True
 
     def _ensure_maximized(*_args) -> None:
+        state["window_visible"] = True
         try:
             window.maximize()
         except Exception:
             pass
+
+    def _mark_window_loaded(*_args) -> None:
+        state["window_loaded"] = True
 
     window.events.closing += _on_closing
     window.events.shown += _apply_native_icon
     window.events.shown += _ensure_maximized
     if hasattr(window.events, "loaded"):
         window.events.loaded += _apply_native_icon
+        window.events.loaded += _mark_window_loaded
+    else:
+        state["window_loaded"] = True
 
     try:
         webview.start(func=_on_started, icon=icon_arg)

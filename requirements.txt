@@ -9,6 +9,7 @@ mss>=9.0.2
 pynput>=1.7.7
 pystray>=0.19.5
 winotify>=1.1.0
+windows-toasts>=1.1.0
 rapidocr-onnxruntime>=1.3.24
 pytest>=8.3.0
 httpx>=0.27.2

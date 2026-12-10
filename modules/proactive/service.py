@@ -2624,6 +2624,8 @@ class ProactiveService:
         hb = self.heartbeat(now_dt=now, idle_seconds=idle_seconds, client_idle_seconds=client_idle_seconds)
         cadence = self.compute_cadence(now_dt=now)
 
+        notifier_svc = self.ctx.get_service("notifier")
+        ui_sync = notifier_svc.get_ui_sync_state() if notifier_svc else {"toast_event_seq": 0, "last_toast_event": None}
         base_resp = {
             "active": not bool(hb.get("is_idle")) and bool(cadence.get("enabled")),
             "is_idle": bool(hb.get("is_idle")),
@@ -2634,6 +2636,8 @@ class ProactiveService:
             "next_prompt_hhmm": cadence.get("next_prompt_hhmm"),
             "cadence": cadence,
             "prompt": None,
+            "toast_event_seq": ui_sync["toast_event_seq"],
+            "last_toast_event": ui_sync["last_toast_event"],
         }
 
         if hb.get("is_idle") or not cadence.get("enabled"):
@@ -2794,25 +2798,23 @@ class ProactiveService:
             )
             ping_id = int(cur.lastrowid)
 
-        token = self.ctx.security.issue_session_token() if self.ctx.security else None
-        base_url = f"http://{self.ctx.config.host}:{self.ctx.config.port}"
         addr = self._addr()
         payload = build_proactive_toast_payload(
-            base_url=base_url,
             title=f"{addr['app_title']} hỏi thăm",
             message=f"Hiện tại {addr['full_address']} đang làm gì? Bấm trực tiếp để cập nhật ngầm vào app.",
-            token=token,
             ping_id=ping_id,
         )
 
         os_sent = False
         if self.send_os_toast:
+            notifier_svc = self.ctx.get_service("notifier")
             os_sent = send_windows_toast(
                 title=payload["title"],
                 message=payload["message"],
                 app_id=self.ctx.config.app_id,
                 actions=payload["buttons"],
                 display_name=addr["app_title"],
+                on_activated=(notifier_svc.handle_toast_activation if notifier_svc else None),
             )
 
         st["last_toast_date"] = today_str

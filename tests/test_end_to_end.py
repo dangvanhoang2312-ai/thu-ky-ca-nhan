@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -1137,11 +1137,13 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
         json={"title": "Ngủ & thể dục cố định", "start_time": "23:00", "end_time": "06:30", "days_of_week": "daily", "category": "routine"},
     )
     assert r_res.status_code == 200
+    today_iso = date.today().isoformat()
+    yesterday_iso = (date.today() - timedelta(days=1)).isoformat()
     y_res = client.post(
         "/api/scheduler/items",
         json={
             "title": "Ôn tập ngày hôm qua",
-            "target_date": "2026-12-04",
+            "target_date": yesterday_iso,
             "start_time": "10:00",
             "end_time": "11:00",
             "priority": 2,
@@ -1156,7 +1158,7 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
         "/api/scheduler/items",
         json={
             "title": "Nộp bài kiểm tra",
-            "target_date": "2026-12-05",
+            "target_date": today_iso,
             "start_time": "20:00",
             "end_time": "21:30",
             "priority": 4,
@@ -1167,13 +1169,13 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
     t_item = t_res.json()
     client.patch(f"/api/scheduler/items/{t_item['id']}", json={"status": "done"})
 
-    wk = client.get("/api/scheduler/period?scope=week&target_date=2026-12-05").json()
+    wk = client.get(f"/api/scheduler/period?scope=week&target_date={today_iso}").json()
     assert "fixed_routines" in wk
     assert len(wk["fixed_routines"]) == 1
 
-    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    summary = client.post("/api/journal/summary", json={"target_date": today_iso}).json()
     comp = summary["details"]["comparative_stats"]
-    assert comp["yesterday"]["date"] == "2026-12-04"
+    assert comp["yesterday"]["date"] == yesterday_iso
     assert comp["yesterday"]["work_minutes"] == 60
     assert comp["yesterday"]["work_vs_8h"] == 12.5
     assert "last_week_avg" in comp

@@ -133,6 +133,7 @@ const state = {
   proactivePendingTomorrowTaskId: null,
   proactivePollTimerId: null,
   proactiveStatusNote: "",
+  lastToastEventSeq: 0,
   proactiveMoodExpandedGroup: null,
   proactiveMoodSelectedWords: [],
   proactiveMoodIntensity: "âm ỉ",
@@ -7575,11 +7576,42 @@ function setupKeyboardNavigation() {
   }, { passive: true });
 }
 
+window.onNativeToastAction = async (ev) => {
+  if (!ev || typeof ev !== "object") return;
+  const seq = Number(ev.seq || 0);
+  if (seq && seq <= (state.lastToastEventSeq || 0)) return;
+  if (seq) state.lastToastEventSeq = seq;
+
+  state.proactivePrompt = null;
+  state.proactiveGapSplitMode = false;
+  if (ev.status_message) {
+    state.proactiveStatusNote = ev.status_message;
+  } else if (ev.category) {
+    state.proactiveStatusNote = `Đã ghi nhận ${timeGroupLabel(ev.category)}`;
+  }
+  renderProactiveCornerCard();
+  rescheduleProactivePoll();
+  try {
+    await Promise.all([
+      loadTimeline(),
+      loadPeriodPerformance(state.perfScope || "day"),
+      (state.perfScope || "day") === "day" ? loadAnalyticsHistory() : Promise.resolve(),
+    ]);
+  } catch (_) {}
+  if (ev.status_message) showBanner(ev.status_message);
+  if (ev.open_summary && !document.hidden && typeof window.openDailySummaryFromProactive === "function") {
+    window.openDailySummaryFromProactive(ev.target_date || "");
+  }
+};
+
 async function pollProactivePrompt(forceStatus = false) {
   try {
     const idleSec = Math.max(0, Math.floor((Date.now() - (state.lastUserActivityAt || Date.now())) / 1000));
     const url = `/api/proactive/poll?client_idle_seconds=${idleSec}${forceStatus ? "&force_status=true" : ""}`;
     const res = await api(url);
+    if (res.toast_event_seq && res.toast_event_seq > (state.lastToastEventSeq || 0) && res.last_toast_event) {
+      await window.onNativeToastAction(res.last_toast_event);
+    }
     state.proactiveCadence = res.cadence || state.proactiveCadence;
     const nextIso = res.next_prompt_at || res.next_inapp_prompt_at || res.cadence?.next_prompt_at;
     const nextMs = nextIso ? Date.parse(nextIso) : NaN;
@@ -7619,6 +7651,9 @@ function setupProactiveAssistant() {
   });
 
   // Single Source of Truth polling (1 clean timer only, never duplicates)
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pollProactivePrompt(false);
+  });
   setTimeout(() => pollProactivePrompt(false), 1800);
   rescheduleProactivePoll();
 }
