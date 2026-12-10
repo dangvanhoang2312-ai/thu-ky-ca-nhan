@@ -6,6 +6,7 @@ from typing import Callable
 
 from core.plugin_manager import BaseModule
 from modules.capture import CaptureModule
+from modules.finance import FinanceModule
 from modules.goals import GoalsModule
 from modules.journal import JournalModule
 from modules.notifier import NotifierModule
@@ -33,6 +34,7 @@ def build_default_modules(
         ),
         QAModule(),
         JournalModule(),
+        FinanceModule(),
         ProactiveModule(send_os_toast=send_os_toast),
         NotifierModule(
             enable_tray=enable_tray,

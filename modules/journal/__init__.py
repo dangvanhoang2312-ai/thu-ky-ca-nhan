@@ -2071,6 +2071,11 @@ class JournalService:
             for pt in knowledge_review["core_points"]:
                 lines.append(f"  • {pt}")
 
+        fin_svc = self.ctx.get_service("finance")
+        finance_today = fin_svc.get_daily_summary_snippet(resolved_date) if fin_svc else None
+        if finance_today and finance_today.get("line"):
+            lines.append(f"\n{finance_today['line']}")
+
         ai_commentary = self._generate_daily_ai_commentary(
             resolved_date=resolved_date,
             completed_tasks=completed_tasks,
@@ -2114,6 +2119,7 @@ class JournalService:
             "notes": notes_rows,
             "qa_items": qa_rows,
             "knowledge_review": knowledge_review,
+            "finance_today": finance_today,
             "ai_commentary": ai_commentary,
             "captures_count": len(capture_rows),
             "activity_count": len(activity_rows),

@@ -280,6 +280,64 @@ CREATE TABLE IF NOT EXISTS proactive_pings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_proactive_pings_date ON proactive_pings(ping_date, id DESC);
+
+CREATE TABLE IF NOT EXISTS finance_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    account_group TEXT NOT NULL,
+    asset_subtype TEXT NOT NULL DEFAULT 'general',
+    balance REAL NOT NULL DEFAULT 0,
+    stock_symbol TEXT NOT NULL DEFAULT '',
+    quantity REAL NOT NULL DEFAULT 0,
+    cost_price REAL NOT NULL DEFAULT 0,
+    current_price REAL NOT NULL DEFAULT 0,
+    last_price_at TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS finance_debts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    debt_type TEXT NOT NULL,
+    counterparty TEXT NOT NULL,
+    principal REAL NOT NULL CHECK(principal > 0),
+    remaining REAL NOT NULL CHECK(remaining >= 0),
+    account_id INTEGER REFERENCES finance_accounts(id) ON DELETE SET NULL,
+    debt_date TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS finance_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_date TEXT NOT NULL,
+    tx_type TEXT NOT NULL,
+    amount REAL NOT NULL CHECK(amount > 0),
+    account_id INTEGER REFERENCES finance_accounts(id) ON DELETE SET NULL,
+    target_account_id INTEGER REFERENCES finance_accounts(id) ON DELETE SET NULL,
+    debt_id INTEGER REFERENCES finance_debts(id) ON DELETE SET NULL,
+    counterparty TEXT NOT NULL DEFAULT '',
+    stock_quantity REAL NOT NULL DEFAULT 0,
+    stock_price REAL NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    undo_meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_finance_tx_date ON finance_transactions(tx_date DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS finance_nav_snapshots (
+    snapshot_date TEXT PRIMARY KEY,
+    total_assets REAL NOT NULL DEFAULT 0,
+    total_receivables REAL NOT NULL DEFAULT 0,
+    total_liabilities REAL NOT NULL DEFAULT 0,
+    nav REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
 """
 
 

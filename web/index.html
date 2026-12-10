@@ -123,6 +123,7 @@
         <button type="button" class="settings-tab active" data-stab="customize">Tùy chỉnh giao diện &amp; nhóm</button>
         <button type="button" class="settings-tab" data-stab="rules">Trục 24h, Xung đột &amp; Sao lưu</button>
         <button type="button" class="settings-tab" data-stab="system">Gemini API &amp; Bảo mật PIN</button>
+        <button type="button" class="settings-tab" data-stab="finance">Tài chính &amp; Ví</button>
       </div>
 
       <!-- TAB 1: Full UI & Urgency Customization -->
@@ -411,6 +412,126 @@
           <span>Sinh nhật: <strong id="app-birthday-val">05/12/2026</strong></span>
         </div>
       </div>
+
+      <!-- TAB 4: Finance Wallets, Assets & Monthly Ceilings -->
+      <div class="settings-pane" data-spane="finance">
+        <div class="settings-section">
+          <h4>Ngân sách trần hàng tháng (Cảnh báo 80% &amp; 100%)</h4>
+          <div class="pref-inline-grid">
+            <label class="pref-field">
+              <span class="muted-xs">Trần Chi tiêu dùng (VNĐ/tháng)</span>
+              <input type="number" id="pref-budget-consumption" min="0" step="100000" value="0" placeholder="VD: 5000000" />
+            </label>
+            <label class="pref-field">
+              <span class="muted-xs">Trần Chi tiêu sản (VNĐ/tháng)</span>
+              <input type="number" id="pref-budget-liability" min="0" step="100000" value="0" placeholder="VD: 2000000" />
+            </label>
+          </div>
+          <div class="settings-actions" style="margin-top:8px;">
+            <button type="button" id="btn-save-fin-budgets" class="btn btn-primary btn-sm">Lưu ngân sách trần</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Thêm Ví / Tài sản mới</h4>
+          <form id="fin-add-account-form" class="stack-form">
+            <div class="pref-inline-grid">
+              <input type="text" id="fin-acc-name" placeholder="Tên ví / tài sản (VD: VCB, HPG, Trái phiếu)..." maxlength="80" required />
+              <select id="fin-acc-group">
+                <option value="bank">Tiền tài khoản</option>
+                <option value="cash">Tiền mặt</option>
+                <option value="other_asset">Tài sản khác (Cổ phiếu / Trái phiếu / Tiết kiệm)</option>
+              </select>
+            </div>
+            <div class="pref-inline-grid">
+              <select id="fin-acc-subtype">
+                <option value="general">Ví tiền thông thường</option>
+                <option value="stock_vn">Cổ phiếu Việt Nam (Mã + SL + Giá vốn)</option>
+                <option value="bond">Trái phiếu</option>
+                <option value="savings">Sổ tiết kiệm</option>
+                <option value="other">Tài sản khác</option>
+              </select>
+              <input type="number" id="fin-acc-balance" min="0" step="1000" placeholder="Số dư / Giá trị ban đầu (VNĐ)" />
+            </div>
+            <div id="fin-stock-fields" class="pref-inline-grid hidden">
+              <input type="text" id="fin-acc-symbol" placeholder="Mã CP (VD: FPT, HPG, VCB)" maxlength="10" />
+              <input type="number" id="fin-acc-qty" min="0" step="1" placeholder="Số lượng" />
+              <input type="number" id="fin-acc-cost" min="0" step="100" placeholder="Giá vốn (VNĐ/cp)" />
+            </div>
+            <button type="submit" class="btn btn-accent btn-sm">+ Thêm Ví / Tài sản</button>
+          </form>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Danh sách Ví &amp; Tài sản hiện có</h4>
+          <div id="fin-settings-accounts-list" class="editor-list" style="max-height:190px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Finance Quick Add Modal (+ Ghi nhanh) -->
+  <div id="finance-quick-modal" class="overlay hidden" role="dialog" aria-label="Ghi nhanh giao dịch tài chính">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>+ Ghi nhanh Tài chính</h3>
+        <button type="button" class="btn-icon" id="close-finance-quick-modal" aria-label="Đóng">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <form id="finance-quick-form" class="stack-form">
+        <label class="pref-field">
+          <span class="muted-xs">Loại giao dịch (1 cấp tối giản)</span>
+          <select id="fq-tx-type" required>
+            <option value="expense_consumption">Chi tiêu dùng</option>
+            <option value="expense_liability">Chi tiêu sản</option>
+            <option value="expense_asset">Chi mua tài sản</option>
+            <option value="income">Thu nhập</option>
+            <option value="transfer">Chuyển khoản nội bộ</option>
+            <option value="borrow">Đi vay</option>
+            <option value="lend">Cho vay</option>
+          </select>
+        </label>
+        <div class="pref-inline-grid">
+          <label class="pref-field">
+            <span class="muted-xs">Số tiền (VD: 45000 hoặc 2tr)</span>
+            <input type="text" id="fq-amount" placeholder="45k, 2tr, 150000..." required />
+          </label>
+          <label class="pref-field">
+            <span class="muted-xs">Ngày</span>
+            <input type="date" id="fq-date" required />
+          </label>
+        </div>
+        <div class="pref-inline-grid">
+          <label class="pref-field">
+            <span class="muted-xs">Ví nguồn / Nhận tiền</span>
+            <select id="fq-account"></select>
+          </label>
+          <label class="pref-field hidden" id="fq-target-wrap">
+            <span class="muted-xs">Ví / Tài sản đích</span>
+            <select id="fq-target-account"></select>
+          </label>
+        </div>
+        <div class="pref-inline-grid hidden" id="fq-stock-wrap">
+          <label class="pref-field">
+            <span class="muted-xs">Số lượng cổ phiếu (tuỳ chọn)</span>
+            <input type="number" id="fq-stock-qty" min="0" step="1" placeholder="VD: 100" />
+          </label>
+        </div>
+        <label class="pref-field hidden" id="fq-party-wrap">
+          <span class="muted-xs">Đối tác (Người vay / Cho vay)</span>
+          <input type="text" id="fq-counterparty" placeholder="Tên người hoặc tổ chức..." maxlength="120" />
+        </label>
+        <label class="pref-field">
+          <span class="muted-xs">Mô tả tự do</span>
+          <input type="text" id="fq-desc" placeholder="VD: Ăn trưa, Nạp HPG, Lương tháng..." maxlength="300" />
+        </label>
+        <button type="submit" class="btn btn-primary btn-block">Lưu giao dịch</button>
+      </form>
     </div>
   </div>
 
@@ -497,6 +618,7 @@
       <button type="button" class="main-nav-tab active" data-main-tab="schedule">Lịch trình</button>
       <button type="button" class="main-nav-tab" data-main-tab="analytics">Hiệu suất</button>
       <button type="button" class="main-nav-tab" data-main-tab="ai">Ghi chú</button>
+      <button type="button" class="main-nav-tab" data-main-tab="finance">Tài chính</button>
       <div id="focus-timer-pill" class="focus-timer-pill hidden" aria-live="polite">
         <span class="focus-live-dot"></span>
         <span id="focus-timer-title" class="focus-timer-title">Tập trung</span>
@@ -869,6 +991,83 @@
           </div>
         </div>
       </aside>
+
+      <!-- TAB 4: Personal Finance (100% SQLite) -->
+      <section class="col-finance main-tab-pane" id="finance-col" data-tab-panel="finance">
+        <div class="panel finance-panel">
+          <div class="finance-topbar">
+            <div class="panel-title-group">
+              <h3>Tài chính &amp; Tài sản ròng</h3>
+              <span class="mini-stats" id="fin-period-range">--/--</span>
+            </div>
+            <div class="finance-topbar-actions">
+              <div class="scope-switch" id="fin-scope-switch">
+                <button type="button" class="scope-btn" data-fin-scope="day">Ngày</button>
+                <button type="button" class="scope-btn" data-fin-scope="week">Tuần</button>
+                <button type="button" class="scope-btn active" data-fin-scope="month">Tháng</button>
+              </div>
+              <button type="button" id="btn-fin-quick-add" class="btn btn-primary btn-sm">+ Ghi nhanh</button>
+              <button type="button" id="btn-fin-refresh-stocks" class="btn btn-secondary btn-sm btn-ico" title="Làm mới giá cổ phiếu Việt Nam">
+                <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                <span>Làm mới</span>
+              </button>
+              <button type="button" id="btn-fin-toggle-privacy" class="btn btn-ghost btn-sm btn-ico" title="Ẩn/Hiện toàn bộ số tiền">
+                <svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span>Ẩn/Hiện số tiền</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="fin-budget-alerts" class="fin-budget-alerts hidden"></div>
+
+          <div class="fin-kpi-grid" id="fin-kpi-grid"></div>
+
+          <div class="fin-charts-grid">
+            <div class="fin-card">
+              <div class="section-row">
+                <strong>Tỷ lệ 3 giỏ chi</strong>
+                <span class="muted-xs" id="fin-bucket-total-lbl">0đ</span>
+              </div>
+              <div id="fin-bucket-chart" class="fin-bucket-chart"></div>
+            </div>
+            <div class="fin-card">
+              <div class="section-row">
+                <strong>Biến động Tài sản ròng (NAV)</strong>
+                <span class="muted-xs" id="fin-nav-delta-lbl">0đ</span>
+              </div>
+              <div id="fin-nav-chart" class="fin-nav-chart"></div>
+            </div>
+          </div>
+
+          <div class="fin-main-grid">
+            <div class="fin-left-col">
+              <div class="fin-card">
+                <div class="section-row">
+                  <strong>Ví &amp; Tài sản (3 nhóm)</strong>
+                  <button type="button" id="btn-fin-open-settings" class="btn btn-ghost btn-xs">Quản lý trong Cài đặt</button>
+                </div>
+                <div id="fin-accounts-list" class="fin-scroll-list"></div>
+              </div>
+              <div class="fin-card">
+                <div class="section-row">
+                  <strong>Sổ Nợ (Đi vay / Cho vay)</strong>
+                  <span class="muted-xs" id="fin-debt-summary-lbl"></span>
+                </div>
+                <div id="fin-debts-list" class="fin-scroll-list"></div>
+              </div>
+            </div>
+            <div class="fin-right-col">
+              <div class="fin-card fin-tx-card">
+                <div class="section-row">
+                  <strong>Dòng tiền trong kỳ</strong>
+                  <span class="muted-xs" id="fin-tx-count-lbl">0 giao dịch</span>
+                </div>
+                <div id="fin-transactions-list" class="fin-scroll-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
       </div>
     </div>

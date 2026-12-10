@@ -114,7 +114,7 @@ def create_voice_router(service: VoicePlannerService) -> APIRouter:
 
         if mode == "auto":
             intent_info = classify_user_intent(transcript, has_image=has_image)
-            if not (intent_info["intent"] == "schedule" and intent_info["confident"]):
+            if not (intent_info["intent"] in ("schedule", "finance") and intent_info["confident"]):
                 return {**intent_info, "transcript": transcript}
 
         plan = service.plan_from_transcript(transcript=transcript, target_date=target_date)
@@ -125,10 +125,14 @@ def create_voice_router(service: VoicePlannerService) -> APIRouter:
             if (auto_apply and plan.get("proposed_items"))
             else {"saved_count": 0, "saved_items": []}
         )
+        has_fin = bool(plan.get("proposed_finance_items"))
+        has_sched = bool(plan.get("proposed_items"))
+        res_intent = "finance" if (has_fin and not has_sched) else "schedule"
         return {
-            "intent": "schedule",
+            "intent": res_intent,
+            "has_finance": has_fin,
             "confident": True,
-            "pending_approval": not auto_apply and bool(plan.get("proposed_items")),
+            "pending_approval": not auto_apply and (has_sched or has_fin),
             "confirmation_prompt": plan.get("confirmation_prompt", ""),
             "transcript": transcript,
             "plan": plan,

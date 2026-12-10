@@ -149,6 +149,26 @@ def classify_user_intent(transcript: str, has_image: bool = False) -> dict[str, 
     if has_q_mark or (has_search_words and not has_time_expr):
         return {"intent": "search", "confident": True, "transcript": cleaned, "options": ["search", "schedule"]}
 
+    from modules.finance.parser import has_finance_signal, parse_finance_transcript
+    if has_finance_signal(cleaned):
+        split_res = parse_finance_transcript(cleaned, accounts=[])
+        rem = (split_res.get("remaining_schedule_text") or "").strip()
+        if rem and (has_time_expr or has_day_plan_word or has_schedule_verb):
+            return {
+                "intent": "schedule",
+                "confident": True,
+                "has_finance": True,
+                "transcript": cleaned,
+                "options": ["finance", "schedule"],
+            }
+        return {
+            "intent": "finance",
+            "confident": True,
+            "has_finance": True,
+            "transcript": cleaned,
+            "options": ["finance", "schedule"],
+        }
+
     if has_time_expr or (has_day_plan_word and not has_search_words) or (has_schedule_verb and not has_search_words):
         return {"intent": "schedule", "confident": True, "transcript": cleaned, "options": ["search", "schedule"]}
 
@@ -664,6 +684,19 @@ class VoicePlannerService:
         now = now_dt or datetime.now()
         resolved_date, resolved_date_label = self._detect_target_date(cleaned_transcript, target_date, now_dt=now)
 
+        # Extract any finance transactions first (even if spoken mixed with schedule items)
+        from modules.finance.parser import parse_finance_transcript
+        fin_svc = self.ctx.get_service("finance")
+        fin_accounts = fin_svc.list_accounts() if fin_svc else []
+        today_iso = now.strftime("%Y-%m-%d")
+        fin_parsed = parse_finance_transcript(cleaned_transcript, accounts=fin_accounts, default_date=today_iso)
+        proposed_finance_items = fin_parsed.get("finance_items") or []
+        schedule_source_text = (
+            fin_parsed.get("remaining_schedule_text") or ""
+            if proposed_finance_items
+            else cleaned_transcript
+        )
+
         goals_svc = self.ctx.get_service("goals")
         scheduler_svc = self.ctx.get_service("scheduler")
 
@@ -686,7 +719,7 @@ class VoicePlannerService:
         if resolved_date == now.strftime("%Y-%m-%d"):
             min_cursor = max(min_cursor, ((now.hour * 60 + now.minute + 14) // 15) * 15)
 
-        clauses = self._split_clauses(cleaned_transcript)
+        clauses = self._split_clauses(schedule_source_text) if schedule_source_text else []
         proposed_items: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         clarification_questions: list[dict[str, Any]] = []
@@ -694,8 +727,8 @@ class VoicePlannerService:
 
         # If local splitter yields only 1 clause for a long multi-verb sentence, try Gemini context parser when active
         ai_items = None
-        if len(clauses) <= 1 and len(cleaned_transcript.split()) >= 8:
-            ai_items = self._parse_with_gemini_context(cleaned_transcript, now, resolved_date, goals, base_timeline)
+        if schedule_source_text and len(clauses) <= 1 and len(schedule_source_text.split()) >= 8:
+            ai_items = self._parse_with_gemini_context(schedule_source_text, now, resolved_date, goals, base_timeline)
 
         if ai_items:
             from modules.scheduler.engine import classify_time_group
@@ -894,17 +927,26 @@ class VoicePlannerService:
                 }
             )
 
+        has_any_proposal = bool(proposed_items or proposed_finance_items)
+        if proposed_finance_items and proposed_items:
+            prompt_msg = "Phát hiện giao dịch tài chính và nhiệm vụ lịch trình. Ký chủ duyệt bên dưới nhé."
+        elif proposed_finance_items:
+            prompt_msg = "Phát hiện giao dịch tài chính. Ký chủ bấm Ôkê để ghi vào sổ hoặc Vứt để bỏ qua."
+        else:
+            prompt_msg = "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?"
+
         return {
             "transcript": cleaned_transcript,
             "target_date": resolved_date,
             "detected_date_label": resolved_date_label,
             "onboarding_completed": goals_ctx.get("onboarding_completed", False),
-            "pending_approval": bool(proposed_items),
-            "confirmation_prompt": "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",
+            "pending_approval": has_any_proposal,
+            "confirmation_prompt": prompt_msg,
             "proposed_items": sorted(
                 proposed_items,
                 key=lambda x: (x["start_time"] or "99:99", -x["priority"]),
             ),
+            "proposed_finance_items": proposed_finance_items,
             "conflicts": conflicts,
             "clarification_questions": clarification_questions,
             "needs_clarification": bool(clarification_questions),

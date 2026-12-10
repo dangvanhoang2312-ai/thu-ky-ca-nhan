@@ -141,6 +141,10 @@ const state = {
   dailyNotesGrouped: [],
   dailyNoteFilterDate: "",
   lastUserActivityAt: Date.now(),
+  financeScope: "month",
+  financeDashboard: null,
+  financeHideAmounts: false,
+  pendingFinanceApproval: [],
 };
 
 function getUserAddressing(prefsObj = null) {
@@ -412,6 +416,39 @@ async function redoLastAction() {
         pushUndoRecord({ kind: "actual_delete_undo", id: res.log.id, item: res.log, label: rec.label }, true);
       }
       applyProactiveDayRefresh(res);
+    } else if (rec.kind === "finance_tx_deleted" && rec.tx) {
+      const t = rec.tx;
+      const recreated = await api("/api/finance/transactions", {
+        method: "POST",
+        body: JSON.stringify({
+          tx_type: t.tx_type,
+          amount: Number(t.amount),
+          account_id: t.account_id || null,
+          target_account_id: t.target_account_id || null,
+          counterparty: t.counterparty || "",
+          stock_quantity: Number(t.stock_quantity || 0),
+          stock_price: Number(t.stock_price || 0),
+          description: t.description || "",
+          tx_date: t.tx_date || getLocalDateStr(),
+          source: t.source || "redo",
+        }),
+      });
+      if (recreated?.transaction?.id) {
+        pushUndoRecord({ kind: "finance_tx_created", id: recreated.transaction.id, label: rec.label }, true);
+      }
+      await loadFinanceDashboard();
+    } else if (rec.kind === "finance_tx_created" && rec.id) {
+      const delRes = await api(`/api/finance/transactions/${rec.id}`, { method: "DELETE" });
+      if (delRes?.deleted) {
+        pushUndoRecord({ kind: "finance_tx_deleted", tx: delRes.deleted, label: rec.label }, true);
+      }
+      await loadFinanceDashboard();
+    } else if (rec.kind === "finance_account_patch" && rec.id && rec.patch) {
+      await api(`/api/finance/accounts/${rec.id}`, { method: "PATCH", body: JSON.stringify(rec.patch) });
+      if (rec.redo_patch) {
+        pushUndoRecord({ kind: "finance_account_patch", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label }, true);
+      }
+      await loadFinanceDashboard();
     }
     showBanner(`Đã làm lại (Ctrl+Y): ${rec.label || "thao tác vừa hoàn tác"}`);
   } catch (err) {
@@ -636,6 +673,42 @@ async function undoLastAction() {
         await api(`/api/scheduler/items/${created.id}`, { method: "PATCH", body: JSON.stringify({ status: "done" }) });
       }
       await reloadCurrentScheduleScope();
+    } else if (rec.kind === "finance_tx_created" && rec.id) {
+      const delRes = await api(`/api/finance/transactions/${rec.id}`, { method: "DELETE" });
+      if (delRes?.deleted) {
+        pushRedoRecord({ kind: "finance_tx_deleted", tx: delRes.deleted, label: rec.label });
+      }
+      await loadFinanceDashboard();
+    } else if (rec.kind === "finance_tx_deleted" && rec.tx) {
+      const t = rec.tx;
+      const recreated = await api("/api/finance/transactions", {
+        method: "POST",
+        body: JSON.stringify({
+          tx_type: t.tx_type,
+          amount: Number(t.amount),
+          account_id: t.account_id || null,
+          target_account_id: t.target_account_id || null,
+          counterparty: t.counterparty || "",
+          stock_quantity: Number(t.stock_quantity || 0),
+          stock_price: Number(t.stock_price || 0),
+          description: t.description || "",
+          tx_date: t.tx_date || getLocalDateStr(),
+          source: t.source || "undo_restore",
+        }),
+      });
+      if (recreated?.transaction?.id) {
+        pushRedoRecord({ kind: "finance_tx_created", id: recreated.transaction.id, label: rec.label });
+      }
+      await loadFinanceDashboard();
+    } else if (rec.kind === "finance_account_patch" && rec.id && rec.patch) {
+      const patched = await api(`/api/finance/accounts/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      if (rec.redo_patch && patched?.account) {
+        pushRedoRecord({ kind: "finance_account_patch", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label });
+      }
+      await loadFinanceDashboard();
     } else if (rec.kind === "goal") {
       await api("/api/goals/items", {
         method: "POST",
@@ -1045,6 +1118,8 @@ function switchMainTab(tabName) {
   } else if (tabName === "ai") {
     loadKnowledgeReview();
     loadDailyNotes();
+  } else if (tabName === "finance") {
+    loadFinanceDashboard();
   }
 }
 
@@ -4310,6 +4385,9 @@ function renderSummaryDetail(s, progressData = null) {
   const commentaryHtml = d.ai_commentary
     ? `<div class="ai-commentary-box"><strong>Nhận xét cuối ngày:</strong><div>${esc(stripYearInFeedback(d.ai_commentary))}</div></div>`
     : "";
+  const financeTodayHtml = d.finance_today?.line
+    ? `<div class="summary-chart-card"><strong>Tài chính hôm nay</strong><div class="muted">${esc(d.finance_today.line)}</div></div>`
+    : "";
 
   document.getElementById("summary-detail-box").innerHTML = `
     <div class="summary-kpis">
@@ -4319,6 +4397,7 @@ function renderSummaryDetail(s, progressData = null) {
     </div>
 
     ${commentaryHtml}
+    ${financeTodayHtml}
     ${completedList ? `<div class="summary-chart-card"><strong>Các việc đã làm (${s.completed_count})</strong><div class="qa-items-stack">${completedList}</div></div>` : ""}
     ${goalContribHtml}
     ${knowledgeHtml}
@@ -4588,13 +4667,21 @@ function setupQuickActionBar() {
         body: JSON.stringify({ transcript: text }),
       });
       state.lastVoiceProposal = proposal;
-      if (proposal.proposed_items?.length) {
+      const schedCnt = proposal.proposed_items?.length || 0;
+      const finCnt = proposal.proposed_finance_items?.length || 0;
+      if (schedCnt || finCnt) {
         renderVoiceApprovalBanner(proposal);
         input.value = "";
         const dLbl = proposal.detected_date_label || formatDayMonth(proposal.target_date);
-        showBanner(`AI đã tách ${proposal.proposed_items.length} nhiệm vụ cho ${dLbl} chờ ký chủ duyệt (Ôkê / Vứt).`);
+        if (finCnt && schedCnt) {
+          showBanner(`AI đã tách ${schedCnt} việc & ${finCnt} giao dịch tài chính chờ duyệt (Ôkê / Vứt).`);
+        } else if (finCnt) {
+          showBanner(`AI đã tách ${finCnt} giao dịch tài chính chờ ký chủ duyệt (Ôkê / Vứt).`);
+        } else {
+          showBanner(`AI đã tách ${schedCnt} nhiệm vụ cho ${dLbl} chờ ký chủ duyệt (Ôkê / Vứt).`);
+        }
       } else {
-        showBanner("Chưa nhận diện được nhiệm vụ cụ thể từ câu nói.", true);
+        showBanner("Chưa nhận diện được nhiệm vụ hoặc giao dịch cụ thể từ câu nói.", true);
       }
       renderVoiceProposalInFeed(proposal, []);
     } catch (err) {
@@ -4660,7 +4747,7 @@ function setupQuickActionBar() {
       showBanner("Đã lưu ghi chú nhanh!");
       return;
     }
-    if (info?.intent === "schedule" && info.confident) {
+    if ((info?.intent === "schedule" || info?.intent === "finance") && info.confident) {
       await runVoicePlanAutoToday(cleaned);
       return;
     }
@@ -4728,13 +4815,15 @@ function setupQuickActionBar() {
       },
       onServerResult: async (res) => {
         if (micStatus) micStatus.textContent = "";
-        if (res.intent === "schedule" && res.plan) {
-          setTimelineDateToToday(false);
+        if ((res.intent === "schedule" || res.intent === "finance") && res.plan) {
+          if (res.plan.proposed_items?.length) setTimelineDateToToday(false);
           state.lastVoiceProposal = res.plan;
-          if (res.plan.proposed_items?.length) {
+          const sCnt = res.plan.proposed_items?.length || 0;
+          const fCnt = res.plan.proposed_finance_items?.length || 0;
+          if (sCnt || fCnt) {
             renderVoiceApprovalBanner(res.plan);
             input.value = "";
-            showBanner(`AI đã tách ${res.plan.proposed_items.length} nhiệm vụ chờ ký chủ duyệt (Ôkê / Vứt).`);
+            showBanner(`AI đã tách ${sCnt ? `${sCnt} việc ` : ""}${fCnt ? `${fCnt} giao dịch tài chính ` : ""}chờ ký chủ duyệt (Ôkê / Vứt).`);
           }
           renderVoiceProposalInFeed(res.plan, []);
           return;
@@ -5524,6 +5613,8 @@ function getCommandPaletteCommands() {
     { id: "tab_schedule", label: "Chuyển sang tab Lịch trình", hint: "Phím 1", run: () => switchMainTab("schedule") },
     { id: "tab_analytics", label: "Chuyển sang tab Hiệu suất", hint: "Phím 2", run: () => switchMainTab("analytics") },
     { id: "tab_ai", label: "Chuyển sang tab Ghi chú", hint: "Phím 3", run: () => switchMainTab("ai") },
+    { id: "tab_finance", label: "Chuyển sang tab Tài chính", hint: "Phím 4", run: () => switchMainTab("finance") },
+    { id: "fin_quick_add", label: "Ghi nhanh giao dịch tài chính", hint: "Tài chính", run: () => openFinanceQuickModal() },
     {
       id: "focus_25",
       label: "Bắt đầu tập trung 25p (Việc ưu tiên)",
@@ -5974,6 +6065,13 @@ function populatePreferencesForm(prefs) {
 
   const sysCfg = prefs.system || {};
   setChk("pref-windows-startup", Boolean(sysCfg.run_on_windows_startup));
+
+  const finCfg = prefs.finance || {};
+  state.financeHideAmounts = Boolean(finCfg.hide_amounts);
+  const mb = finCfg.monthly_budget || {};
+  setVal("pref-budget-consumption", Number(mb.expense_consumption || 0));
+  setVal("pref-budget-liability", Number(mb.expense_liability || 0));
+  updatePrivacyButtonLabel();
 }
 
 function collectPreferencesFromUI() {
@@ -6022,6 +6120,13 @@ function collectPreferencesFromUI() {
     sleep_causal: {
       prep_minutes: Math.max(0, Math.min(120, Number(val("pref-causal-prep", 15)) || 0)),
       commute_minutes: Math.max(0, Math.min(180, Number(val("pref-causal-commute", 25)) || 0)),
+    },
+    finance: {
+      hide_amounts: Boolean(state.financeHideAmounts),
+      monthly_budget: {
+        expense_consumption: Math.max(0, Number(val("pref-budget-consumption", 0)) || 0),
+        expense_liability: Math.max(0, Number(val("pref-budget-liability", 0)) || 0),
+      },
     },
   };
 }
@@ -6375,7 +6480,7 @@ async function rulerPasteAtSelection() {
   }
 }
 
-/* ==================== VOICE MULTI-TASK APPROVAL (ÔKÊ / VỨT) & LEXICON ==================== */
+/* ==================== VOICE MULTI-TASK & FINANCE APPROVAL (ÔKÊ / VỨT) & LEXICON ==================== */
 function renderVoiceApprovalBanner(proposal) {
   const box = document.getElementById("voice-approval-banner");
   if (!box) return;
@@ -6384,7 +6489,11 @@ function renderVoiceApprovalBanner(proposal) {
     _origTitle: it.title,
     _key: i,
   }));
-  if (!items.length) {
+  const finItems = (proposal?.proposed_finance_items || []).map((it, i) => ({
+    ...it,
+    _key: i,
+  }));
+  if (!items.length && !finItems.length) {
     state.pendingVoiceApproval = null;
     box.classList.add("hidden");
     box.innerHTML = "";
@@ -6403,6 +6512,7 @@ function renderVoiceApprovalBanner(proposal) {
       proposal.confirmation_prompt ||
       "Phát hiện nhiệm vụ hàng ngày của ký chủ. Bạn có chấp nhận đưa hoạt động này vào lịch trình hay không?",
     items,
+    finance_items: finItems,
   };
   paintVoiceApprovalBanner();
 }
@@ -6421,7 +6531,9 @@ window.setVoiceApprovalDate = (which) => {
 function paintVoiceApprovalBanner() {
   const box = document.getElementById("voice-approval-banner");
   const pend = state.pendingVoiceApproval;
-  if (!box || !pend || !pend.items.length) {
+  const schedLen = pend?.items?.length || 0;
+  const finLen = pend?.finance_items?.length || 0;
+  if (!box || !pend || (!schedLen && !finLen)) {
     if (box) {
       box.classList.add("hidden");
       box.innerHTML = "";
@@ -6437,7 +6549,8 @@ function paintVoiceApprovalBanner() {
       .filter((g) => g.scope !== "week")
       .map((g) => ({ ...g, _lbl: g.title })),
   ];
-  const rowsHtml = pend.items
+  const totalCount = schedLen + finLen;
+  const rowsHtml = (pend.items || [])
     .map((it, idx) => {
       const win = it.start_time ? `${it.start_time}–${it.end_time || ""}` : `Chưa xếp giờ (Sơ đồ lộ trình)`;
       const goalOpts = [
@@ -6452,7 +6565,7 @@ function paintVoiceApprovalBanner() {
           <input type="text" class="voice-approval-title-input" id="va-title-${idx}" value="${esc(it.title)}" title="Có thể sửa chính tả trước khi bấm Ôkê — AI sẽ tự học" />
           <select class="voice-approval-goal-sel" id="va-goal-${idx}" title="Mục tiêu liên quan">${goalOpts}</select>
           <div class="voice-approval-actions">
-            <button type="button" class="btn btn-success btn-sm" ${pend.items.length === 1 ? 'data-kbd-confirm="true"' : ""} onclick="approveVoiceProposalItem(${idx})">Ôkê</button>
+            <button type="button" class="btn btn-success btn-sm" ${totalCount === 1 ? 'data-kbd-confirm="true"' : ""} onclick="approveVoiceProposalItem(${idx})">Ôkê</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="discardVoiceProposalItem(${idx})">Vứt</button>
           </div>
         </div>
@@ -6460,30 +6573,106 @@ function paintVoiceApprovalBanner() {
     })
     .join("");
 
+  const finTypeOpts = [
+    ["expense_consumption", "Chi tiêu dùng"],
+    ["expense_liability", "Chi tiêu sản"],
+    ["expense_asset", "Chi mua tài sản"],
+    ["income", "Thu nhập"],
+    ["transfer", "Chuyển khoản nội bộ"],
+    ["borrow", "Đi vay"],
+    ["lend", "Cho vay"],
+  ];
+  const finRowsHtml = (pend.finance_items || [])
+    .map((fit, fidx) => {
+      const amtText = formatMoneyVnd(fit.amount, false);
+      const tgtText = fit.target_account_name ? ` → ${fit.target_account_name}` : "";
+      const typeOptions = finTypeOpts
+        .map(([val, lbl]) => `<option value="${val}" ${fit.tx_type === val ? "selected" : ""}>${lbl}</option>`)
+        .join("");
+      return `
+        <div class="voice-approval-row" data-vaf-idx="${fidx}">
+          <span class="fin-tx-badge fin-badge-fin">${esc(amtText)}</span>
+          <select class="voice-approval-goal-sel" id="vaf-type-${fidx}">${typeOptions}</select>
+          <input type="text" class="voice-approval-title-input" id="vaf-desc-${fidx}" value="${esc(fit.description || "")}" />
+          <span class="muted-xs">${esc(fit.account_name || "Ví")}${esc(tgtText)}</span>
+          <div class="voice-approval-actions">
+            <button type="button" class="btn btn-success btn-sm" ${totalCount === 1 ? 'data-kbd-confirm="true"' : ""} onclick="approveFinanceProposalItem(${fidx})">Ôkê</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="discardFinanceProposalItem(${fidx})">Vứt</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
   const batchHtml =
-    pend.items.length > 1
+    totalCount > 1
       ? `<div class="row-actions" style="margin:0;">
-           <button type="button" class="btn btn-success btn-sm" data-kbd-confirm="true" onclick="approveAllVoiceProposals()">Ôkê tất cả (${pend.items.length})</button>
+           <button type="button" class="btn btn-success btn-sm" data-kbd-confirm="true" onclick="approveAllVoiceProposals()">Ôkê tất cả (${totalCount})</button>
            <button type="button" class="btn btn-ghost btn-sm" onclick="discardAllVoiceProposals()">Vứt tất cả</button>
          </div>`
       : "";
 
+  const dateBarHtml = schedLen
+    ? `<div class="voice-date-bar">
+         <span class="voice-date-pill">${svgIcon("calendar", true)} Ngày đích: <strong>${esc(pend.detected_date_label || formatDayMonth(pend.target_date))} (${esc(formatDayMonth(pend.target_date))})</strong></span>
+         <div class="row-actions" style="margin:0;">
+           <button type="button" class="btn ${isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('today')">Hôm nay</button>
+           <button type="button" class="btn ${!isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('tomorrow')">Ngày mai</button>
+         </div>
+       </div>`
+    : "";
+
   box.classList.remove("hidden");
   box.innerHTML = `
-    <div class="voice-date-bar">
-      <span class="voice-date-pill">${svgIcon("calendar", true)} Ngày đích: <strong>${esc(pend.detected_date_label || formatDayMonth(pend.target_date))} (${esc(formatDayMonth(pend.target_date))})</strong></span>
-      <div class="row-actions" style="margin:0;">
-        <button type="button" class="btn ${isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('today')">Hôm nay</button>
-        <button type="button" class="btn ${!isTodayTarget ? "btn-primary" : "btn-ghost"} btn-xs" onclick="setVoiceApprovalDate('tomorrow')">Ngày mai</button>
-      </div>
-    </div>
-    <div class="voice-approval-list">${rowsHtml}</div>
+    ${dateBarHtml}
+    <div class="voice-approval-list">${rowsHtml}${finRowsHtml}</div>
     <div class="voice-approval-footer">
       <div class="voice-approval-prompt">${esc(pend.confirmation_prompt)}</div>
       ${batchHtml}
     </div>
   `;
 }
+
+window.approveFinanceProposalItem = async (fidx) => {
+  const pend = state.pendingVoiceApproval;
+  const fit = pend?.finance_items?.[fidx];
+  if (!fit) return;
+  const txType = document.getElementById(`vaf-type-${fidx}`)?.value || fit.tx_type;
+  const desc = (document.getElementById(`vaf-desc-${fidx}`)?.value || fit.description || "").trim();
+  try {
+    const res = await api("/api/finance/transactions", {
+      method: "POST",
+      body: JSON.stringify({
+        tx_type: txType,
+        amount: Number(fit.amount),
+        account_id: fit.account_id || null,
+        target_account_id: fit.target_account_id || null,
+        counterparty: fit.counterparty || "",
+        description: desc,
+        tx_date: fit.tx_date || getLocalDateStr(),
+        source: "voice_chat",
+      }),
+    });
+    if (res?.transaction?.id) {
+      pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: desc || fit.tx_label });
+    }
+    pend.finance_items.splice(fidx, 1);
+    paintVoiceApprovalBanner();
+    await loadFinanceDashboard();
+    notifyFinanceBudgetAlerts(res?.budget_alerts);
+    showBanner(`Ôkê! Đã ghi ${formatMoneyVnd(fit.amount, false)} vào sổ Tài chính (Ctrl+Z hoàn tác).`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.discardFinanceProposalItem = (fidx) => {
+  const pend = state.pendingVoiceApproval;
+  if (!pend?.finance_items?.[fidx]) return;
+  const removed = pend.finance_items.splice(fidx, 1)[0];
+  paintVoiceApprovalBanner();
+  showBanner(`Đã bỏ qua giao dịch "${removed.description || formatMoneyVnd(removed.amount, false)}".`);
+};
 
 window.approveVoiceProposalItem = async (idx) => {
   const pend = state.pendingVoiceApproval;
@@ -6550,8 +6739,8 @@ window.discardVoiceProposalItem = (idx) => {
 
 window.approveAllVoiceProposals = async () => {
   const pend = state.pendingVoiceApproval;
-  if (!pend || !pend.items.length) return;
-  const itemsPayload = pend.items.map((it, idx) => {
+  if (!pend || (!pend.items?.length && !pend.finance_items?.length)) return;
+  const itemsPayload = (pend.items || []).map((it, idx) => {
     const editedTitle = (document.getElementById(`va-title-${idx}`)?.value || it.title).trim() || it.title;
     const goalVal = document.getElementById(`va-goal-${idx}`)?.value || "";
     if (it._origTitle && editedTitle !== it._origTitle) {
@@ -6572,22 +6761,47 @@ window.approveAllVoiceProposals = async () => {
       notes: it.notes || "",
     };
   });
+  const finPayloads = (pend.finance_items || []).map((fit, fidx) => ({
+    tx_type: document.getElementById(`vaf-type-${fidx}`)?.value || fit.tx_type,
+    amount: Number(fit.amount),
+    account_id: fit.account_id || null,
+    target_account_id: fit.target_account_id || null,
+    counterparty: fit.counterparty || "",
+    description: (document.getElementById(`vaf-desc-${fidx}`)?.value || fit.description || "").trim(),
+    tx_date: fit.tx_date || getLocalDateStr(),
+    source: "voice_chat",
+  }));
   try {
-    const res = await api("/api/voice/apply", { method: "POST", body: JSON.stringify({ items: itemsPayload }) });
-    const saved = res?.saved_items || [];
-    const savedIds = saved.map((x) => x.id);
-    if (savedIds.length) {
-      pushUndoRecord({
-        kind: "schedule_created",
-        ids: savedIds,
-        shifted_routines: saved.flatMap((x) => x.shifted_routines || []),
-        label: `${savedIds.length} nhiệm vụ giọng nói`,
-      });
+    let savedSchedCount = 0;
+    if (itemsPayload.length) {
+      const res = await api("/api/voice/apply", { method: "POST", body: JSON.stringify({ items: itemsPayload }) });
+      const saved = res?.saved_items || [];
+      const savedIds = saved.map((x) => x.id);
+      savedSchedCount = res?.saved_count || savedIds.length;
+      if (savedIds.length) {
+        pushUndoRecord({
+          kind: "schedule_created",
+          ids: savedIds,
+          shifted_routines: saved.flatMap((x) => x.shifted_routines || []),
+          label: `${savedIds.length} nhiệm vụ giọng nói`,
+        });
+      }
+    }
+    let savedFinCount = 0;
+    let lastAlerts = [];
+    for (const fp of finPayloads) {
+      const fRes = await api("/api/finance/transactions", { method: "POST", body: JSON.stringify(fp) });
+      if (fRes?.transaction?.id) {
+        savedFinCount += 1;
+        pushUndoRecord({ kind: "finance_tx_created", id: fRes.transaction.id, label: fp.description || fp.tx_type });
+      }
+      if (fRes?.budget_alerts?.length) lastAlerts = fRes.budget_alerts;
     }
     state.pendingVoiceApproval = null;
     paintVoiceApprovalBanner();
-    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope()]);
-    showBanner(`Ôkê! Đã thêm ${res.saved_count} nhiệm vụ vào lịch trình (Ctrl+Z để hoàn tác).`);
+    await Promise.all([loadGoalsContext(), reloadCurrentScheduleScope(), loadFinanceDashboard()]);
+    notifyFinanceBudgetAlerts(lastAlerts);
+    showBanner(`Ôkê! Đã lưu ${savedSchedCount} lịch trình & ${savedFinCount} giao dịch tài chính (Ctrl+Z hoàn tác).`);
   } catch (err) {
     showBanner(err.message, true);
   }
@@ -7672,6 +7886,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupRightClickContextMenu();
   setupPhase2Enhancements();
   setupPreferencesHandlers();
+  setupFinanceHandlers();
   setupProactiveAssistant();
   setupKeyboardNavigation();
 
@@ -7804,6 +8019,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeDeletePopover();
       closeContextMenu();
       closeQuickEditModal();
+      closeFinanceQuickModal();
       closeCommandPalette();
       closeConflictModal();
       closeSettingsModal();
@@ -7874,6 +8090,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (e.key === "1") return switchMainTab("schedule");
       if (e.key === "2") return switchMainTab("analytics");
       if (e.key === "3") return switchMainTab("ai");
+      if (e.key === "4") return switchMainTab("finance");
       if (e.key.toLowerCase() === "t") {
         e.preventDefault();
         switchMainTab("schedule");
@@ -7912,3 +8129,598 @@ document.addEventListener("DOMContentLoaded", async () => {
     loadTimeAnalytics();
   }, 30000);
 });
+
+
+/* ==================== TAB 4: FINANCE (100% SQLITE) ==================== */
+const FIN_TX_LABELS = {
+  income: "Thu nhập",
+  transfer: "Chuyển khoản nội bộ",
+  expense_consumption: "Chi tiêu dùng",
+  expense_liability: "Chi tiêu sản",
+  expense_asset: "Chi mua tài sản",
+  borrow: "Đi vay",
+  lend: "Cho vay",
+  repay_borrow: "Trả nợ vay",
+  collect_lend: "Thu nợ cho vay",
+};
+
+function formatMoneyVnd(amount, respectPrivacy = true) {
+  if (respectPrivacy && state.financeHideAmounts) return "***";
+  const num = Math.round(Number(amount || 0));
+  const sign = num < 0 ? "-" : "";
+  return `${sign}${Math.abs(num).toLocaleString("vi-VN")}đ`;
+}
+
+function parseVnQuickAmount(raw) {
+  const txt = String(raw || "").trim().toLowerCase();
+  if (!txt) return 0;
+  const clean = txt.replace(/\s+/g, "");
+  const mTr = clean.match(/^(\d+(?:[.,]\d+)?)(?:tr|trieu|triệu|cu|củ)(\d{1,3})?$/);
+  if (mTr) {
+    let val = parseFloat(mTr[1].replace(",", ".")) * 1_000_000;
+    if (mTr[2] && !mTr[1].includes(".") && !mTr[1].includes(",")) {
+      val += parseInt(mTr[2], 10) * (10 ** (6 - mTr[2].length));
+    }
+    return Math.round(val);
+  }
+  const mK = clean.match(/^(\d+(?:[.,]\d+)?)(?:k|nghin|nghìn|ngan|ngàn)$/);
+  if (mK) {
+    return Math.round(parseFloat(mK[1].replace(",", ".")) * 1000);
+  }
+  const digits = clean.replace(/[^\d.-]/g, "").replace(/\.(?=\d{3}(?:\D|$))/g, "");
+  return Math.max(0, Math.round(parseFloat(digits) || 0));
+}
+
+function updatePrivacyButtonLabel() {
+  const btn = document.getElementById("btn-fin-toggle-privacy");
+  if (!btn) return;
+  btn.innerHTML = state.financeHideAmounts
+    ? `${svgIcon("eye", true)}<span>Đang ẩn số tiền</span>`
+    : `${svgIcon("eye", true)}<span>Ẩn/Hiện số tiền</span>`;
+}
+
+function notifyFinanceBudgetAlerts(alerts) {
+  if (!Array.isArray(alerts) || !alerts.length) return;
+  for (const a of alerts) {
+    if (a?.message) {
+      showBanner(a.message, a.alert_level === "exceeded_100");
+    }
+  }
+}
+
+function closeFinanceQuickModal() {
+  document.getElementById("finance-quick-modal")?.classList.add("hidden");
+}
+
+function syncFinanceQuickModalFields() {
+  const txType = document.getElementById("fq-tx-type")?.value || "expense_consumption";
+  const needTarget = txType === "transfer" || txType === "expense_asset";
+  const needParty = txType === "borrow" || txType === "lend";
+  const tgtWrap = document.getElementById("fq-target-wrap");
+  const stockWrap = document.getElementById("fq-stock-wrap");
+  const partyWrap = document.getElementById("fq-party-wrap");
+  if (tgtWrap) tgtWrap.classList.toggle("hidden", !needTarget);
+  if (partyWrap) partyWrap.classList.toggle("hidden", !needParty);
+
+  const tgtSel = document.getElementById("fq-target-account");
+  const accounts = state.financeDashboard?.accounts || [];
+  const chosenTgt = accounts.find((a) => Number(a.id) === Number(tgtSel?.value));
+  const showStockQty = txType === "expense_asset" && chosenTgt?.asset_subtype === "stock_vn";
+  if (stockWrap) stockWrap.classList.toggle("hidden", !showStockQty);
+}
+
+function populateFinanceAccountSelects(accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const srcSel = document.getElementById("fq-account");
+  const tgtSel = document.getElementById("fq-target-account");
+  const optsHtml = list.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  if (srcSel) srcSel.innerHTML = optsHtml;
+  if (tgtSel) {
+    const assetFirst = [...list].sort((a, b) => (a.account_group === "other_asset" ? -1 : 1) - (b.account_group === "other_asset" ? -1 : 1));
+    tgtSel.innerHTML = assetFirst.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+    if (assetFirst.length > 1 && srcSel && tgtSel.value === srcSel.value) {
+      tgtSel.value = String(assetFirst[1].id);
+    }
+  }
+}
+
+function openFinanceQuickModal() {
+  const modal = document.getElementById("finance-quick-modal");
+  if (!modal) return;
+  const dateInp = document.getElementById("fq-date");
+  if (dateInp) dateInp.value = getLocalDateStr();
+  const amtInp = document.getElementById("fq-amount");
+  if (amtInp) amtInp.value = "";
+  const descInp = document.getElementById("fq-desc");
+  if (descInp) descInp.value = "";
+  const partyInp = document.getElementById("fq-counterparty");
+  if (partyInp) partyInp.value = "";
+  const qtyInp = document.getElementById("fq-stock-qty");
+  if (qtyInp) qtyInp.value = "";
+
+  const accounts = state.financeDashboard?.accounts || [];
+  if (!accounts.length) {
+    loadFinanceDashboard().then(() => {
+      populateFinanceAccountSelects(state.financeDashboard?.accounts || []);
+      syncFinanceQuickModalFields();
+    });
+  } else {
+    populateFinanceAccountSelects(accounts);
+    syncFinanceQuickModalFields();
+  }
+  modal.classList.remove("hidden");
+  setTimeout(() => amtInp?.focus(), 30);
+}
+
+function renderFinanceBucketChart(period) {
+  const box = document.getElementById("fin-bucket-chart");
+  const totLbl = document.getElementById("fin-bucket-total-lbl");
+  if (!box) return;
+  const b = period?.buckets || {};
+  const cons = b.expense_consumption || { amount: 0, pct: 0, label: "Chi tiêu dùng" };
+  const liab = b.expense_liability || { amount: 0, pct: 0, label: "Chi tiêu sản" };
+  const asset = b.expense_asset || { amount: 0, pct: 0, label: "Chi mua tài sản" };
+  const total = Number(period?.expense_total || 0);
+  if (totLbl) totLbl.textContent = formatMoneyVnd(total);
+
+  if (total <= 0) {
+    box.innerHTML = `<div class="muted-xs" style="padding:14px 0;">Chưa có khoản chi nào trong kỳ.</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="fin-bucket-bar-wrap" title="Tiêu dùng ${cons.pct}% • Tiêu sản ${liab.pct}% • Mua tài sản ${asset.pct}%">
+      <div style="width:${cons.pct}%;background:#38bdf8;"></div>
+      <div style="width:${liab.pct}%;background:#f59e0b;"></div>
+      <div style="width:${asset.pct}%;background:#34d399;"></div>
+    </div>
+    <div class="fin-bucket-legend">
+      <div class="fin-legend-row"><span><span class="fin-dot" style="background:#38bdf8;"></span>${esc(cons.label)}</span><strong>${formatMoneyVnd(cons.amount)} (${cons.pct}%)</strong></div>
+      <div class="fin-legend-row"><span><span class="fin-dot" style="background:#f59e0b;"></span>${esc(liab.label)}</span><strong>${formatMoneyVnd(liab.amount)} (${liab.pct}%)</strong></div>
+      <div class="fin-legend-row"><span><span class="fin-dot" style="background:#34d399;"></span>${esc(asset.label)}</span><strong>${formatMoneyVnd(asset.amount)} (${asset.pct}%)</strong></div>
+    </div>
+  `;
+}
+
+function renderFinanceNavChart(history, delta) {
+  const box = document.getElementById("fin-nav-chart");
+  const deltaLbl = document.getElementById("fin-nav-delta-lbl");
+  if (!box) return;
+  if (deltaLbl) {
+    const sign = delta > 0 ? "+" : "";
+    deltaLbl.textContent = `${sign}${formatMoneyVnd(delta)}`;
+  }
+  const pts = Array.isArray(history) ? history : [];
+  if (!pts.length) {
+    box.innerHTML = `<div class="muted-xs" style="padding:14px 0;">Chưa có dữ liệu biến động NAV.</div>`;
+    return;
+  }
+  if (pts.length === 1) {
+    box.innerHTML = `<div class="muted-xs" style="padding:14px 0;">NAV hiện tại (${esc(formatDayMonth(pts[0].snapshot_date))}): <strong>${formatMoneyVnd(pts[0].nav)}</strong></div>`;
+    return;
+  }
+  const w = 360;
+  const h = 92;
+  const vals = pts.map((p) => Number(p.nav || 0));
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(1, maxV - minV);
+  const coords = pts.map((p, i) => {
+    const x = 10 + (i / Math.max(1, pts.length - 1)) * (w - 20);
+    const y = h - 14 - ((Number(p.nav || 0) - minV) / span) * (h - 28);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  box.innerHTML = `
+    <svg viewBox="0 0 ${w} ${h}" width="100%" height="92" aria-label="Biểu đồ biến động NAV">
+      <polyline fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="${coords.join(" ")}" />
+    </svg>
+    <div class="section-row muted-xs">
+      <span>${esc(formatDayMonth(pts[0].snapshot_date))}: ${formatMoneyVnd(pts[0].nav)}</span>
+      <span>${esc(formatDayMonth(pts[pts.length - 1].snapshot_date))}: ${formatMoneyVnd(pts[pts.length - 1].nav)}</span>
+    </div>
+  `;
+}
+
+function renderFinanceAccounts(accounts) {
+  const el = document.getElementById("fin-accounts-list");
+  const settingsList = document.getElementById("fin-settings-accounts-list");
+  const groups = [
+    ["bank", "Tiền tài khoản"],
+    ["cash", "Tiền mặt"],
+    ["other_asset", "Tài sản khác"],
+  ];
+
+  if (el) {
+    const html = groups
+      .map(([gKey, gLabel]) => {
+        const items = (accounts || []).filter((a) => a.account_group === gKey);
+        if (!items.length) return "";
+        const rows = items
+          .map((a) => {
+            let subMeta = "";
+            let pnlBadge = "";
+            let editBtn = "";
+            if (a.asset_subtype === "stock_vn") {
+              const pnl = Number(a.pnl_amount || 0);
+              const pct = Number(a.pnl_pct || 0);
+              const sign = pnl >= 0 ? "+" : "";
+              const cls = pnl >= 0 ? "fin-pnl-pos" : "fin-pnl-neg";
+              subMeta = `${a.stock_symbol || a.name} • SL ${a.quantity} • Vốn ${formatMoneyVnd(a.cost_price)} • Giá ${formatMoneyVnd(a.current_price || a.cost_price)}`;
+              pnlBadge = `<span class="${cls}">${state.financeHideAmounts ? "***" : `${sign}${formatMoneyVnd(pnl, false)} (${sign}${pct}%)`}</span>`;
+            } else if (gKey === "other_asset") {
+              subMeta = a.asset_subtype === "bond" ? "Trái phiếu" : a.asset_subtype === "savings" ? "Tiết kiệm" : "Tài sản khác";
+              editBtn = `<button type="button" class="btn btn-ghost btn-xs" onclick="promptUpdateAssetBalance(${a.id}, ${Number(a.market_value || 0)})" title="Cập nhật giá trị tay">Sửa giá trị</button>`;
+            }
+            return `
+              <div class="fin-acc-row">
+                <div class="fin-acc-main">
+                  <strong>${esc(a.name)}</strong>
+                  ${subMeta ? `<span class="muted-xs">${esc(subMeta)}</span>` : ""}
+                </div>
+                <div class="fin-acc-val">
+                  ${pnlBadge}
+                  <strong>${formatMoneyVnd(a.market_value)}</strong>
+                  ${editBtn}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+        return `<div class="fin-group-title">${esc(gLabel)}</div>${rows}`;
+      })
+      .join("");
+    el.innerHTML = html || `<div class="muted-xs">Chưa có ví / tài sản nào.</div>`;
+  }
+
+  if (settingsList) {
+    settingsList.innerHTML = (accounts || [])
+      .map((a) => {
+        const grpLbl = a.account_group === "bank" ? "Tài khoản" : a.account_group === "cash" ? "Tiền mặt" : "Tài sản khác";
+        return `
+          <div class="editor-row">
+            <span><strong>${esc(a.name)}</strong> <span class="muted-xs">(${grpLbl}${a.stock_symbol ? ` • ${esc(a.stock_symbol)} x${a.quantity}` : ""})</span></span>
+            <div class="row-actions" style="margin:0;gap:5px;">
+              <span class="muted-xs">${formatMoneyVnd(a.market_value)}</span>
+              <button type="button" class="btn-icon" onclick="deleteFinanceAccount(${a.id}, '${esc(a.name)}')" title="Xóa / Ẩn">${svgIcon("x", true)}</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("") || `<div class="muted-xs">Chưa có ví nào.</div>`;
+  }
+}
+
+function renderFinanceDebts(debts, summary) {
+  const el = document.getElementById("fin-debts-list");
+  const lbl = document.getElementById("fin-debt-summary-lbl");
+  if (lbl) {
+    lbl.textContent = `Cho vay ${formatMoneyVnd(summary?.total_receivables || 0)} • Đi vay ${formatMoneyVnd(summary?.total_liabilities || 0)}`;
+  }
+  if (!el) return;
+  const openDebts = (debts || []).filter((d) => d.status === "open");
+  if (!openDebts.length) {
+    el.innerHTML = `<div class="muted-xs">Không có khoản vay / cho vay nào đang mở.</div>`;
+    return;
+  }
+  el.innerHTML = openDebts
+    .map((d) => {
+      const isBorrow = d.debt_type === "borrow";
+      const badgeCls = isBorrow ? "fin-badge-neg" : "fin-badge-fin";
+      const typeLbl = isBorrow ? "Đi vay" : "Cho vay";
+      const actLbl = isBorrow ? "Trả hết" : "Đã thu";
+      return `
+        <div class="fin-debt-row">
+          <div class="fin-acc-main">
+            <div><span class="fin-tx-badge ${badgeCls}">${typeLbl}</span> <strong>${esc(d.counterparty)}</strong></div>
+            <span class="muted-xs">${esc(formatDayMonth(d.debt_date))}${d.account_name ? ` • ${esc(d.account_name)}` : ""}</span>
+          </div>
+          <div class="fin-acc-val">
+            <strong>${formatMoneyVnd(d.remaining)}</strong>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="settleFinanceDebt(${d.id})">${actLbl}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderFinanceTransactions(transactions) {
+  const el = document.getElementById("fin-transactions-list");
+  const cntLbl = document.getElementById("fin-tx-count-lbl");
+  const list = Array.isArray(transactions) ? transactions : [];
+  if (cntLbl) cntLbl.textContent = `${list.length} giao dịch`;
+  if (!el) return;
+  if (!list.length) {
+    el.innerHTML = `<div class="muted-xs">Chưa có giao dịch nào trong kỳ này. Bấm "+ Ghi nhanh" hoặc nói vào Mic.</div>`;
+    return;
+  }
+  el.innerHTML = list
+    .map((t) => {
+      const lbl = FIN_TX_LABELS[t.tx_type] || t.tx_type;
+      const isNeg = t.tx_type.startsWith("expense_") || t.tx_type === "lend" || t.tx_type === "repay_borrow";
+      const sign = t.tx_type === "transfer" ? "" : (isNeg ? "-" : "+");
+      const badgeCls = t.tx_type === "income" || t.tx_type === "expense_asset" ? "fin-badge-fin" : (isNeg ? "fin-badge-neg" : "");
+      const route = t.target_account_name ? `${t.account_name || ""} → ${t.target_account_name}` : (t.account_name || "");
+      return `
+        <div class="fin-tx-row">
+          <div class="fin-tx-main">
+            <div><span class="fin-tx-badge ${badgeCls}">${esc(lbl)}</span> <strong>${esc(t.description || lbl)}</strong></div>
+            <span class="muted-xs">${esc(formatDayMonth(t.tx_date))} • ${esc(route)}${t.counterparty ? ` • ${esc(t.counterparty)}` : ""}</span>
+          </div>
+          <div class="fin-acc-val">
+            <strong>${state.financeHideAmounts ? "***" : `${sign}${formatMoneyVnd(t.amount, false)}`}</strong>
+            <button type="button" class="btn-icon" onclick="deleteFinanceTransaction(${t.id})" title="Xóa & hoàn tác số dư">${svgIcon("x", true)}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderFinanceDashboard(data) {
+  if (!data) return;
+  state.financeDashboard = data;
+  if (typeof data.hide_amounts === "boolean" && state.prefs?.finance == null) {
+    state.financeHideAmounts = data.hide_amounts;
+  }
+  updatePrivacyButtonLabel();
+
+  const rangeEl = document.getElementById("fin-period-range");
+  if (rangeEl) rangeEl.textContent = `${formatDayMonth(data.start_date)} – ${formatDayMonth(data.end_date)}`;
+
+  const s = data.summary || {};
+  const p = data.period || {};
+  const kpiEl = document.getElementById("fin-kpi-grid");
+  if (kpiEl) {
+    kpiEl.innerHTML = `
+      <div class="fin-kpi-card">
+        <span class="muted-xs">NAV (Tài sản ròng)</span>
+        <strong>${formatMoneyVnd(s.nav || 0)}</strong>
+        <span class="muted-xs">Tiền &amp; TS + Cho vay - Nợ</span>
+      </div>
+      <div class="fin-kpi-card">
+        <span class="muted-xs">Tổng Tiền &amp; Tài sản</span>
+        <strong>${formatMoneyVnd(s.total_assets || 0)}</strong>
+        <span class="muted-xs">NH ${formatMoneyVnd(s.bank_total || 0)} • TM ${formatMoneyVnd(s.cash_total || 0)}</span>
+      </div>
+      <div class="fin-kpi-card">
+        <span class="muted-xs">Sổ Nợ (Cho vay / Đi vay)</span>
+        <strong>${formatMoneyVnd((s.total_receivables || 0) - (s.total_liabilities || 0))}</strong>
+        <span class="muted-xs">Thu ${formatMoneyVnd(s.total_receivables || 0)} / Nợ ${formatMoneyVnd(s.total_liabilities || 0)}</span>
+      </div>
+      <div class="fin-kpi-card">
+        <span class="muted-xs">Thu / Chi kỳ này</span>
+        <strong>${formatMoneyVnd(p.income_total || 0)} / ${formatMoneyVnd(p.expense_total || 0)}</strong>
+        <span class="muted-xs">Nội bộ (không tính chi): ${formatMoneyVnd(p.transfer_total || 0)}</span>
+      </div>
+    `;
+  }
+
+  const alertBox = document.getElementById("fin-budget-alerts");
+  if (alertBox) {
+    const activeAlerts = Object.values(data.budgets || {}).filter((b) => b.limit > 0 && b.pct >= 80);
+    if (activeAlerts.length) {
+      alertBox.classList.remove("hidden");
+      alertBox.innerHTML = activeAlerts
+        .map((b) => {
+          const cls = b.alert_level === "exceeded_100" ? "fin-alert-danger" : "fin-alert-warn";
+          return `<div class="fin-alert-banner ${cls}"><span>${esc(b.message)}</span><strong>${b.pct}%</strong></div>`;
+        })
+        .join("");
+    } else {
+      alertBox.classList.add("hidden");
+      alertBox.innerHTML = "";
+    }
+  }
+
+  renderFinanceBucketChart(p);
+  renderFinanceNavChart(data.nav_history || [], p.nav_delta || 0);
+  renderFinanceAccounts(data.accounts || []);
+  renderFinanceDebts(data.debts || [], s);
+  renderFinanceTransactions(data.transactions || []);
+}
+
+async function loadFinanceDashboard() {
+  try {
+    const scope = state.financeScope || "month";
+    const data = await api(`/api/finance/dashboard?scope=${encodeURIComponent(scope)}&date=${encodeURIComponent(getLocalDateStr())}`);
+    renderFinanceDashboard(data);
+  } catch (err) {
+    showBanner(`Lỗi tải Tài chính: ${err.message}`, true);
+  }
+}
+
+window.promptUpdateAssetBalance = async (accountId, currentVal) => {
+  const input = window.prompt("Nhập giá trị hiện tại mới cho tài sản (VNĐ):", String(Math.round(currentVal || 0)));
+  if (input === null) return;
+  const parsed = parseVnQuickAmount(input);
+  try {
+    await api(`/api/finance/accounts/${accountId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ balance: parsed }),
+    });
+    pushUndoRecord({
+      kind: "finance_account_patch",
+      id: accountId,
+      patch: { balance: currentVal },
+      redo_patch: { balance: parsed },
+      label: "Cập nhật giá trị tài sản",
+    });
+    await loadFinanceDashboard();
+    showBanner("Đã cập nhật giá trị tài sản (Ctrl+Z hoàn tác).");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deleteFinanceAccount = async (accountId, name) => {
+  try {
+    await api(`/api/finance/accounts/${accountId}`, { method: "DELETE" });
+    await loadFinanceDashboard();
+    showBanner(`Đã gỡ ví/tài sản "${name}".`);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.settleFinanceDebt = async (debtId) => {
+  try {
+    const res = await api(`/api/finance/debts/${debtId}/settle`, { method: "POST", body: JSON.stringify({}) });
+    if (res?.transaction?.id) {
+      pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: "Tất toán sổ nợ" });
+    }
+    await loadFinanceDashboard();
+    showBanner("Đã tất toán khoản nợ (Ctrl+Z hoàn tác).");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deleteFinanceTransaction = async (txId) => {
+  try {
+    const res = await api(`/api/finance/transactions/${txId}`, { method: "DELETE" });
+    if (res?.deleted) {
+      pushUndoRecord({ kind: "finance_tx_deleted", tx: res.deleted, label: res.deleted.description || "Xóa giao dịch" });
+    }
+    await loadFinanceDashboard();
+    showBanner("Đã xóa giao dịch và khôi phục số dư (Ctrl+Z hoàn tác).");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+function setupFinanceHandlers() {
+  document.querySelectorAll("#fin-scope-switch [data-fin-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.financeScope = btn.dataset.finScope || "month";
+      document.querySelectorAll("#fin-scope-switch [data-fin-scope]").forEach((b) => b.classList.toggle("active", b === btn));
+      loadFinanceDashboard();
+    });
+  });
+
+  document.getElementById("btn-fin-quick-add")?.addEventListener("click", openFinanceQuickModal);
+  document.getElementById("close-finance-quick-modal")?.addEventListener("click", closeFinanceQuickModal);
+  document.getElementById("fq-tx-type")?.addEventListener("change", syncFinanceQuickModalFields);
+  document.getElementById("fq-target-account")?.addEventListener("change", syncFinanceQuickModalFields);
+
+  document.getElementById("btn-fin-open-settings")?.addEventListener("click", () => {
+    openSettingsModal("finance");
+    loadFinanceDashboard();
+  });
+
+  document.getElementById("btn-fin-toggle-privacy")?.addEventListener("click", async () => {
+    state.financeHideAmounts = !state.financeHideAmounts;
+    updatePrivacyButtonLabel();
+    if (state.financeDashboard) renderFinanceDashboard(state.financeDashboard);
+    try {
+      const updated = await api("/api/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ finance: { hide_amounts: state.financeHideAmounts } }),
+      });
+      state.prefs = updated;
+    } catch (_) {}
+  });
+
+  document.getElementById("btn-fin-refresh-stocks")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-fin-refresh-stocks");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/finance/stocks/refresh", { method: "POST" });
+      await loadFinanceDashboard();
+      showBanner(res.message || "Đã làm mới giá cổ phiếu.", Boolean(res.offline));
+    } catch (err) {
+      showBanner(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("finance-quick-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const tx_type = document.getElementById("fq-tx-type")?.value || "expense_consumption";
+    const amount = parseVnQuickAmount(document.getElementById("fq-amount")?.value || "");
+    if (!amount || amount <= 0) return showBanner("Nhập số tiền hợp lệ (> 0).", true);
+    const account_id = Number(document.getElementById("fq-account")?.value || 0) || null;
+    const needTarget = tx_type === "transfer" || tx_type === "expense_asset";
+    const target_account_id = needTarget ? (Number(document.getElementById("fq-target-account")?.value || 0) || null) : null;
+    const stock_quantity = Number(document.getElementById("fq-stock-qty")?.value || 0) || 0;
+    const counterparty = (document.getElementById("fq-counterparty")?.value || "").trim();
+    const description = (document.getElementById("fq-desc")?.value || "").trim();
+    const tx_date = document.getElementById("fq-date")?.value || getLocalDateStr();
+
+    try {
+      const res = await api("/api/finance/transactions", {
+        method: "POST",
+        body: JSON.stringify({
+          tx_type,
+          amount,
+          account_id,
+          target_account_id,
+          stock_quantity,
+          counterparty,
+          description,
+          tx_date,
+          source: "quick_modal",
+        }),
+      });
+      if (res?.transaction?.id) {
+        pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: description || FIN_TX_LABELS[tx_type] });
+      }
+      closeFinanceQuickModal();
+      await loadFinanceDashboard();
+      notifyFinanceBudgetAlerts(res?.budget_alerts);
+      showBanner("Đã lưu giao dịch tài chính (Ctrl+Z hoàn tác).");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("fin-acc-subtype")?.addEventListener("change", (e) => {
+    const isStock = e.target.value === "stock_vn";
+    document.getElementById("fin-stock-fields")?.classList.toggle("hidden", !isStock);
+  });
+
+  document.getElementById("fin-add-account-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = (document.getElementById("fin-acc-name")?.value || "").trim();
+    const account_group = document.getElementById("fin-acc-group")?.value || "bank";
+    const asset_subtype = document.getElementById("fin-acc-subtype")?.value || "general";
+    const balance = Number(document.getElementById("fin-acc-balance")?.value || 0) || 0;
+    const stock_symbol = (document.getElementById("fin-acc-symbol")?.value || "").trim().toUpperCase();
+    const quantity = Number(document.getElementById("fin-acc-qty")?.value || 0) || 0;
+    const cost_price = Number(document.getElementById("fin-acc-cost")?.value || 0) || 0;
+
+    try {
+      await api("/api/finance/accounts", {
+        method: "POST",
+        body: JSON.stringify({ name, account_group, asset_subtype, balance, stock_symbol, quantity, cost_price }),
+      });
+      e.target.reset();
+      document.getElementById("fin-stock-fields")?.classList.add("hidden");
+      await loadFinanceDashboard();
+      showBanner(`Đã thêm ví / tài sản "${name}".`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-save-fin-budgets")?.addEventListener("click", async () => {
+    const cons = Math.max(0, Number(document.getElementById("pref-budget-consumption")?.value || 0) || 0);
+    const liab = Math.max(0, Number(document.getElementById("pref-budget-liability")?.value || 0) || 0);
+    try {
+      const updated = await api("/api/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({
+          finance: {
+            hide_amounts: Boolean(state.financeHideAmounts),
+            monthly_budget: { expense_consumption: cons, expense_liability: liab },
+          },
+        }),
+      });
+      state.prefs = updated;
+      await loadFinanceDashboard();
+      showBanner("Đã lưu trần chi tiêu hàng tháng!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+}

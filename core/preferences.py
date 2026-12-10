@@ -65,6 +65,13 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         "user_name": "Hoàng",
         "gender": "male",  # "male" -> "anh", "female" -> "chị"
     },
+    "finance": {
+        "hide_amounts": False,
+        "monthly_budget": {
+            "expense_consumption": 0.0,
+            "expense_liability": 0.0,
+        },
+    },
 }
 
 BACKUP_TABLES: tuple[str, ...] = (
@@ -87,6 +94,10 @@ BACKUP_TABLES: tuple[str, ...] = (
     "discipline_events",
     "mood_entries",
     "proactive_pings",
+    "finance_accounts",
+    "finance_debts",
+    "finance_transactions",
+    "finance_nav_snapshots",
 )
 
 
@@ -240,6 +251,22 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
     merged["profile"] = {
         "user_name": user_name,
         "gender": gender,
+    }
+
+    # 11. Finance privacy & monthly ceiling budgets
+    fin = merged.get("finance") if isinstance(merged.get("finance"), dict) else {}
+    mb = fin.get("monthly_budget") if isinstance(fin.get("monthly_budget"), dict) else {}
+    def _nonneg(v: Any) -> float:
+        try:
+            return round(max(0.0, float(v)), 0)
+        except (TypeError, ValueError):
+            return 0.0
+    merged["finance"] = {
+        "hide_amounts": bool(fin.get("hide_amounts", False)),
+        "monthly_budget": {
+            "expense_consumption": _nonneg(mb.get("expense_consumption", 0.0)),
+            "expense_liability": _nonneg(mb.get("expense_liability", 0.0)),
+        },
     }
     return merged
 

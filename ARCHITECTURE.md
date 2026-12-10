@@ -73,6 +73,12 @@ local-personal-assistant/
 │   │   └── diagnostics.py      # Tự chẩn đoán nguyên nhân lỗi & bảng phương án khắc phục từng bước
 │   ├── journal/                # Module 6: Lưu tiến trình hàng ngày, Hiệu suất Thực tế Ngày/Tuần/Tháng & Tổng kết cuối ngày
 │   │   └── __init__.py         # JournalService, event hooks (activity_recorded), /api/journal/* & JournalModule
+│   ├── finance/                # Module 9: Quản lý Tài chính cá nhân 100% SQLite (Ví, Tài sản, Cổ phiếu VN, Sổ Nợ, 3 giỏ chi & Ngân sách trần)
+│   │   ├── __init__.py         # FinanceModule đăng ký vào MODULES_REGISTRY
+│   │   ├── service.py          # FinanceService: NAV chuẩn, 3 giỏ chi, Sổ Nợ, Ngân sách trần 80%/100%, Undo snapshot
+│   │   ├── stock_api.py        # Gọi API giá cổ phiếu VN công khai nhẹ qua urllib stdlib (fallback an toàn khi offline)
+│   │   ├── parser.py           # Bóc tách giao dịch tài chính từ Mic/Chat tiếng Việt (tách câu ghép lịch trình + tài chính)
+│   │   └── router.py           # API /api/finance/* (dashboard, accounts, transactions, debts, stocks/refresh, parse)
 │   ├── proactive/              # Module 7: Trợ lý chủ động theo nhịp Flow động, Plan vs Actual, Idle Gap, Cảm xúc & Hỏi đáp cá nhân
 │   │   ├── __init__.py         # ProactiveModule đăng ký vào MODULES_REGISTRY
 │   │   ├── service.py          # Nhịp Flow động (0.5x khi học, 1.2x khi chơi), Idle/vắng mặt, đẩy việc lệch kế hoạch, nhắc tổng kết tối đa 2 lần
@@ -271,6 +277,46 @@ erDiagram
         TEXT created_at
         TEXT updated_at
     }
+    finance_accounts {
+        INTEGER id PK
+        TEXT name UK
+        TEXT account_group
+        TEXT asset_subtype
+        REAL balance
+        TEXT stock_symbol
+        REAL quantity
+        REAL cost_price
+        REAL current_price
+        INTEGER is_active
+    }
+    finance_debts {
+        INTEGER id PK
+        TEXT debt_type
+        TEXT counterparty
+        REAL principal
+        REAL remaining
+        INTEGER account_id FK
+        TEXT debt_date
+        TEXT status
+    }
+    finance_transactions {
+        INTEGER id PK
+        TEXT tx_date
+        TEXT tx_type
+        REAL amount
+        INTEGER account_id FK
+        INTEGER target_account_id FK
+        INTEGER debt_id FK
+        TEXT description
+        TEXT undo_meta_json
+    }
+    finance_nav_snapshots {
+        TEXT snapshot_date PK
+        REAL total_assets
+        REAL total_receivables
+        REAL total_liabilities
+        REAL nav
+    }
     goals ||--o{ free_time_activities : "links"
     goals ||--o{ schedule_items : "aligns_with"
     captures ||--o{ notes : "generates"
@@ -321,10 +367,12 @@ class BaseModule(ABC):
 - `GET /api/journal/knowledge-review`, `GET /api/journal/knowledge-reviews`, `POST/PATCH/DELETE /api/journal/knowledge-review*`, `POST /api/journal/knowledge-review/restore`: Hỗ trợ Mic RAM (chuẩn hóa chính tả trước khi lưu) + Gemini chắt lọc 3 ý 5W1H lưu **Markdown siêu gọn** (`- **Cốt lõi:**`, `- **Ứng dụng:**`, `- **Xem lại:**`) trong `daily_knowledge_reviews` (không lưu lặp transcript thô vào `raw_input` để tiết kiệm dung lượng SQLite); cho phép **Sửa** và **Xóa** (kèm `Ctrl+Z` hoàn tác) trong vòng 3 ngày, **tự khóa vĩnh viễn sau 3 ngày** (`is_locked=1`, HTTP `403`).
 - `POST /api/capture/upload` & `POST /api/qa/ask-with-image`: Hỗ trợ dán/gửi **nhiều ảnh (`Ctrl+V` nối tiếp)** qua `files`, xử lý thuần RAM / xóa tệp tạm tức thì, nén câu trả lời AI bằng `compact_markdown` trước khi lưu `qa_items`.
 - `GET/POST/PATCH/DELETE /api/journal/daily-notes`: Lưu & xem danh sách ghi chú tối giản theo ngày vào bảng `daily_notes` (tự động gắn ngày ghi, hỗ trợ lọc theo ngày, tuyệt đối không tự ý xóa).
-- **Giao diện 1 cột chia 3 Tab (`#main-view-tabs`, responsive sạch trên màn hình hẹp `390px` cho mobile Android, bật `user-select: text`, Command Palette `Ctrl+K`, bộ đếm Tập trung 25p, ước tính giờ xong `Xong ~HH:MM`, nút `Xong → cuối`, điều hướng bàn phím `↑ ↓ ← →` + `Enter` xác nhận `Ôkê`/`Đồng ý` + `Esc` đóng, phím tắt `1`/`2`/`3`/`T`, hoàn tác `Ctrl+Z` & làm lại `Ctrl+Y`):**
+- `GET /api/finance/dashboard`, `GET/POST/PATCH/DELETE /api/finance/accounts`, `GET/POST/DELETE /api/finance/transactions`, `GET/POST /api/finance/debts*`, `POST /api/finance/stocks/refresh`, `POST /api/finance/parse` (`modules/finance/`): Quản lý Ví & Tài sản 3 nhóm (`Tiền tài khoản`, `Tiền mặt`, `Tài sản khác`), cổ phiếu Việt Nam (`Mã + Số lượng + Giá vốn`, làm mới giá công khai nhẹ qua `urllib` không cần thư viện ngoài, giữ giá gần nhất nếu offline), Sổ Nợ (`Đi vay` / `Cho vay`), dòng tiền 3 giỏ tối giản (`Chi tiêu dùng`, `Chi tiêu sản`, `Chi mua tài sản` + `Thu nhập` + `Chuyển khoản nội bộ`), công thức `NAV = Tổng Tiền & Tài sản + Khoản cho vay - Nợ đi vay` (mua tài sản/đi vay/cho vay giữ nguyên NAV), cảnh báo trần chi tiêu tháng `80%`/`100%`, đồng bộ 1 dòng chi tiêu hôm nay vào `Tổng kết ngày`, tích hợp Mic/Chat thẻ duyệt `Ôkê`/`Vứt` và hoàn tác `Ctrl+Z`/`Ctrl+Y`.
+- **Giao diện 1 cột chia 4 Tab (`#main-view-tabs`, responsive sạch trên màn hình hẹp `390px` cho mobile Android, bật `user-select: text`, Command Palette `Ctrl+K`, bộ đếm Tập trung 25p, ước tính giờ xong `Xong ~HH:MM`, nút `Xong → cuối`, điều hướng bàn phím `↑ ↓ ← →` + `Enter` xác nhận `Ôkê`/`Đồng ý` + `Esc` đóng, phím tắt `1`/`2`/`3`/`4`/`T`, hoàn tác `Ctrl+Z` & làm lại `Ctrl+Y`):**
   1. `Lịch trình` (mặc định): Khung trên cùng chia tỷ lệ **2/3 – 1/3** giữa **Việc cần làm ngay bây giờ** và **Mục tiêu trong tuần** (hiển thị tiến độ định lượng `xong/tổng việc`, số phút đã học và thanh tiến độ); ô thêm nhanh hỗ trợ chọn **Mục tiêu trong tuần**; ngăn kéo thu gọn `Việc tồn đọng trước hôm nay`; hỗ trợ **Sửa chữ trực tiếp** (nút bút chì `.tl-btn-edit-text` hoặc double-click, kèm chọn lại nhóm 24h, `Enter` lưu / `Esc` hủy) và click trực tiếp khung giờ trên mọi thẻ việc lẫn khung `Giờ ngủ` kèm `Ctrl+Z`/`Ctrl+Y`.
   2. `Hiệu suất`: Bố cục 4 cột tỷ lệ **`20% – 30% – 30% – 20%`** (`Phân bổ 24h` 20% | `Trục 00:00 – 24:00` 30% | `Sơ đồ lộ trình` 30% | `Lịch sử hiệu suất` 20%), hỗ trợ **Camera Zoom tại tọa độ con trỏ chuột** (`Ctrl + lăn chuột` / `Ctrl + +` / `-` / `0` thu phóng **`75% – 150%`** trong `#camera-viewport`/`#camera-stage` cố định vừa khít màn hình, không làm lệch tọa độ kéo-thả trục 24h). `Trục 00:00 – 24:00` hiển thị **1 làn duy nhất theo bậc 5 phút (288 mốc)**, tự động gộp liền khối cùng nhóm (`_merge_adjacent_ruler_blocks`), mở rộng vùng nắm kéo giãn `ns-resize` vô hình `8–10px` kèm thanh nắm khi rê chuột, nút `Lưu lịch` luôn hiển thị trạng thái lưu + toast kết quả + xóa khung chọn thừa ngay lập tức; các ngày quá 5 ngày tự khóa cứng (chỉ xem + biểu tượng ổ khóa).
   3. `Ghi chú` (đổi tên từ `Phản hồi AI`): Chia 3 cột gọn gàng gồm **Lịch sử lưu lịch** (giữ nguyên toàn bộ dữ liệu & nút `Làm mới` cũ), **Ghi chú** tối giản (tự động lưu kèm ngày ghi vào `daily_notes`, bật `user-select: text`), và **Review kiến thức trong ngày** (5W1H Markdown gọn, Mic RAM chuẩn hóa chính tả, khóa vĩnh viễn sau 3 ngày). Sinh nhật Thư ký lưu ngầm tại `core.config.app_birthday` (`05/12/2026`).
+  4. `Tài chính`: Bố cục 1 cột tối giản 100% SQLite với nút bảo mật `👁️ Ẩn/Hiện số tiền`, bộ lọc `Ngày | Tuần | Tháng`, nút `+ Ghi nhanh`, nút `Làm mới` cổ phiếu VN, cảnh báo trần chi tiêu tháng `80%`/`100%`, 4 thẻ KPI NAV, biểu đồ tỷ lệ 3 giỏ chi & biến động NAV, danh sách Ví & Tài sản 3 nhóm, Sổ Nợ (`Đi vay` / `Cho vay`), và Dòng tiền trong kỳ hỗ trợ `Ctrl+Z`/`Ctrl+Y`. Tab 4 trong Cài đặt cho phép thêm/xóa Ví & Tài sản và cài đặt trần chi tiêu tháng.
 1. `core.config` xác thực `HOST == "127.0.0.1"` (từ chối chạy nếu khác).
 2. `core.database.init_db()` khởi tạo SQLite và bảng chuẩn.
 3. `core.plugin_manager.ModuleRegistry` nạp tất cả module từ `modules.MODULES_REGISTRY`, gọi `on_register(context)` và gắn từng `APIRouter` vào FastAPI app (`core.server`).
