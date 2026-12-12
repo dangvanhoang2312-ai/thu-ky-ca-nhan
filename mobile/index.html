@@ -4,14 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0f17" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Thư ký" />
+  <meta name="format-detection" content="telephone=no" />
   <title>Thư ký của Hoàng</title>
-  <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="manifest" href="./manifest.json?v=andromeda2" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png?v=andromeda2" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=andromeda2" />
+  <link rel="stylesheet" href="./styles.css?v=andromeda2" />
 </head>
 <body>
   <div id="m-toast" class="m-toast hidden" role="status" aria-live="polite"></div>
@@ -20,7 +22,7 @@
     <!-- Top Header with Andromeda Logo -->
     <header class="m-topbar">
       <div class="m-brand">
-        <img src="./icons/icon-192.png" class="m-logo" alt="Thiên hà Andromeda" />
+        <img src="./icons/icon-192.png?v=andromeda2" class="m-logo" alt="Thiên hà Andromeda" />
         <span id="m-app-title" class="m-title">Thư ký của Hoàng</span>
       </div>
       <div class="m-top-actions">
@@ -133,9 +135,9 @@
           <div id="m-bar-24h" class="m-bar-24h"></div>
           <div id="m-24h-legend" class="m-chips" style="justify-content:space-between;"></div>
           <div class="m-form-row" style="grid-template-columns:repeat(3,1fr);margin-top:9px;">
-            <button type="button" class="m-btn m-btn-xs" data-actual-cat="sleep">+30p Ngủ</button>
-            <button type="button" class="m-btn m-btn-xs m-btn-success" data-actual-cat="work">+30p Học/Làm</button>
-            <button type="button" class="m-btn m-btn-xs" data-actual-cat="free">+30p Rảnh</button>
+            <button type="button" class="m-btn m-btn-xs" data-actual-cat="sleep">Đang ngủ (+30p)</button>
+            <button type="button" class="m-btn m-btn-xs m-btn-success" data-actual-cat="work">Không rảnh (+30p)</button>
+            <button type="button" class="m-btn m-btn-xs" data-actual-cat="free">Rảnh (+30p)</button>
           </div>
         </div>
 
@@ -305,13 +307,19 @@
       </div>
 
       <div class="m-card m-stack">
-        <h4 class="m-card-title">👤 Hồ sơ cá nhân</h4>
+        <h4 class="m-card-title">👤 Hồ sơ cá nhân &amp; Xưng hô tự do</h4>
         <div class="m-form-row">
           <input type="text" id="m-user-name" placeholder="Tên của bạn" maxlength="40" />
-          <select id="m-user-gender">
-            <option value="male">Xưng Anh</option>
-            <option value="female">Xưng Chị</option>
-          </select>
+          <input type="text" id="m-user-pronoun" placeholder="Xưng hô (anh, chị, sếp...)" maxlength="32" />
+        </div>
+        <div class="m-chips" id="m-pronoun-chips">
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="anh">anh</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="chị">chị</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="cô">cô</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="dì">dì</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="chú">chú</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="bác">bác</button>
+          <button type="button" class="m-btn m-btn-xs" data-m-pronoun="bạn">bạn</button>
         </div>
         <button type="button" id="btn-save-profile" class="m-btn m-btn-primary">Lưu hồ sơ</button>
       </div>

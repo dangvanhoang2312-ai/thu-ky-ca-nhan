@@ -96,7 +96,7 @@ class ShutdownSleepRespondPayload(BaseModel):
 
 
 class ExpenseCheckinRespondPayload(BaseModel):
-    decision: str = Field(default="submit", pattern=r"^(submit|no_spend)$")
+    decision: str = Field(default="submit", pattern=r"^(submit|no_spend|already_entered)$")
     text: str = Field(default="", max_length=2000)
     target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     channel: str = Field(default="in_app", pattern=r"^(in_app|toast)$")

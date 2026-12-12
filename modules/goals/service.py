@@ -146,7 +146,7 @@ class GoalsService:
                 if not title:
                     continue
                 g_scope = str(g.get("scope", "day")).strip() or "day"
-                if g_scope not in ("day", "week", "month"):
+                if g_scope not in ("day", "week", "month", "year"):
                     g_scope = "day"
                 cur = conn.execute(
                     """

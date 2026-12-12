@@ -1952,12 +1952,29 @@ class ProactiveService:
         return None
 
     # ==================== 5B. END-OF-DAY EXPENSE REMINDER (21:00 & 22:00, MAX 2X, AUTO-STOP ON REPLY) ====================
+    def _has_expense_transactions_for_date(self, target_date: str) -> bool:
+        """Return True if Finance tab already has at least one spending transaction recorded for target_date."""
+        d_str = str(target_date or "")[:10]
+        if not d_str:
+            return False
+        with self.ctx.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM finance_transactions
+                WHERE tx_date = ?
+                  AND tx_type IN ('expense_consumption', 'expense_liability', 'expense_asset')
+                LIMIT 1
+                """,
+                (d_str,),
+            ).fetchone()
+            return row is not None
+
     def is_expense_checkin_confirmed(self, target_date: str | None = None, now_dt: datetime | None = None) -> bool:
         now = now_dt or datetime.now()
         d_str = (target_date or now.strftime("%Y-%m-%d"))[:10]
         st = self._load_state()
         answered = dict(st.get("expense_checkin_answered") or {})
-        return bool(answered.get(d_str))
+        return bool(answered.get(d_str)) or self._has_expense_transactions_for_date(d_str)
 
     def check_evening_expense_reminder(
         self,
@@ -1965,12 +1982,15 @@ class ProactiveService:
         consume: bool = True,
         channel: str = "toast",
     ) -> dict[str, Any] | None:
-        """Ask at most 2 times (at 21:00 and 22:00) if today's expenses have not been confirmed; stop immediately once answered."""
+        """Ask at most 2 times (at 21:00 and 22:00) if today's expenses have not been recorded or confirmed; stop immediately once answered or expense exists."""
         now = now_dt or datetime.now()
         if now.hour not in (21, 22):
             return None
 
         today_str = now.strftime("%Y-%m-%d")
+        if self._has_expense_transactions_for_date(today_str):
+            return None
+
         st = self._load_state()
         answered = dict(st.get("expense_checkin_answered") or {})
         if answered.get(today_str):
@@ -2004,6 +2024,7 @@ class ProactiveService:
             "title": "Ghi nhận chi tiêu cuối ngày",
             "message": f"{addr['full_address_cap']} hôm nay đã chi tiêu những gì rồi?",
             "placeholder": "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+            "already_entered_label": f"{addr['pronoun_cap']} nhập rồi em ạ",
         }
 
     def respond_expense_checkin(
@@ -2026,6 +2047,33 @@ class ProactiveService:
         clean_text = (text or "").strip()
 
         no_spend_phrases = {"0", "0k", "0đ", "0d", "khong", "không", "không chi", "khong chi", "hôm nay không chi", "chưa chi", "ko", "ko chi"}
+        already_phrases = {"nhập rồi", "nhap roi", "đã nhập", "da nhap"}
+        if dec in ("already_entered", "already", "done") or clean_text.lower() in already_phrases:
+            st = self._load_state()
+            answered = dict(st.get("expense_checkin_answered") or {})
+            answered[d_str] = {
+                "decision": "already_entered",
+                "channel": channel,
+                "saved_count": 0,
+                "answered_at": now.isoformat(timespec="seconds"),
+            }
+            if len(answered) > 30:
+                for k in sorted(answered.keys())[:-30]:
+                    answered.pop(k, None)
+            st["expense_checkin_answered"] = answered
+            self._save_state(st)
+            addr = self._addr()
+            return {
+                "ok": True,
+                "confirmed": True,
+                "decision": "already_entered",
+                "target_date": d_str,
+                "saved_count": 0,
+                "total_amount": 0.0,
+                "transactions": [],
+                "status_message": f"Dạ vâng, em đã chốt xong chi tiêu hôm nay của {addr['full_address']} và tắt nhắc trong ngày.",
+            }
+
         if dec in ("no_spend", "none", "zero") or clean_text.lower() in no_spend_phrases:
             st = self._load_state()
             answered = dict(st.get("expense_checkin_answered") or {})

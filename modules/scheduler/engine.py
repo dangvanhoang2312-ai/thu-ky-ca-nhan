@@ -1206,6 +1206,12 @@ class SchedulerService:
             cur = conn.execute(f"UPDATE schedule_items SET {set_clause} WHERE id = ?", values)
             if cur.rowcount == 0:
                 return None
+            if "status" in fields:
+                mapped_step_status = "done" if str(fields["status"]) == "done" else "pending"
+                conn.execute(
+                    "UPDATE plan_steps SET status = ?, updated_at = ? WHERE schedule_item_id = ?",
+                    (mapped_step_status, fields["updated_at"], item_id),
+                )
             row = conn.execute("SELECT * FROM schedule_items WHERE id = ?", (item_id,)).fetchone()
 
         self._emit_updated()

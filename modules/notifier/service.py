@@ -246,7 +246,11 @@ class NotifierService:
                     or ""
                 ).strip()
                 res = proactive_svc.respond_expense_checkin(
-                    decision="no_spend" if decision == "no_spend" else "submit",
+                    decision=(
+                        "no_spend"
+                        if decision == "no_spend"
+                        else ("already_entered" if decision == "already_entered" else "submit")
+                    ),
                     text=typed_text,
                     target_date=target_date,
                     channel="toast",
@@ -385,6 +389,7 @@ class NotifierService:
                         target_date=exp_rem["target_date"],
                         slot=exp_rem["slot"],
                         placeholder=exp_rem.get("placeholder") or "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+                        already_entered_label=exp_rem.get("already_entered_label") or f"{addr['pronoun_cap']} nhập rồi em ạ",
                     )
                     if self.notify(
                         exp_payload["title"],

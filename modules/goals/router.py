@@ -58,7 +58,7 @@ def create_goals_router(service: GoalsService) -> APIRouter:
     router = APIRouter(prefix="/api/goals", tags=["goals"])
 
     @router.get("/context")
-    def get_context(scope: str | None = Query(default=None, pattern=r"^(day|week|month)$")) -> dict[str, Any]:
+    def get_context(scope: str | None = Query(default=None, pattern=r"^(day|week|month|year)$")) -> dict[str, Any]:
         return service.get_current_context(scope=scope)
 
     @router.post("/onboarding")

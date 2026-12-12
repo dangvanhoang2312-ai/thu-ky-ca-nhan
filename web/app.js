@@ -200,8 +200,9 @@ function getUserAddressing(prefsObj = null) {
   const name = String(p.user_name || "Hoàng").trim() || "Hoàng";
   const gRaw = String(p.gender || "male").trim().toLowerCase();
   const gender = (gRaw === "female" || gRaw === "nữ" || gRaw === "nu") ? "female" : "male";
-  const pronoun = gender === "female" ? "chị" : "anh";
-  const pronounCap = gender === "female" ? "Chị" : "Anh";
+  const rawPronoun = String(p.pronoun || "").trim();
+  const pronoun = rawPronoun || (gender === "female" ? "chị" : "anh");
+  const pronounCap = pronoun ? (pronoun.charAt(0).toUpperCase() + pronoun.slice(1)) : "Anh";
   return {
     name,
     gender,
@@ -515,6 +516,12 @@ async function redoLastAction() {
         pushUndoRecord({ kind: "finance_account_patch", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label }, true);
       }
       await loadFinanceDashboard();
+    } else if (rec.kind === "finance_tx_edit" && rec.id && rec.patch) {
+      await api(`/api/finance/transactions/${rec.id}`, { method: "PATCH", body: JSON.stringify(rec.patch) });
+      if (rec.redo_patch) {
+        pushUndoRecord({ kind: "finance_tx_edit", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label }, true);
+      }
+      await loadFinanceDashboard();
     }
     showBanner(`Đã làm lại (Ctrl+Y): ${rec.label || "thao tác vừa hoàn tác"}`);
   } catch (err) {
@@ -773,6 +780,15 @@ async function undoLastAction() {
       });
       if (rec.redo_patch && patched?.account) {
         pushRedoRecord({ kind: "finance_account_patch", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label });
+      }
+      await loadFinanceDashboard();
+    } else if (rec.kind === "finance_tx_edit" && rec.id && rec.patch) {
+      await api(`/api/finance/transactions/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      if (rec.redo_patch) {
+        pushRedoRecord({ kind: "finance_tx_edit", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label });
       }
       await loadFinanceDashboard();
     } else if (rec.kind === "goal") {
@@ -1248,6 +1264,8 @@ function switchMainTab(tabName) {
     loadDailyNotes();
   } else if (tabName === "finance") {
     loadFinanceDashboard();
+  } else if (tabName === "plans") {
+    loadPlansTree();
   }
 }
 
@@ -1455,8 +1473,45 @@ async function loadGoalsContext() {
   renderGoalsEditor();
   renderDayGoalsStrip();
   renderWeeklyGoalsCard();
+  renderGoalNudgeStrip();
   if (!ctx.onboarding_completed) openGoalsModal();
 }
+
+function renderGoalNudgeStrip() {
+  const box = document.getElementById("goal-nudge-strip");
+  if (!box) return;
+  const byScope = state.goalsByScope || {};
+  const missing = [];
+  if (!(byScope.week || []).length) missing.push({ scope: "week", label: "Tuần này" });
+  if (!(byScope.month || []).length) missing.push({ scope: "month", label: "Tháng này" });
+  if (!(byScope.year || []).length) missing.push({ scope: "year", label: "Năm nay" });
+  if (!missing.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  const addr = getUserAddressing();
+  const names = missing.map((m) => m.label.toLowerCase()).join(" / ");
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <span>${esc(addr.fullCap)} muốn đạt được gì trong <strong>${esc(names)}</strong>?</span>
+    <div class="goal-nudge-actions">
+      ${missing
+        .map(
+          (m) =>
+            `<button type="button" class="btn btn-secondary btn-xs" onclick="quickFocusPlanScope('${m.scope}')">+ Mục tiêu ${esc(m.label)}</button>`
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+window.quickFocusPlanScope = (scope) => {
+  switchMainTab("plans");
+  const scSel = document.getElementById("plan-node-scope");
+  if (scSel && ["year", "month", "week", "day"].includes(scope)) scSel.value = scope;
+  setTimeout(() => document.getElementById("plan-node-title")?.focus(), 40);
+};
 
 function populateQuickGoalSelector() {
   const sel = document.getElementById("qt-goal-id");
@@ -1529,6 +1584,7 @@ window.updateWeeklyGoalMinutes = async (goalId, minsRaw) => {
 };
 
 function scopeBadgeLabel(scope) {
+  if (scope === "year") return "Năm";
   if (scope === "week") return "Tuần";
   if (scope === "month") return "Tháng";
   return "Ngày";
@@ -6331,11 +6387,14 @@ function populatePreferencesForm(prefs) {
   const d = prefs.display || {};
 
   const prof = prefs.profile || {};
+  const resolvedAddr = getUserAddressing(prefs);
   setVal("pref-profile-name", prof.user_name || "Hoàng");
-  setVal("pref-profile-gender", prof.gender === "female" ? "female" : "male");
-  const addr = getUserAddressing(prefs);
+  setVal("pref-profile-pronoun", resolvedAddr.pronoun || "anh");
+  document.querySelectorAll("#pref-pronoun-presets .pronoun-chip").forEach((ch) => {
+    ch.classList.toggle("active", ch.dataset.pronoun === resolvedAddr.pronoun);
+  });
   const profPrev = document.getElementById("pref-profile-preview");
-  if (profPrev) profPrev.textContent = `Thư ký sẽ gọi: ${addr.full}`;
+  if (profPrev) profPrev.textContent = `Cửa sổ: ${resolvedAddr.appTitle} • Thư ký sẽ gọi: ${resolvedAddr.full}`;
 
   setVal("pref-tier1-color", t.tier_1?.color);
   setVal("pref-tier1-label", t.tier_1?.label);
@@ -6399,17 +6458,19 @@ function collectPreferencesFromUI() {
   const val = (id, fb = "") => document.getElementById(id)?.value ?? fb;
   const chk = (id) => Boolean(document.getElementById(id)?.checked);
   const profName = String(val("pref-profile-name", "Hoàng")).trim() || "Hoàng";
-  const profGender = val("pref-profile-gender", "male") === "female" ? "female" : "male";
+  const profPronoun = String(val("pref-profile-pronoun", "anh")).trim() || "anh";
+  const profGender = ["chị", "chi", "cô", "co", "dì", "di", "bà", "ba"].includes(profPronoun.toLowerCase()) ? "female" : "male";
   return {
     profile: {
       user_name: profName,
       gender: profGender,
+      pronoun: profPronoun,
     },
     urgency_tiers: {
       tier_1: { label: val("pref-tier1-label", "Cứ từ từ"), color: val("pref-tier1-color", "#94a3b8"), min_days: Number(val("pref-tier1-days", 16)) },
       tier_2: { label: val("pref-tier2-label", "Chuẩn bị dần đi"), color: val("pref-tier2-color", "#2dd4bf"), min_days: Number(val("pref-tier2-days", 8)) },
       tier_3: { label: val("pref-tier3-label", "Sắp tới rồi, sắp tới rồi"), color: val("pref-tier3-color", "#38bdf8"), min_days: Number(val("pref-tier3-days", 4)) },
-      tier_4: { label: val("pref-tier4-label", `Em nhắc ${profGender === "female" ? "chị" : "anh"}`), color: val("pref-tier4-color", "#f59e0b"), min_days: 0 },
+      tier_4: { label: val("pref-tier4-label", `Em nhắc ${profPronoun}`), color: val("pref-tier4-color", "#f59e0b"), min_days: 0 },
     },
     groups: {
       fixed: { label: val("pref-group-fixed-label", "Hàng ngày"), color: val("pref-group-fixed-color", "#a78bfa") },
@@ -6545,17 +6606,26 @@ function setupPreferencesHandlers() {
 
   const refreshProfilePreview = () => {
     const nm = String(document.getElementById("pref-profile-name")?.value || "Hoàng").trim() || "Hoàng";
-    const gd = document.getElementById("pref-profile-gender")?.value === "female" ? "female" : "male";
-    const pr = gd === "female" ? "chị" : "anh";
+    const pr = String(document.getElementById("pref-profile-pronoun")?.value || "anh").trim() || "anh";
     const prevEl = document.getElementById("pref-profile-preview");
-    if (prevEl) prevEl.textContent = `Thư ký sẽ gọi: ${pr} ${nm}`;
+    if (prevEl) prevEl.textContent = `Cửa sổ: Thư ký của ${nm} • Thư ký sẽ gọi: ${pr} ${nm}`;
+    document.querySelectorAll("#pref-pronoun-presets .pronoun-chip").forEach((ch) => {
+      ch.classList.toggle("active", ch.dataset.pronoun === pr);
+    });
     const t4Input = document.getElementById("pref-tier4-label");
-    if (t4Input && (t4Input.value === "Em nhắc anh" || t4Input.value === "Em nhắc chị")) {
+    if (t4Input && /^Em nhắc\s+/i.test(t4Input.value.trim())) {
       t4Input.value = `Em nhắc ${pr}`;
     }
   };
   document.getElementById("pref-profile-name")?.addEventListener("input", refreshProfilePreview);
-  document.getElementById("pref-profile-gender")?.addEventListener("change", refreshProfilePreview);
+  document.getElementById("pref-profile-pronoun")?.addEventListener("input", refreshProfilePreview);
+  document.querySelectorAll("#pref-pronoun-presets .pronoun-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const inp = document.getElementById("pref-profile-pronoun");
+      if (inp) inp.value = chip.dataset.pronoun || "anh";
+      refreshProfilePreview();
+    });
+  });
 
   const handleSavePrefs = async () => {
     try {
@@ -7416,9 +7486,9 @@ function renderProactiveCornerCard() {
     bodyHtml = `
       <div class="proactive-corner-msg">${esc(prompt.message || `Hiện tại ${addr.full} đang làm gì?`)}</div>
       <div class="proactive-btn-grid">
-        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('sleep')">Cố định / Ngủ</button>
-        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveStatus('work')">Học tập &amp; Làm việc</button>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('free')">Sinh hoạt &amp; Rảnh</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('sleep')">Đang ngủ</button>
+        <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveStatus('work')">Không rảnh</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveStatus('free')">Rảnh</button>
       </div>
       <div style="display:flex;justify-content:flex-end;">
         <button type="button" class="btn btn-ghost btn-xs" onclick="openManualMoodCheckin()">Ghi cảm xúc</button>
@@ -7435,9 +7505,9 @@ function renderProactiveCornerCard() {
               <div class="proactive-chunk-row" data-chunk-idx="${idx}">
                 <span>${esc(c.start_time)}–${esc(c.end_time)}</span>
                 <select id="pro-chunk-cat-${idx}">
-                  <option value="sleep" ${c.category === "sleep" ? "selected" : ""}>Cố định / Ngủ</option>
-                  <option value="work" ${c.category === "work" ? "selected" : ""}>Học tập &amp; Làm</option>
-                  <option value="free" ${c.category === "free" ? "selected" : ""}>Sinh hoạt &amp; Rảnh</option>
+                  <option value="sleep" ${c.category === "sleep" ? "selected" : ""}>Đang ngủ</option>
+                  <option value="work" ${c.category === "work" ? "selected" : ""}>Không rảnh</option>
+                  <option value="free" ${c.category === "free" ? "selected" : ""}>Rảnh</option>
                 </select>
               </div>`
             )
@@ -7450,9 +7520,9 @@ function renderProactiveCornerCard() {
       `
       : `
         <div class="proactive-btn-grid">
-          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('sleep')">Cố định / Ngủ</button>
-          <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveGapWhole('work')">Học tập &amp; Làm</button>
-          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('free')">Sinh hoạt &amp; Rảnh</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('sleep')">Đang ngủ</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="submitProactiveGapWhole('work')">Không rảnh</button>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveGapWhole('free')">Rảnh</button>
         </div>
         ${chunks.length > 1 ? `<button type="button" class="btn btn-ghost btn-xs" onclick="toggleProactiveGapSplit(true)">Chia nhiều khung giờ để chọn cùng lúc (${chunks.length} khung)</button>` : ""}
       `;
@@ -7488,6 +7558,7 @@ function renderProactiveCornerCard() {
       </div>
     `;
   } else if (prompt.type === "expense_checkin") {
+    const alreadyLbl = prompt.already_entered_label || `${addr.pronounCap} nhập rồi em ạ`;
     bodyHtml = `
       <div class="proactive-corner-msg">${esc(prompt.message)}</div>
       <div style="margin:6px 0;">
@@ -7501,6 +7572,7 @@ function renderProactiveCornerCard() {
       </div>
       <div class="proactive-btn-grid">
         <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitProactiveExpenseCheckin('submit')">Gửi ghi nhận</button>
+        <button type="button" class="btn btn-accent btn-xs" onclick="submitProactiveExpenseCheckin('already_entered')">${esc(alreadyLbl)}</button>
         <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveExpenseCheckin('no_spend')">Hôm nay không chi</button>
       </div>
     `;
@@ -8067,21 +8139,69 @@ async function saveQuickDailyNote() {
   await withButtonBusy(btn, "Đang lưu...", async () => {
     try {
       const fd = state.dailyNoteFilterDate || getLocalDateStr();
-      const created = await api("/api/journal/daily-notes", {
+      const res = await api("/api/journal/daily-notes", {
         method: "POST",
         body: JSON.stringify({ content, note_date: fd }),
       });
-      if (created?.id) {
-        pushUndoRecord({ kind: "daily_note_created", id: created.id, label: content.slice(0, 40) });
+      const noteObj = res?.note || res;
+      if (noteObj?.id) {
+        pushUndoRecord({ kind: "daily_note_created", id: noteObj.id, label: content.slice(0, 40) });
       }
       inp.value = "";
       await loadDailyNotes();
+      renderNotePlanSuggestion(res?.plan_suggestion || null);
       showBanner(`Đã lưu ghi chú ngày ${formatDayMonth(fd)} (Ctrl+Z hoàn tác)`);
     } catch (err) {
       showBanner(err.message, true);
     }
   });
 }
+
+function renderNotePlanSuggestion(sug) {
+  const box = document.getElementById("note-plan-suggestion-card");
+  if (!box) return;
+  if (!sug || !sug.detected) {
+    state.pendingNotePlanSuggestion = null;
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  state.pendingNotePlanSuggestion = sug;
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div><strong>Gợi ý sang Kế hoạch (${esc(sug.scope_label || "Tuần này")}):</strong> ${esc(sug.message || sug.title)}</div>
+    <div class="row-actions" style="margin:0;">
+      <button type="button" class="btn btn-success btn-xs" onclick="acceptNotePlanSuggestion()">Ôkê — Đưa vào Kế hoạch</button>
+      <button type="button" class="btn btn-ghost btn-xs" onclick="dismissNotePlanSuggestion()">Vứt</button>
+    </div>
+  `;
+}
+
+window.acceptNotePlanSuggestion = async () => {
+  const sug = state.pendingNotePlanSuggestion;
+  if (!sug) return;
+  try {
+    await api("/api/plans/from-note", {
+      method: "POST",
+      body: JSON.stringify({
+        note_id: sug.note_id || null,
+        title: sug.title,
+        scope: sug.scope || "week",
+        steps: sug.steps || [],
+        push_timed_steps: true,
+      }),
+    });
+    renderNotePlanSuggestion(null);
+    await Promise.all([loadPlansTree(), loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner("Đã chuyển ghi chú thành Kế hoạch (liên thông sang Lịch trình & Hiệu suất)!");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.dismissNotePlanSuggestion = () => {
+  renderNotePlanSuggestion(null);
+};
 
 window.editQuickDailyNote = (noteId) => {
   const found = (state.dailyNotes || []).find((n) => Number(n.id) === Number(noteId));
@@ -8426,6 +8546,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupPhase2Enhancements();
   setupPreferencesHandlers();
   setupFinanceHandlers();
+  setupPlansHandlers();
   setupPortalSyncHandlers();
   setupOfficeTooltips();
   setupProactiveAssistant();
@@ -8562,6 +8683,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       closeContextMenu();
       closeQuickEditModal();
       closeFinanceQuickModal();
+      closeFinanceEditModal();
+      closeFinanceReportModal();
       closePortalFallbackModal();
       closeCommandPalette();
       closeConflictModal();
@@ -8597,6 +8720,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (kLow === "2") { e.preventDefault(); switchMainTab("analytics"); return; }
       if (kLow === "3") { e.preventDefault(); switchMainTab("ai"); return; }
       if (kLow === "4") { e.preventDefault(); switchMainTab("finance"); return; }
+      if (kLow === "5") { e.preventDefault(); switchMainTab("plans"); return; }
       if (kLow === "n") {
         e.preventDefault();
         triggerContextNewAction();
@@ -8735,6 +8859,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (e.key === "2") return switchMainTab("analytics");
       if (e.key === "3") return switchMainTab("ai");
       if (e.key === "4") return switchMainTab("finance");
+      if (e.key === "5") return switchMainTab("plans");
       if (e.key === "[") {
         e.preventDefault();
         jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), -1));
@@ -9137,6 +9262,7 @@ function renderFinanceTransactions(transactions) {
           </div>
           <div class="fin-acc-val">
             <strong>${state.financeHideAmounts ? "***" : `${sign}${formatMoneyVnd(t.amount, false)}`}</strong>
+            <button type="button" class="btn-icon" onclick="openFinanceEditModal(${t.id})" title="Sửa giao dịch quá khứ">✎</button>
             <button type="button" class="btn-icon" onclick="deleteFinanceTransaction(${t.id})" title="Xóa & hoàn tác số dư">${svgIcon("x", true)}</button>
           </div>
         </div>
@@ -9688,6 +9814,10 @@ async function triggerContextSaveAction() {
     const amt = (document.getElementById("fin-qe-amount")?.value || "").trim();
     if (amt) document.getElementById("fin-inline-quick-form")?.requestSubmit?.();
     else showBanner("Nhập số tiền vào ô Ghi nhanh để lưu (Ctrl+S).");
+  } else if (activeTab === "plans") {
+    const pInp = document.getElementById("plan-node-title");
+    if ((pInp?.value || "").trim()) document.getElementById("plan-node-create-form")?.requestSubmit?.();
+    else pInp?.focus();
   }
 }
 
@@ -9956,9 +10086,18 @@ window.onPortalScanReady = (scan) => {
   if (scan.message) showBanner(scan.message);
 };
 
+window.onPortalWindowState = (isOpen) => {
+  state.portalWindowOpen = Boolean(isOpen);
+  const scanBtn = document.getElementById("btn-portal-scan-open");
+  if (scanBtn) scanBtn.classList.toggle("hidden", !state.portalWindowOpen);
+};
+
 async function pollPendingPortalScan() {
   try {
     const res = await api("/api/portal/pending");
+    if (typeof res?.window_open === "boolean") {
+      window.onPortalWindowState(res.window_open);
+    }
     if (res?.scan_seq && res.scan_seq > (state.lastPortalScanSeq || 0) && res.pending) {
       window.onPortalScanReady(res.pending);
     }
@@ -9976,12 +10115,31 @@ function setupPortalSyncHandlers() {
     stEl.style.color = isErr ? "#fca5a5" : "#5eead4";
   };
 
+  document.getElementById("btn-portal-scan-open")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang quét...", async () => {
+      try {
+        const res = await api("/api/portal/scan-open", { method: "POST" });
+        if (typeof res?.window_open === "boolean") {
+          window.onPortalWindowState(res.window_open);
+        }
+        if (res?.new_count > 0) {
+          window.onPortalScanReady(res);
+        } else {
+          showBanner(res?.message || "Đã quét Portal đang mở.", res?.ok === false);
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
+
   document.getElementById("btn-portal-sync")?.addEventListener("click", (e) =>
     withButtonBusy(e.currentTarget, "Đang mở...", async () => {
       try {
         const res = await api("/api/portal/open", { method: "POST", body: JSON.stringify({}) });
         if (res.opened_native) {
-          showBanner("Đã mở cửa sổ Portal (kèm thanh URL, chọn nhanh portal.ut.edu.vn / sv.ut.edu.vn & Quét 2 tầng DOM + Vision RAM).");
+          window.onPortalWindowState(true);
+          showBanner("Đã mở cửa sổ Portal. Sau khi đăng nhập CAPTCHA, bấm «Quét Portal đang mở» ngay trên thanh đỉnh!");
         } else {
           const urlEl = document.getElementById("portal-fallback-url");
           const lnk = document.getElementById("portal-open-tab-link");
@@ -10092,4 +10250,435 @@ function setupPortalSyncHandlers() {
   );
 
   window.addEventListener("focus", pollPendingPortalScan);
+  setTimeout(pollPendingPortalScan, 900);
+}
+
+/* ==================== FINANCE EDIT TX & ENTERPRISE REPORTS (MONTH/QUARTER) ==================== */
+function syncFinanceEditModalFields() {
+  const t = document.getElementById("fe-tx-type")?.value || "expense_consumption";
+  const needTgt = t === "transfer" || t === "expense_asset";
+  const needParty = t === "borrow" || t === "lend";
+  document.getElementById("fe-target-wrap")?.classList.toggle("hidden", !needTgt);
+  document.getElementById("fe-party-wrap")?.classList.toggle("hidden", !needParty);
+}
+
+function closeFinanceEditModal() {
+  document.getElementById("finance-edit-modal")?.classList.add("hidden");
+}
+
+window.openFinanceEditModal = (txId) => {
+  const tx = (state.financeDashboard?.transactions || []).find((x) => Number(x.id) === Number(txId));
+  if (!tx) return;
+  const accounts = state.financeDashboard?.accounts || [];
+  const optsHtml = accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  const accSel = document.getElementById("fe-account");
+  const tgtSel = document.getElementById("fe-target-account");
+  if (accSel) accSel.innerHTML = optsHtml;
+  if (tgtSel) tgtSel.innerHTML = `<option value="">-- Chọn đích --</option>` + optsHtml;
+
+  document.getElementById("fe-tx-id").value = String(tx.id);
+  document.getElementById("fe-tx-type").value = tx.tx_type || "expense_consumption";
+  document.getElementById("fe-amount").value = String(Math.round(Number(tx.amount || 0)));
+  document.getElementById("fe-date").value = String(tx.tx_date || getLocalDateStr()).slice(0, 10);
+  if (accSel && tx.account_id) accSel.value = String(tx.account_id);
+  if (tgtSel && tx.target_account_id) tgtSel.value = String(tx.target_account_id);
+  document.getElementById("fe-counterparty").value = tx.counterparty || "";
+  document.getElementById("fe-desc").value = tx.description || "";
+  syncFinanceEditModalFields();
+  document.getElementById("finance-edit-modal")?.classList.remove("hidden");
+  setTimeout(() => document.getElementById("fe-amount")?.focus(), 40);
+};
+
+function closeFinanceReportModal() {
+  document.getElementById("finance-report-modal")?.classList.add("hidden");
+}
+
+function populateFinanceReportPeriodOptions(mode) {
+  const sel = document.getElementById("fin-report-period-num");
+  const yearInp = document.getElementById("fin-report-year");
+  const now = new Date();
+  if (yearInp && !yearInp.value) yearInp.value = String(now.getFullYear());
+  if (!sel) return;
+  if (mode === "quarter") {
+    const curQ = Math.floor(now.getMonth() / 3) + 1;
+    sel.innerHTML = [1, 2, 3, 4].map((q) => `<option value="${q}" ${q === curQ ? "selected" : ""}>Quý ${q}</option>`).join("");
+  } else {
+    const curM = now.getMonth() + 1;
+    sel.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1)
+      .map((m) => `<option value="${m}" ${m === curM ? "selected" : ""}>Tháng ${m}</option>`)
+      .join("");
+  }
+}
+
+function renderFinanceReportDetail(rep) {
+  const box = document.getElementById("fin-report-detail");
+  if (!box) return;
+  if (!rep) {
+    box.innerHTML = `<div class="muted-xs" style="padding:18px 0;">Chọn kỳ Tháng hoặc Quý ở trên rồi bấm <strong>Lập &amp; Lưu báo cáo</strong> để tạo báo cáo doanh nghiệp gọn đẹp.</div>`;
+    return;
+  }
+  const navDelta = Number(rep.nav_delta || 0);
+  const navSign = navDelta > 0 ? "+" : "";
+  const navCls = navDelta >= 0 ? "fin-pnl-pos" : "fin-pnl-neg";
+  box.innerHTML = `
+    <div class="section-row">
+      <div>
+        <span class="fin-eyebrow">${rep.period_type === "quarter" ? "QUARTERLY REPORT" : "MONTHLY REPORT"}</span>
+        <strong style="font-size:1.05rem;">${esc(rep.period_label || rep.period_key)}</strong>
+      </div>
+      <span class="muted-xs">${esc(formatDayMonth(rep.start_date))} – ${esc(formatDayMonth(rep.end_date))}</span>
+    </div>
+    <div class="fin-report-kpis">
+      <div class="fin-rep-kpi">
+        <span class="muted-xs">Tổng thu nhập</span>
+        <strong style="color:#6ee7b7;">${formatMoneyVnd(rep.total_income || 0)}</strong>
+      </div>
+      <div class="fin-rep-kpi">
+        <span class="muted-xs">Tỷ lệ tích lũy tài sản</span>
+        <strong style="color:#38bdf8;">${Number(rep.accumulation_rate_pct || 0).toFixed(1)}%</strong>
+      </div>
+      <div class="fin-rep-kpi">
+        <span class="muted-xs">Chi 3 giỏ (Tiêu dùng / Tiêu sản / Mua TS)</span>
+        <strong style="font-size:0.86rem;">${formatMoneyVnd(rep.expense_consumption || 0)} • ${formatMoneyVnd(rep.expense_liability || 0)} • ${formatMoneyVnd(rep.expense_asset || 0)}</strong>
+      </div>
+      <div class="fin-rep-kpi">
+        <span class="muted-xs">Biến động NAV đầu → cuối kỳ</span>
+        <strong style="font-size:0.88rem;">${formatMoneyVnd(rep.nav_start || 0)} → ${formatMoneyVnd(rep.nav_end || 0)} <span class="${navCls}">(${navSign}${formatMoneyVnd(navDelta, false)})</span></strong>
+      </div>
+    </div>
+    <div class="fin-rep-ai-box">
+      <div style="font-weight:700;margin-bottom:4px;">Nhận xét thẳng thắn từ AI (${esc(rep.source_engine || "local")})</div>
+      <div>${renderSimpleMarkdown(rep.ai_commentary || "")}</div>
+    </div>
+  `;
+}
+
+async function loadFinanceReportsHistory(activeKey = "") {
+  const listEl = document.getElementById("fin-report-history-list");
+  if (!listEl) return;
+  try {
+    const res = await api("/api/finance/reports");
+    const items = Array.isArray(res?.items) ? res.items : [];
+    state.financeReports = items;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="muted-xs">Chưa có báo cáo nào được lưu.</div>`;
+      return;
+    }
+    listEl.innerHTML = items
+      .map(
+        (r) => `
+        <button type="button" class="fin-rep-hist-item ${r.period_key === activeKey ? "active" : ""}" onclick="selectSavedFinanceReport('${esc(r.period_key)}')">
+          <div class="section-row"><strong>${esc(r.period_label || r.period_key)}</strong><span class="muted-xs">${Number(r.accumulation_rate_pct || 0).toFixed(1)}%</span></div>
+          <span class="muted-xs">Thu ${formatMoneyVnd(r.total_income || 0)} • Chi thực ${formatMoneyVnd(r.real_spend || 0)}</span>
+        </button>`
+      )
+      .join("");
+    if (!activeKey && items[0]) renderFinanceReportDetail(items[0]);
+  } catch (_) {}
+}
+
+window.selectSavedFinanceReport = (periodKey) => {
+  const found = (state.financeReports || []).find((r) => r.period_key === periodKey);
+  if (found) renderFinanceReportDetail(found);
+  document.querySelectorAll("#fin-report-history-list .fin-rep-hist-item").forEach((el) => {
+    el.classList.toggle("active", el.getAttribute("onclick")?.includes(periodKey));
+  });
+};
+
+/* ==================== TAB 5: HIERARCHICAL PLANS (4-WAY SYNC) ==================== */
+async function loadPlansTree() {
+  try {
+    const data = await api("/api/plans/tree");
+    state.plansTree = data;
+    renderPlansTree(data);
+  } catch (_) {}
+}
+
+function renderPlansTree(data) {
+  const container = document.getElementById("plans-tree-container");
+  const nudgesEl = document.getElementById("plans-missing-nudges");
+  const parentSel = document.getElementById("plan-node-parent");
+  const badgeEl = document.getElementById("plans-summary-badge");
+  if (!container || !data) return;
+
+  const sum = data.summary || {};
+  if (badgeEl) {
+    badgeEl.textContent = `${sum.year_count || 0} Năm • ${sum.month_count || 0} Tháng • ${sum.week_count || 0} Tuần • ${sum.total_steps || 0} bước`;
+  }
+
+  if (parentSel) {
+    const prev = parentSel.value;
+    const allNodes = (data.nodes || []).filter((n) => n.scope !== "day");
+    parentSel.innerHTML =
+      `<option value="">-- Gắn vào mục tiêu cha (tùy chọn) --</option>` +
+      allNodes.map((n) => `<option value="${n.id}">[${scopeBadgeLabel(n.scope)}] ${esc(n.title)}</option>`).join("");
+    if (prev && parentSel.querySelector(`option[value="${prev}"]`)) parentSel.value = prev;
+  }
+
+  const missing = Array.isArray(data.missing_prompts) ? data.missing_prompts : [];
+  if (nudgesEl) {
+    if (!missing.length) {
+      nudgesEl.classList.add("hidden");
+      nudgesEl.innerHTML = "";
+    } else {
+      nudgesEl.classList.remove("hidden");
+      nudgesEl.innerHTML = missing
+        .map(
+          (m) => `
+          <div class="plan-nudge-row">
+            <span>${esc(m.message)}</span>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="quickFocusPlanScope('${esc(m.scope)}')">+ Đặt mục tiêu ${esc(m.scope_label)}</button>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  const byScope = data.by_scope || {};
+  const cols = [
+    { key: "year", title: "Năm nay", items: byScope.year || [] },
+    { key: "month", title: "Tháng này", items: byScope.month || [] },
+    { key: "week", title: "Tuần này & Hành động", items: [...(byScope.week || []), ...(byScope.day || [])] },
+  ];
+
+  container.innerHTML = cols
+    .map((col) => {
+      const nodesHtml = col.items.length
+        ? col.items
+            .map((n) => {
+              const pct = Number(n.progress_pct || 0);
+              const steps = Array.isArray(n.steps) ? n.steps : [];
+              const stepsHtml = steps
+                .map((st) => {
+                  const isDone = (st.effective_status || st.status) === "done";
+                  const whenTxt = st.target_date ? `${formatDayMonth(st.target_date)}${st.start_time ? ` ${st.start_time}` : ""}` : "Chưa gán lịch";
+                  const syncBadge = st.schedule_item_id ? `<span class="badge badge-info">Đã lên lịch</span>` : `<button type="button" class="btn btn-ghost btn-xs" onclick="pushPlanStepToSchedule(${st.id})">→ Lịch</button>`;
+                  return `
+                    <div class="plan-step-row ${isDone ? "is-done" : ""}">
+                      <label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;cursor:pointer;">
+                        <input type="checkbox" ${isDone ? "checked" : ""} onchange="togglePlanStepStatus(${st.id}, this.checked)" />
+                        <span class="plan-step-txt">${esc(st.title)}</span>
+                      </label>
+                      <span class="muted-xs">${esc(whenTxt)}</span>
+                      ${syncBadge}
+                      <button type="button" class="btn-icon" onclick="deletePlanStep(${st.id})" title="Xóa bước">×</button>
+                    </div>`;
+                })
+                .join("");
+
+              return `
+                <div class="plan-node-card">
+                  <div class="plan-node-head">
+                    <div class="plan-node-title">${esc(n.title)}</div>
+                    <button type="button" class="btn-icon" onclick="deletePlanNode(${n.id})" title="Xóa kế hoạch">×</button>
+                  </div>
+                  <div class="plan-prog-row">
+                    <div class="plan-prog-track"><div class="plan-prog-fill" style="width:${pct}%;"></div></div>
+                    <span class="muted-xs"><strong>${pct}%</strong> (${n.done_steps || 0}/${n.total_steps || 0})</span>
+                  </div>
+                  <div class="plan-steps-list">${stepsHtml || `<span class="muted-xs">Chưa có bước hành động</span>`}</div>
+                  <form class="plan-step-add-form" onsubmit="return submitAddPlanStep(event, ${n.id})">
+                    <input type="text" name="title" placeholder="+ Bước hành động..." required />
+                    <input type="date" name="target_date" value="${getLocalDateStr()}" style="width:124px;padding:4px 6px;font-size:0.78rem;" />
+                    <input type="time" name="start_time" style="width:88px;padding:4px 6px;font-size:0.78rem;" title="Giờ (tự đẩy sang Lịch trình)" />
+                    <button type="submit" class="btn btn-secondary btn-xs">+ Bước</button>
+                  </form>
+                </div>`;
+            })
+            .join("")
+        : `<div class="muted-xs" style="padding:10px 2px;">Chưa có mục tiêu ${col.title.toLowerCase()}.</div>`;
+
+      return `
+        <div class="plan-scope-col">
+          <div class="plan-scope-head">
+            <span>${esc(col.title)}</span>
+            <span class="badge">${col.items.length}</span>
+          </div>
+          ${nodesHtml}
+        </div>`;
+    })
+    .join("");
+}
+
+window.submitAddPlanStep = async (ev, goalId) => {
+  ev.preventDefault();
+  const form = ev.target;
+  const title = (form.querySelector("[name='title']")?.value || "").trim();
+  const target_date = form.querySelector("[name='target_date']")?.value || getLocalDateStr();
+  const start_time = form.querySelector("[name='start_time']")?.value || null;
+  if (!title) return false;
+  try {
+    await api("/api/plans/steps", {
+      method: "POST",
+      body: JSON.stringify({
+        goal_id: goalId,
+        title,
+        target_date,
+        start_time,
+        push_to_schedule: Boolean(start_time),
+      }),
+    });
+    await Promise.all([loadPlansTree(), loadGoalsContext(), reloadCurrentScheduleScope()]);
+    showBanner(start_time ? "Đã thêm bước & đẩy sang Lịch trình!" : "Đã thêm bước hành động!");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+  return false;
+};
+
+window.togglePlanStepStatus = async (stepId, checked) => {
+  try {
+    await api(`/api/plans/steps/${stepId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: checked ? "done" : "pending" }),
+    });
+    await Promise.all([loadPlansTree(), loadGoalsContext(), reloadCurrentScheduleScope()]);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.pushPlanStepToSchedule = async (stepId) => {
+  try {
+    await api(`/api/plans/steps/${stepId}/push-schedule`, {
+      method: "POST",
+      body: JSON.stringify({ target_date: state.selectedDate || getLocalDateStr() }),
+    });
+    await Promise.all([loadPlansTree(), reloadCurrentScheduleScope()]);
+    showBanner("Đã đẩy bước hành động sang Lịch trình & Hiệu suất!");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deletePlanStep = async (stepId) => {
+  try {
+    await api(`/api/plans/steps/${stepId}`, { method: "DELETE" });
+    await Promise.all([loadPlansTree(), loadGoalsContext()]);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.deletePlanNode = async (nodeId) => {
+  try {
+    await api(`/api/plans/nodes/${nodeId}`, { method: "DELETE" });
+    await Promise.all([loadPlansTree(), loadGoalsContext()]);
+    showBanner("Đã xóa kế hoạch.");
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+function setupPlansHandlers() {
+  document.getElementById("btn-plans-refresh")?.addEventListener("click", loadPlansTree);
+  document.getElementById("plan-node-create-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const titleInp = document.getElementById("plan-node-title");
+    const title = (titleInp?.value || "").trim();
+    if (!title) return;
+    const scope = document.getElementById("plan-node-scope")?.value || "week";
+    const parentRaw = document.getElementById("plan-node-parent")?.value || "";
+    const parent_id = parentRaw ? Number(parentRaw) : null;
+    try {
+      await api("/api/plans/nodes", {
+        method: "POST",
+        body: JSON.stringify({ title, scope, parent_id }),
+      });
+      if (titleInp) titleInp.value = "";
+      await Promise.all([loadPlansTree(), loadGoalsContext()]);
+      showBanner("Đã thêm kế hoạch mới!");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  // Finance edit modal & Report modal handlers
+  document.getElementById("close-finance-edit-modal")?.addEventListener("click", closeFinanceEditModal);
+  document.getElementById("finance-edit-modal")?.addEventListener("click", (e) => {
+    if (e.target?.id === "finance-edit-modal") closeFinanceEditModal();
+  });
+  document.getElementById("fe-tx-type")?.addEventListener("change", syncFinanceEditModalFields);
+  document.getElementById("finance-edit-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const txId = Number(document.getElementById("fe-tx-id")?.value || 0);
+    if (!txId) return;
+    const tx_type = document.getElementById("fe-tx-type")?.value || "expense_consumption";
+    const amount = parseVnQuickAmount(document.getElementById("fe-amount")?.value || "");
+    if (!amount || amount <= 0) return showBanner("Nhập số tiền hợp lệ (> 0).", true);
+    const account_id = Number(document.getElementById("fe-account")?.value || 0) || null;
+    const needTgt = tx_type === "transfer" || tx_type === "expense_asset";
+    const target_account_id = needTgt ? (Number(document.getElementById("fe-target-account")?.value || 0) || null) : null;
+    const counterparty = (document.getElementById("fe-counterparty")?.value || "").trim();
+    const description = (document.getElementById("fe-desc")?.value || "").trim();
+    const tx_date = document.getElementById("fe-date")?.value || getLocalDateStr();
+    try {
+      const res = await api(`/api/finance/transactions/${txId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ tx_type, amount, account_id, target_account_id, counterparty, description, tx_date }),
+      });
+      if (res?.previous) {
+        const p = res.previous;
+        pushUndoRecord({
+          kind: "finance_tx_edit",
+          id: txId,
+          patch: {
+            tx_type: p.tx_type,
+            amount: Number(p.amount),
+            account_id: p.account_id,
+            target_account_id: p.target_account_id,
+            counterparty: p.counterparty || "",
+            description: p.description || "",
+            tx_date: p.tx_date,
+          },
+          redo_patch: { tx_type, amount, account_id, target_account_id, counterparty, description, tx_date },
+          label: `Sửa: ${description || p.description}`,
+        });
+      }
+      closeFinanceEditModal();
+      await loadFinanceDashboard();
+      showBanner("Đã sửa giao dịch & tính lại chuẩn số dư ví + NAV (Ctrl+Z hoàn tác).");
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-fin-report")?.addEventListener("click", () => {
+    const activeBtn = document.querySelector("#fin-report-mode-switch [data-rep-mode].active");
+    const mode = activeBtn?.dataset?.repMode || "month";
+    populateFinanceReportPeriodOptions(mode);
+    document.getElementById("finance-report-modal")?.classList.remove("hidden");
+    loadFinanceReportsHistory();
+  });
+  document.getElementById("close-finance-report-modal")?.addEventListener("click", closeFinanceReportModal);
+  document.getElementById("finance-report-modal")?.addEventListener("click", (e) => {
+    if (e.target?.id === "finance-report-modal") closeFinanceReportModal();
+  });
+  document.querySelectorAll("#fin-report-mode-switch [data-rep-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.repMode || "month";
+      document.querySelectorAll("#fin-report-mode-switch [data-rep-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+      populateFinanceReportPeriodOptions(mode);
+    });
+  });
+  document.getElementById("btn-fin-generate-report")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lập...", async () => {
+      const mode = document.querySelector("#fin-report-mode-switch [data-rep-mode].active")?.dataset?.repMode || "month";
+      const period_num = Number(document.getElementById("fin-report-period-num")?.value || 1);
+      const year = Number(document.getElementById("fin-report-year")?.value || new Date().getFullYear());
+      try {
+        const res = await api("/api/finance/reports/generate", {
+          method: "POST",
+          body: JSON.stringify({ period_type: mode, year, period_num }),
+        });
+        if (res?.report) {
+          renderFinanceReportDetail(res.report);
+          await loadFinanceReportsHistory(res.report.period_key);
+          showBanner(`Đã lập & lưu Báo cáo Tài chính ${res.report.period_label}!`);
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 }

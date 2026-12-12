@@ -93,6 +93,20 @@ def create_portal_router(service: PortalService) -> APIRouter:
             page_title=payload.page_title,
         )
 
+    @router.get("/status")
+    def get_portal_status() -> dict[str, Any]:
+        pending_info = service.get_pending_scan()
+        return {
+            "window_open": service.is_window_open(),
+            "portal_url": service.get_portal_url(),
+            "scan_seq": pending_info["scan_seq"],
+            "has_pending": bool(pending_info["pending"]),
+        }
+
+    @router.post("/scan-open")
+    def scan_open_portal() -> dict[str, Any]:
+        return service.scan_open_window()
+
     @router.get("/pending")
     def get_pending() -> dict[str, Any]:
         return service.get_pending_scan()

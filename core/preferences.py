@@ -68,7 +68,8 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     },
     "profile": {
         "user_name": "Hoàng",
-        "gender": "male",  # "male" -> "anh", "female" -> "chị"
+        "gender": "male",  # "male" -> "anh", "female" -> "chị" (legacy fallback)
+        "pronoun": "anh",  # Preset (anh/chị/cô/dì/chú/bác/bạn) or any custom title (ông chủ, sếp, ký chủ...)
     },
     "finance": {
         "hide_amounts": False,
@@ -106,6 +107,8 @@ BACKUP_TABLES: tuple[str, ...] = (
     "finance_debts",
     "finance_transactions",
     "finance_nav_snapshots",
+    "finance_reports",
+    "plan_steps",
 )
 
 
@@ -251,14 +254,18 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "run_on_windows_startup": bool(sys_cfg.get("run_on_windows_startup", False)),
     }
 
-    # 10. User profile & dynamic addressing
+    # 10. User profile & dynamic addressing (supports presets + arbitrary custom pronoun)
     prof = merged.get("profile") if isinstance(merged.get("profile"), dict) else {}
     user_name = str(prof.get("user_name") or "Hoàng").strip()[:40] or "Hoàng"
     g_raw = str(prof.get("gender") or "male").strip().lower()
     gender = "female" if g_raw in ("female", "nữ", "nu", "chi", "chị") else "male"
+    raw_pronoun = str(prof.get("pronoun") or "").strip()[:32]
+    if not raw_pronoun:
+        raw_pronoun = "chị" if gender == "female" else "anh"
     merged["profile"] = {
         "user_name": user_name,
         "gender": gender,
+        "pronoun": raw_pronoun,
     }
 
     # 11. Finance privacy & monthly ceiling budgets
@@ -290,6 +297,16 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+PRESET_PRONOUNS: tuple[str, ...] = ("anh", "chị", "cô", "dì", "chú", "bác", "bạn")
+
+
+def _cap_first(s: str) -> str:
+    txt = str(s or "").strip()
+    if not txt:
+        return ""
+    return txt[0].upper() + txt[1:]
+
+
 def get_user_addressing(prefs: dict[str, Any] | None = None) -> dict[str, str]:
     """Return dynamic Vietnamese addressing tokens built from user profile (default: anh Hoàng)."""
     raw_prof = (prefs.get("profile") if isinstance(prefs, dict) and "profile" in prefs else prefs) or {}
@@ -298,8 +315,10 @@ def get_user_addressing(prefs: dict[str, Any] | None = None) -> dict[str, str]:
     user_name = str(raw_prof.get("user_name") or "Hoàng").strip()[:40] or "Hoàng"
     g_raw = str(raw_prof.get("gender") or "male").strip().lower()
     gender = "female" if g_raw in ("female", "nữ", "nu", "chi", "chị") else "male"
-    pronoun = "chị" if gender == "female" else "anh"
-    pronoun_cap = "Chị" if gender == "female" else "Anh"
+    pronoun = str(raw_prof.get("pronoun") or "").strip()[:32]
+    if not pronoun:
+        pronoun = "chị" if gender == "female" else "anh"
+    pronoun_cap = _cap_first(pronoun)
     return {
         "user_name": user_name,
         "gender": gender,
@@ -352,12 +371,19 @@ class PreferencesManager:
 
     def update(self, partial: dict[str, Any]) -> dict[str, Any]:
         current = self.get_all()
-        merged = sanitize_preferences(_deep_merge(current, partial or {}))
-        if isinstance(partial, dict) and "profile" in partial:
-            tiers_partial = partial.get("urgency_tiers") if isinstance(partial.get("urgency_tiers"), dict) else {}
+        clean_partial = copy.deepcopy(partial or {})
+        if isinstance(clean_partial.get("profile"), dict):
+            prof_p = clean_partial["profile"]
+            if "pronoun" not in prof_p and "gender" in prof_p:
+                g_val = str(prof_p.get("gender") or "").strip().lower()
+                prof_p["pronoun"] = "chị" if g_val in ("female", "nữ", "nu", "chi", "chị") else "anh"
+        merged = sanitize_preferences(_deep_merge(current, clean_partial))
+        if isinstance(clean_partial, dict) and "profile" in clean_partial:
+            tiers_partial = clean_partial.get("urgency_tiers") if isinstance(clean_partial.get("urgency_tiers"), dict) else {}
             if "tier_4" not in tiers_partial:
                 cur_t4_lbl = str((current.get("urgency_tiers") or {}).get("tier_4", {}).get("label") or "").strip()
-                if cur_t4_lbl in ("Em nhắc anh", "Em nhắc chị", ""):
+                old_pronoun = get_user_addressing(current)["pronoun"]
+                if cur_t4_lbl in ("Em nhắc anh", "Em nhắc chị", f"Em nhắc {old_pronoun}", ""):
                     new_pronoun = get_user_addressing(merged)["pronoun"]
                     merged["urgency_tiers"]["tier_4"]["label"] = f"Em nhắc {new_pronoun}"
         now = utc_now_iso()
@@ -808,6 +834,7 @@ class PreferencesManager:
                 "daily_morning_logs",
                 "voice_lexicon",
                 "finance_nav_snapshots",
+                "finance_reports",
                 "user_preferences",
             )
             for tbl in keyed_tables:
@@ -825,6 +852,31 @@ class PreferencesManager:
                             restored_counts[tbl] += 1
                     except Exception:
                         continue
+
+            # 11. plan_steps (references goals & schedule_items)
+            vcols = _valid_cols(conn, "plan_steps")
+            for rec in (tables_in.get("plan_steps") or []):
+                if not isinstance(rec, dict):
+                    continue
+                raw_gid = rec.get("goal_id")
+                mapped_gid = goal_id_map.get(int(raw_gid)) if raw_gid is not None else None
+                if mapped_gid is None:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM plan_steps WHERE goal_id = ? AND title = ? AND created_at = ?",
+                    (mapped_gid, str(rec.get("title") or ""), str(rec.get("created_at") or "")),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                filtered["goal_id"] = mapped_gid
+                if filtered.get("schedule_item_id") is not None:
+                    filtered["schedule_item_id"] = schedule_id_map.get(int(filtered["schedule_item_id"]))
+                try:
+                    if _insert_row(conn, "plan_steps", filtered, vcols, "INSERT") is not None:
+                        restored_counts["plan_steps"] += 1
+                except Exception:
+                    continue
 
         if isinstance(payload.get("preferences"), dict):
             self.update(payload["preferences"])

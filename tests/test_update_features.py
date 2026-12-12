@@ -374,7 +374,7 @@ def test_windows_toast_xml_escaping_and_no_browser_urls(monkeypatch, isolated_ap
         actions=payload["buttons"],
     )
     assert "Test &amp; Kiểm tra &lt;Toast&gt;" in xml_str
-    assert "Học tập &amp; Làm việc" in xml_str
+    assert 'content="Không rảnh"' in xml_str
     assert "http://" not in xml_str and "https://" not in xml_str
     assert 'activationType="protocol"' not in xml_str
     assert "launch=" not in xml_str
@@ -448,7 +448,7 @@ def test_windows_toast_inprocess_callbacks_update_sqlite_without_browser(monkeyp
     assert toast_out["os_toast_dispatched"] is True
     assert len(shown_toasts) == 1
 
-    work_btn = next(a for a in shown_toasts[0].actions if a.content == "Học tập & Làm việc")
+    work_btn = next(a for a in shown_toasts[0].actions if a.content == "Không rảnh")
     shown_toasts[0].on_activated(SimpleNamespace(arguments=work_btn.arguments))
 
     # Wait briefly for the daemon callback thread to finish SQLite update
@@ -825,7 +825,7 @@ def test_dynamic_user_profile_addressing_male_and_female(isolated_app) -> None:
 
     # 1. Default profile: Hoàng / male -> anh Hoàng
     prefs0 = client.get("/api/preferences").json()
-    assert prefs0["profile"] == {"user_name": "Hoàng", "gender": "male"}
+    assert prefs0["profile"] == {"user_name": "Hoàng", "gender": "male", "pronoun": "anh"}
     assert get_user_addressing(prefs0)["full_address"] == "anh Hoàng"
 
     # 2. Switch to female profile ("Lan", "female") -> chị Lan / Chị Lan / Thư ký của Lan
@@ -833,7 +833,7 @@ def test_dynamic_user_profile_addressing_male_and_female(isolated_app) -> None:
         "/api/preferences",
         json={"profile": {"user_name": "Lan", "gender": "female"}},
     ).json()
-    assert upd["profile"] == {"user_name": "Lan", "gender": "female"}
+    assert upd["profile"] == {"user_name": "Lan", "gender": "female", "pronoun": "chị"}
     assert upd["urgency_tiers"]["tier_4"]["label"] == "Em nhắc chị"
     assert get_user_addressing(upd)["full_address"] == "chị Lan"
     assert get_user_addressing(upd)["app_title"] == "Thư ký của Lan"
@@ -930,7 +930,7 @@ def test_minimalist_daily_notes_and_preserved_tab3_data(isolated_app) -> None:
     assert "<h3>Lịch sử lưu lịch</h3>" in html
     assert 'id="quick-notes-panel"' in html
     assert 'id="pref-profile-name"' in html
-    assert 'id="pref-profile-gender"' in html
+    assert 'id="pref-profile-pronoun"' in html
     assert 'data-kbd-confirm="true"' in html
 
 

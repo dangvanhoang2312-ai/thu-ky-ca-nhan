@@ -414,7 +414,7 @@ def test_single_screen_ui_and_pywebview_ready(client_and_ctx):
     assert "qa-categories-list" not in html
     assert 'id="pane-qa"' not in html
     assert 'id="pane-notes"' not in html
-    assert "/assets/icon.svg" in html
+    assert "/assets/icon-192.png" in html
 
     # Verify local date fix, spoken routine parser & 1-step voice auto-schedule
     app_js = client.get("/static/app.js").text
@@ -2479,7 +2479,7 @@ def test_v215_proactive_flow_plan_actual_period_perf_reminders_and_self_qa(clien
     assert toast_out["sent"] is True
     btns = toast_out["payload"]["buttons"]
     assert len(btns) == 3
-    assert [b["label"] for b in btns] == ["Cố định / Ngủ", "Học tập & Làm việc", "Sinh hoạt & Rảnh"]
+    assert [b["label"] for b in btns] == ["Đang ngủ", "Không rảnh", "Rảnh"]
     cb_res = client.get("/api/proactive/toast-action?category=free&channel=toast&silent=1")
     assert cb_res.status_code == 200
     assert "window.close()" in cb_res.text

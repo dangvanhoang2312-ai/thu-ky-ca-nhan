@@ -13,6 +13,8 @@
   --danger: #ef4444;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
 
 * {
@@ -38,7 +40,11 @@ html, body {
   font-size: 14px;
   line-height: 1.45;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: manipulation;
   user-select: text;
+  -webkit-user-select: text;
 }
 
 .mobile-shell {
@@ -47,8 +53,10 @@ html, body {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding-top: calc(var(--safe-top) + 8px);
-  padding-bottom: calc(var(--safe-bottom) + 72px);
+  padding-top: calc(var(--safe-top) + 10px);
+  padding-bottom: calc(var(--safe-bottom) + 82px);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
 }
 
 /* Header */
@@ -92,16 +100,17 @@ html, body {
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text);
-  border-radius: 9px;
-  padding: 7px 11px;
-  font-size: 13px;
+  border-radius: 11px;
+  padding: 8px 12px;
+  font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 36px;
+  min-height: 44px;
+  touch-action: manipulation;
 }
 .m-btn:active {
   transform: scale(0.98);
@@ -139,11 +148,12 @@ input, select, textarea {
   background: var(--bg-elevated);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 8px 10px;
-  font-size: 14px;
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 16px;
   font-family: inherit;
   outline: none;
+  -webkit-appearance: none;
 }
 input:focus, select:focus, textarea:focus {
   border-color: var(--accent);
@@ -364,9 +374,10 @@ input:focus, select:focus, textarea:focus {
   right: 0;
   bottom: 0;
   background: rgba(11, 15, 23, 0.96);
-  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   border-top: 1px solid var(--border);
-  padding: 6px 8px calc(var(--safe-bottom) + 6px);
+  padding: 6px calc(var(--safe-right) + 8px) calc(var(--safe-bottom) + 8px) calc(var(--safe-left) + 8px);
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 4px;
@@ -381,12 +392,15 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 2px;
+  min-height: 46px;
   padding: 5px 4px;
-  border-radius: 10px;
+  border-radius: 11px;
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
 }
 .m-tab-btn.is-active {
   color: var(--accent);

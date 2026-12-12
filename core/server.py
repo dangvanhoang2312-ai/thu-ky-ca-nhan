@@ -105,12 +105,16 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
     @router.patch("/preferences")
     def update_preferences(payload: dict[str, Any]) -> dict[str, Any]:
         prefs_mgr: PreferencesManager = context.get_service("preferences")
-        return prefs_mgr.update(payload)
+        updated = prefs_mgr.update(payload)
+        context.emit_event("preferences_updated", updated)
+        return updated
 
     @router.post("/preferences/reset")
     def reset_preferences() -> dict[str, Any]:
         prefs_mgr: PreferencesManager = context.get_service("preferences")
-        return prefs_mgr.reset_defaults()
+        updated = prefs_mgr.reset_defaults()
+        context.emit_event("preferences_updated", updated)
+        return updated
 
     @router.get("/backup/export")
     def export_backup() -> dict[str, Any]:
@@ -247,5 +251,9 @@ def create_app(
 
     if config.assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(config.assets_dir)), name="assets")
+
+    mobile_dir = config.web_dir.parent / "mobile"
+    if mobile_dir.exists():
+        app.mount("/mobile", StaticFiles(directory=str(mobile_dir), html=True), name="mobile")
 
     return app, registry, context

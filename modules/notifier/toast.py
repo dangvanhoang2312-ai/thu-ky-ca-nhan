@@ -121,9 +121,9 @@ def build_proactive_toast_payload(
     _ = base_url, token  # Kept for signature compatibility; never emit URLs.
     buttons: list[dict[str, str]] = []
     for cat, label in (
-        ("sleep", "Cố định / Ngủ"),
-        ("work", "Học tập & Làm việc"),
-        ("free", "Sinh hoạt & Rảnh"),
+        ("sleep", "Đang ngủ"),
+        ("work", "Không rảnh"),
+        ("free", "Rảnh"),
     ):
         params: dict[str, Any] = {"action": "status", "category": cat, "channel": "toast"}
         if ping_id is not None:
@@ -178,8 +178,9 @@ def build_expense_toast_payload(
     slot: str = "21:00",
     input_id: str = "expense_text",
     placeholder: str = "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+    already_entered_label: str = "Anh nhập rồi em ạ",
 ) -> dict[str, Any]:
-    """Build an interactive Windows Toast payload with native `<input type="text">` + Gửi ghi nhận / Hôm nay không chi."""
+    """Build an interactive Windows Toast payload with native `<input type="text">` + Gửi ghi nhận / [Xưng hô] nhập rồi em ạ / Hôm nay không chi."""
     base_params: dict[str, str] = {
         "action": "expense_checkin",
         "channel": "toast",
@@ -187,6 +188,7 @@ def build_expense_toast_payload(
         "slot": str(slot or "21:00"),
     }
     submit_params = {**base_params, "decision": "submit"}
+    already_params = {**base_params, "decision": "already_entered"}
     no_spend_params = {**base_params, "decision": "no_spend"}
     inputs = [
         {
@@ -202,6 +204,11 @@ def build_expense_toast_payload(
             "label": "Gửi ghi nhận",
             "arguments": urlencode(submit_params),
             "related_input_id": input_id,
+        },
+        {
+            "decision": "already_entered",
+            "label": (already_entered_label or "Anh nhập rồi em ạ")[:48],
+            "arguments": urlencode(already_params),
         },
         {
             "decision": "no_spend",

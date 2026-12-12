@@ -2307,7 +2307,7 @@ class JournalService:
 
     # ==================== MINIMALIST DAILY NOTES (DEDICATED TABLE, NEVER AUTO-DELETED) ====================
     def create_daily_note(self, content: str, note_date: str | None = None) -> dict[str, Any]:
-        """Save a minimalist daily note auto-tagged with the recorded date."""
+        """Save a minimalist daily note auto-tagged with the recorded date + detect planning intent for 1-tap Kế hoạch suggestion."""
         clean = (content or "").strip()
         if not clean:
             raise ValueError("Nội dung ghi chú không được để trống.")
@@ -2322,7 +2322,17 @@ class JournalService:
                 (resolved_date, clean, now, now),
             )
             row = conn.execute("SELECT * FROM daily_notes WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return {"ok": True, "note": dict(row)}
+        note_dict = dict(row)
+        plan_suggestion = None
+        try:
+            from modules.plans.service import detect_plan_intent_from_note
+
+            plan_suggestion = detect_plan_intent_from_note(clean, note_date=resolved_date)
+            if plan_suggestion is not None:
+                plan_suggestion["note_id"] = int(note_dict["id"])
+        except Exception:
+            plan_suggestion = None
+        return {"ok": True, "note": note_dict, "plan_suggestion": plan_suggestion}
 
     def list_daily_notes(self, note_date: str | None = None, limit: int = 200) -> dict[str, Any]:
         """List minimalist daily notes grouped by note_date (descending)."""

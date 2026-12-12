@@ -10,6 +10,7 @@ from modules.finance import FinanceModule
 from modules.goals import GoalsModule
 from modules.journal import JournalModule
 from modules.notifier import NotifierModule
+from modules.plans import PlansModule
 from modules.portal import PortalModule
 from modules.proactive import ProactiveModule
 from modules.qa import QAModule
@@ -24,6 +25,8 @@ def build_default_modules(
     on_open_dashboard: Callable[[], None] | None = None,
     on_quit: Callable[[], None] | None = None,
     on_open_portal_window: Callable[[str], bool] | None = None,
+    is_portal_window_open: Callable[[], bool] | None = None,
+    on_scan_open_portal_window: Callable[[], dict] | None = None,
 ) -> list[BaseModule]:
     """Instantiate all registered feature modules in dependency order."""
     return [
@@ -36,8 +39,13 @@ def build_default_modules(
         ),
         QAModule(),
         JournalModule(),
+        PlansModule(),
         FinanceModule(),
-        PortalModule(on_open_portal_window=on_open_portal_window),
+        PortalModule(
+            on_open_portal_window=on_open_portal_window,
+            is_portal_window_open=is_portal_window_open,
+            on_scan_open_portal_window=on_scan_open_portal_window,
+        ),
         ProactiveModule(send_os_toast=send_os_toast),
         NotifierModule(
             enable_tray=enable_tray,

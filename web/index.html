@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Thư ký của Hoàng</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg?v=andromeda" />
-  <link rel="alternate icon" type="image/png" href="/assets/icon.png?v=andromeda" />
-  <link rel="apple-touch-icon" href="/assets/icon-192.png?v=andromeda" />
+  <link rel="icon" type="image/png" href="/assets/icon-192.png?v=andromeda2" />
+  <link rel="shortcut icon" href="/assets/icon.ico?v=andromeda2" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=andromeda2" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -49,6 +49,7 @@
           <option value="day" selected>Hôm nay</option>
           <option value="week">Tuần này</option>
           <option value="month">Tháng này</option>
+          <option value="year">Năm nay</option>
         </select>
         <button type="button" id="btn-goals-voice-all" class="btn btn-accent btn-sm btn-ico" title="Bấm nói / Bấm dừng">
           <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
@@ -130,21 +131,28 @@
       <!-- TAB 1: Full UI & Urgency Customization -->
       <div class="settings-pane active" data-spane="customize">
         <div class="settings-section">
-          <h4>Hồ sơ người dùng (Xưng hô)</h4>
+          <h4>Hồ sơ người dùng &amp; Xưng hô tự do</h4>
           <div class="pref-inline-grid">
             <label class="pref-field">
               <span class="muted-xs">Tên người dùng</span>
               <input type="text" id="pref-profile-name" value="Hoàng" maxlength="40" placeholder="Tên của bạn (VD: Hoàng, Lan...)" />
             </label>
             <label class="pref-field">
-              <span class="muted-xs">Giới tính / Xưng hô</span>
-              <select id="pref-profile-gender">
-                <option value="male" selected>Nam (xưng hô: anh)</option>
-                <option value="female">Nữ (xưng hô: chị)</option>
-              </select>
+              <span class="muted-xs">Danh xưng (chọn nhanh hoặc tự gõ)</span>
+              <input type="text" id="pref-profile-pronoun" value="anh" maxlength="32" placeholder="VD: anh, chị, ông chủ, sếp, ký chủ..." />
             </label>
           </div>
-          <div class="muted-xs" id="pref-profile-preview" style="margin-top:4px;">Thư ký sẽ gọi: anh Hoàng</div>
+          <div class="pronoun-presets" id="pref-pronoun-presets">
+            <span class="muted-xs">Chọn nhanh:</span>
+            <button type="button" class="pronoun-chip" data-pronoun="anh">anh</button>
+            <button type="button" class="pronoun-chip" data-pronoun="chị">chị</button>
+            <button type="button" class="pronoun-chip" data-pronoun="cô">cô</button>
+            <button type="button" class="pronoun-chip" data-pronoun="dì">dì</button>
+            <button type="button" class="pronoun-chip" data-pronoun="chú">chú</button>
+            <button type="button" class="pronoun-chip" data-pronoun="bác">bác</button>
+            <button type="button" class="pronoun-chip" data-pronoun="bạn">bạn</button>
+          </div>
+          <div class="muted-xs" id="pref-profile-preview" style="margin-top:6px;">Cửa sổ: Thư ký của Hoàng • Thư ký sẽ gọi: anh Hoàng</div>
         </div>
 
         <div class="divider"></div>
@@ -566,6 +574,96 @@
     </div>
   </div>
 
+  <!-- Edit Past Finance Transaction Modal -->
+  <div id="finance-edit-modal" class="overlay hidden" role="dialog" aria-label="Sửa giao dịch tài chính">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Sửa giao dịch quá khứ</h3>
+        <button type="button" class="btn-icon" id="close-finance-edit-modal" aria-label="Đóng">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <form id="finance-edit-form" class="stack-form">
+        <input type="hidden" id="fe-tx-id" />
+        <label class="pref-field">
+          <span class="muted-xs">Giỏ phân loại / Loại giao dịch</span>
+          <select id="fe-tx-type" required>
+            <option value="expense_consumption">Chi tiêu dùng</option>
+            <option value="expense_liability">Chi tiêu sản</option>
+            <option value="expense_asset">Chi mua tài sản</option>
+            <option value="income">Thu nhập</option>
+            <option value="transfer">Chuyển khoản nội bộ</option>
+            <option value="borrow">Đi vay</option>
+            <option value="lend">Cho vay</option>
+          </select>
+        </label>
+        <div class="pref-inline-grid">
+          <label class="pref-field">
+            <span class="muted-xs">Số tiền (VD: 45k, 2tr)</span>
+            <input type="text" id="fe-amount" placeholder="45k, 150000..." required />
+          </label>
+          <label class="pref-field">
+            <span class="muted-xs">Ngày giao dịch</span>
+            <input type="date" id="fe-date" required />
+          </label>
+        </div>
+        <div class="pref-inline-grid">
+          <label class="pref-field">
+            <span class="muted-xs">Ví nguồn / Nhận tiền</span>
+            <select id="fe-account"></select>
+          </label>
+          <label class="pref-field hidden" id="fe-target-wrap">
+            <span class="muted-xs">Ví / Tài sản đích</span>
+            <select id="fe-target-account"></select>
+          </label>
+        </div>
+        <label class="pref-field hidden" id="fe-party-wrap">
+          <span class="muted-xs">Đối tác</span>
+          <input type="text" id="fe-counterparty" maxlength="120" placeholder="Người vay / Chủ nợ..." />
+        </label>
+        <label class="pref-field">
+          <span class="muted-xs">Nội dung / Mô tả</span>
+          <input type="text" id="fe-desc" maxlength="300" placeholder="Nội dung giao dịch..." required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-block" data-kbd-confirm="true">Lưu &amp; Tính lại số dư + NAV</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Enterprise Monthly / Quarterly Financial Report Modal -->
+  <div id="finance-report-modal" class="overlay hidden" role="dialog" aria-label="Báo cáo Tài chính Tháng và Quý">
+    <div class="modal-card modal-lg settings-modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 class="icon-heading">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            <span>Báo cáo Tài chính Cá nhân (Tháng &amp; Quý)</span>
+          </h3>
+          <p class="muted">Tổng thu, tổng chi 3 giỏ, tỷ lệ tích lũy tài sản, biến động NAV đầu → cuối kỳ &amp; nhận xét AI.</p>
+        </div>
+        <button type="button" class="btn-icon" id="close-finance-report-modal" aria-label="Đóng">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="fin-report-controls">
+        <div class="scope-switch" id="fin-report-mode-switch">
+          <button type="button" class="scope-btn active" data-rep-mode="month">Theo Tháng</button>
+          <button type="button" class="scope-btn" data-rep-mode="quarter">Theo Quý</button>
+        </div>
+        <select id="fin-report-period-num" class="fin-rep-select"></select>
+        <input type="number" id="fin-report-year" class="fin-rep-year" min="2020" max="2100" />
+        <button type="button" id="btn-fin-generate-report" class="btn btn-primary btn-sm">Lập &amp; Lưu báo cáo</button>
+      </div>
+      <div class="fin-report-layout">
+        <div id="fin-report-detail" class="fin-report-detail"></div>
+        <div class="fin-report-history-col">
+          <div class="section-row"><strong>Lịch sử báo cáo (SQLite)</strong></div>
+          <div id="fin-report-history-list" class="fin-report-history-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Quick Edit Modal (Triggered from Right-Click Context Menu) -->
   <div id="quick-edit-modal" class="overlay hidden">
     <div class="modal-card modal-sm">
@@ -590,10 +688,14 @@
     <!-- 1. Compact Header -->
     <header class="topbar">
       <div class="brand">
-        <img src="/assets/icon.png?v=andromeda" class="brand-logo" alt="Thiên hà Andromeda" />
+        <img src="/assets/icon.png?v=andromeda2" class="brand-logo" alt="Thiên hà Andromeda" />
         <span class="brand-title">Thư ký của Hoàng</span>
       </div>
       <div class="top-actions">
+        <button id="btn-portal-scan-open" type="button" class="btn btn-portal-scan-live btn-ico hidden" data-tip="Quét trực tiếp cửa sổ Portal đang mở (DOM + iframe -> Vision RAM)">
+          <span class="portal-live-dot"></span>
+          <span>Quét Portal đang mở</span>
+        </button>
         <button id="btn-portal-sync" type="button" class="btn btn-portal-sync btn-ico" data-tip="Mở Portal trường đăng nhập tay qua CAPTCHA & quét lịch về Thư ký">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
           <span>Đồng bộ Portal</span>
@@ -650,6 +752,7 @@
       <button type="button" class="main-nav-tab" data-main-tab="analytics" data-tip="Mở tab Hiệu suất & Trục 24h" data-shortcut="Ctrl + 2">Hiệu suất</button>
       <button type="button" class="main-nav-tab" data-tip="Mở tab Ghi chú & Review 5W1H" data-shortcut="Ctrl + 3" data-main-tab="ai">Ghi chú</button>
       <button type="button" class="main-nav-tab" data-main-tab="finance" data-tip="Mở tab Báo cáo Tài chính" data-shortcut="Ctrl + 4">Tài chính</button>
+      <button type="button" class="main-nav-tab" data-main-tab="plans" data-tip="Mở tab Kế hoạch phân cấp Năm → Tháng → Tuần → Bước" data-shortcut="Ctrl + 5">Kế hoạch</button>
       <div id="focus-timer-pill" class="focus-timer-pill hidden" aria-live="polite">
         <span class="focus-live-dot"></span>
         <span id="focus-timer-title" class="focus-timer-title">Tập trung</span>
@@ -888,6 +991,7 @@
           </div>
 
           <div id="day-view-wrap" class="day-view-wrap">
+            <div id="goal-nudge-strip" class="goal-nudge-strip hidden"></div>
             <div id="day-goals-strip" class="period-goals-strip hidden"></div>
 
             <div class="legend-bar">
@@ -999,6 +1103,7 @@
                 <button type="button" id="btn-save-quick-note" class="btn btn-primary btn-sm" data-kbd-confirm="true">Lưu ghi chú</button>
               </div>
             </div>
+            <div id="note-plan-suggestion-card" class="note-plan-suggestion-card hidden"></div>
             <div id="quick-notes-list" class="quick-notes-list"></div>
           </div>
 
@@ -1044,6 +1149,10 @@
                 <button type="button" class="scope-btn" data-fin-scope="week" data-tip="Xem dòng tiền trong tuần">Tuần</button>
                 <button type="button" class="scope-btn active" data-fin-scope="month" data-tip="Xem dòng tiền trong tháng">Tháng</button>
               </div>
+              <button type="button" id="btn-fin-report" class="btn btn-primary btn-sm btn-ico" data-tip="Lập & xem Báo cáo Tài chính Tháng / Quý">
+                <svg class="ico" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+                <span>Báo cáo Tài chính</span>
+              </button>
               <button type="button" id="btn-fin-refresh-stocks" class="btn btn-secondary btn-sm btn-ico" data-tip="Làm mới dữ liệu & giá cổ phiếu Việt Nam" data-shortcut="F5">
                 <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                 <span>Làm mới</span>
@@ -1183,6 +1292,39 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Hierarchical Plans (Sunsama / Notion style: Year -> Month -> Week -> Action Steps) -->
+      <section class="col-plans main-tab-pane" id="plans-col" data-tab-panel="plans">
+        <div class="panel plans-panel">
+          <div class="plans-topbar">
+            <div class="panel-title-group">
+              <h3>Kế hoạch &amp; Lộ trình mục tiêu</h3>
+              <span class="mini-stats" id="plans-summary-badge">Năm → Tháng → Tuần → Bước hành động</span>
+            </div>
+            <div class="plans-topbar-actions">
+              <button type="button" id="btn-plans-refresh" class="btn btn-secondary btn-sm">Làm mới</button>
+            </div>
+          </div>
+
+          <div id="plans-missing-nudges" class="plans-missing-nudges hidden"></div>
+
+          <form id="plan-node-create-form" class="plan-create-bar">
+            <select id="plan-node-scope" class="plan-select-sm">
+              <option value="year">Năm nay</option>
+              <option value="month">Tháng này</option>
+              <option value="week" selected>Tuần này</option>
+              <option value="day">Hôm nay</option>
+            </select>
+            <select id="plan-node-parent" class="plan-select-sm">
+              <option value="">-- Gắn vào mục tiêu cha (tùy chọn) --</option>
+            </select>
+            <input type="text" id="plan-node-title" placeholder="+ Tạo mục tiêu / kế hoạch mới (VD: Đạt IELTS 7.5, Hoàn thành đồ án)..." required />
+            <button type="submit" class="btn btn-primary btn-sm">Thêm kế hoạch</button>
+          </form>
+
+          <div class="plans-columns-grid" id="plans-tree-container"></div>
         </div>
       </section>
     </main>

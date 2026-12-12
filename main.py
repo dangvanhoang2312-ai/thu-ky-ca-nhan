@@ -18,6 +18,7 @@ import uvicorn
 
 from core.andromeda_icon import sync_andromeda_icons
 from core.config import ALLOWED_HOST, BASE_DIR, DATA_DIR, load_config
+from core.preferences import get_user_addressing
 from core.server import create_app
 from core.win_icon import APP_USER_MODEL_ID, apply_window_icon_and_app_id, set_process_app_user_model_id
 from modules import build_default_modules
@@ -158,7 +159,6 @@ def main() -> None:
       function sanitizeHtml(doc) {
         try {
           const clone = doc.documentElement.cloneNode(true);
-          clone.querySelector('#lpa-portal-bar')?.remove();
           clone.querySelectorAll('input[type="password"]').forEach(el => el.remove());
           return (clone.outerHTML || '').slice(0, 700000);
         } catch (_) {
@@ -417,6 +417,41 @@ def main() -> None:
                 except Exception:
                     pass
                 state["portal_window"] = None
+            _notify_portal_window_state(False)
+
+    def _notify_portal_window_state(is_open: bool) -> None:
+        win = state.get("window")
+        if win is None or not state.get("window_loaded") or state.get("quitting"):
+            return
+        flag_js = "true" if is_open else "false"
+        threading.Thread(
+            target=lambda: win.evaluate_js(f"window.onPortalWindowState && window.onPortalWindowState({flag_js});"),
+            daemon=True,
+            name="PortalStateSync",
+        ).start()
+
+    def _is_portal_window_open() -> bool:
+        return state.get("portal_window") is not None
+
+    def _scan_open_portal_window() -> dict:
+        pwin = state.get("portal_window")
+        if pwin is None:
+            return {
+                "ok": False,
+                "window_open": False,
+                "new_count": 0,
+                "message": "Cửa sổ Portal chưa mở. Hãy bấm «Đồng bộ Portal» để mở trước.",
+            }
+        set_status = getattr(pwin, "_set_status_cb", None)
+        res = _run_two_tier_portal_scan(pwin, status_cb=set_status)
+        if set_status and isinstance(res, dict):
+            msg = str(res.get("message") or "Đã hoàn tất quét Portal.")
+            tone = "ok" if res.get("new_count", 0) > 0 else ("warn" if res.get("ok") else "err")
+            try:
+                set_status(msg, tone)
+            except Exception:
+                pass
+        return res
 
     def _attach_native_portal_toolbar(portal_win, initial_url: str) -> bool:
         """Attach a WinForms native top URL + 2-Tier Scan toolbar above WebView2 (immune to CSP, SPA & DNS errors)."""
@@ -639,6 +674,7 @@ def main() -> None:
                     wv.BringToFront()
                 setattr(portal_win, "_has_native_toolbar", True)
                 setattr(portal_win, "_portal_url_box", txt_url)
+                setattr(portal_win, "_set_status_cb", _set_status)
                 attached_flag["ok"] = True
             except Exception:
                 attached_flag["ok"] = False
@@ -656,76 +692,6 @@ def main() -> None:
         except Exception:
             return False
         return attached_flag["ok"]
-
-    def _inject_portal_toolbar(portal_win) -> None:
-        if getattr(portal_win, "_has_native_toolbar", False):
-            return
-        collect_fn_js = _PORTAL_COLLECT_DOM_JS.strip()
-        js_code = f"""
-        (() => {{
-          if (document.getElementById('lpa-portal-bar')) return;
-          const bar = document.createElement('div');
-          bar.id = 'lpa-portal-bar';
-          bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(90deg,#0f172a,#1e293b);color:#f8fafc;border-bottom:2px solid #38bdf8;padding:8px 12px;display:flex;flex-direction:column;gap:6px;font-family:Segoe UI,sans-serif;font-size:12.5px;box-shadow:0 4px 16px rgba(0,0,0,0.45);';
-          bar.innerHTML = `
-            <div style="display:flex;align-items:center;gap:6px;">
-              <strong style="color:#38bdf8;white-space:nowrap;">URL:</strong>
-              <input id="lpa-portal-url-input" type="url" style="flex:1;min-width:160px;background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:4px 8px;font-size:12.5px;" />
-              <button id="lpa-btn-reload" type="button" style="background:#1e3a8a;color:#fff;border:1px solid #3b82f6;border-radius:6px;padding:4px 10px;cursor:pointer;font-weight:600;">↻ Tải lại</button>
-              <button type="button" data-preset="https://portal.ut.edu.vn" style="background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:4px 8px;cursor:pointer;">portal.ut.edu.vn</button>
-              <button type="button" data-preset="https://sv.ut.edu.vn" style="background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:4px 8px;cursor:pointer;">sv.ut.edu.vn</button>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <span id="lpa-portal-status" style="color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Đăng nhập tay qua CAPTCHA, mở Thời khóa biểu / Lịch thi / Học phí rồi bấm Quét về Thư ký.</span>
-              <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                <button id="lpa-btn-scan-dom" type="button" style="background:#0ea5e9;color:#fff;border:none;border-radius:7px;padding:5px 13px;font-weight:700;cursor:pointer;">Quét về Thư ký</button>
-                <button id="lpa-btn-close-portal" type="button" style="background:rgba(255,255,255,0.12);color:#e2e8f0;border:1px solid rgba(255,255,255,0.2);border-radius:7px;padding:5px 10px;cursor:pointer;">Đóng</button>
-              </div>
-            </div>
-          `;
-          document.documentElement.appendChild(bar);
-          if (document.body) document.body.style.paddingTop = '74px';
-          const urlInput = document.getElementById('lpa-portal-url-input');
-          urlInput.value = location.href;
-          const statusEl = document.getElementById('lpa-portal-status');
-          const scanBtn = document.getElementById('lpa-btn-scan-dom');
-          const goUrl = async (u) => {{
-            statusEl.textContent = 'Đang tải ' + u + ' ...';
-            await window.pywebview.api.navigate_url(u);
-          }};
-          urlInput.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') {{ e.preventDefault(); goUrl(urlInput.value); }} }});
-          document.getElementById('lpa-btn-reload').addEventListener('click', () => {{
-            if (urlInput.value && urlInput.value.trim() !== location.href) goUrl(urlInput.value.trim());
-            else window.pywebview.api.reload_page();
-          }});
-          bar.querySelectorAll('[data-preset]').forEach(btn => btn.addEventListener('click', () => goUrl(btn.getAttribute('data-preset'))));
-          scanBtn.addEventListener('click', async () => {{
-            scanBtn.disabled = true;
-            scanBtn.textContent = 'Đang quét...';
-            statusEl.textContent = 'Đang quét Tầng 1 (DOM + iframe) & dự phòng Tầng 2 (Vision RAM)...';
-            statusEl.style.color = '#fde047';
-            try {{
-              const snap = {collect_fn_js};
-              const res = await window.pywebview.api.scan_dom(snap);
-              statusEl.textContent = res?.message || 'Đã quét xong!';
-              statusEl.style.color = res?.ok === false ? '#fca5a5' : '#5eead4';
-            }} catch (err) {{
-              statusEl.textContent = 'Lỗi quét Portal: ' + (err?.message || err);
-              statusEl.style.color = '#fca5a5';
-            }} finally {{
-              scanBtn.disabled = false;
-              scanBtn.textContent = 'Quét về Thư ký';
-            }}
-          }});
-          document.getElementById('lpa-btn-close-portal').addEventListener('click', () => {{
-            window.pywebview.api.close_portal();
-          }});
-        }})();
-        """
-        try:
-            portal_win.evaluate_js(js_code)
-        except Exception:
-            pass
 
     def _open_portal_window(portal_url: str) -> bool:
         if args.headless or args.browser or args.no_browser:
@@ -749,13 +715,14 @@ def main() -> None:
                         except Exception:
                             pass
                     existing.load_url(target_url)
+                _notify_portal_window_state(True)
                 return True
             except Exception:
                 state["portal_window"] = None
 
         try:
             pwin = webview.create_window(
-                title="Đồng bộ Portal trường — Đăng nhập & bấm Quét về Thư ký",
+                title="Đồng bộ Portal trường — Đăng nhập rồi bấm «Quét Portal đang mở» ở cửa sổ Thư ký",
                 url=target_url,
                 width=1200,
                 height=780,
@@ -767,6 +734,7 @@ def main() -> None:
 
             def _on_portal_closed(*_a) -> None:
                 state["portal_window"] = None
+                _notify_portal_window_state(False)
 
             pwin.events.closed += _on_portal_closed
             if hasattr(pwin.events, "shown"):
@@ -776,12 +744,12 @@ def main() -> None:
                     daemon=True,
                 ).start()
             if hasattr(pwin.events, "loaded"):
-                pwin.events.loaded += lambda *_a: (
-                    _attach_native_portal_toolbar(pwin, target_url) or _inject_portal_toolbar(pwin)
-                )
+                pwin.events.loaded += lambda *_a: _attach_native_portal_toolbar(pwin, target_url)
+            _notify_portal_window_state(True)
             return True
         except Exception:
             state["portal_window"] = None
+            _notify_portal_window_state(False)
             return False
 
     modules = build_default_modules(
@@ -791,6 +759,8 @@ def main() -> None:
         on_open_dashboard=_open_dashboard,
         on_quit=_quit_app,
         on_open_portal_window=_open_portal_window,
+        is_portal_window_open=_is_portal_window_open,
+        on_scan_open_portal_window=_scan_open_portal_window,
     )
 
     app, registry, _ctx = create_app(
@@ -837,6 +807,54 @@ def main() -> None:
     _ctx.subscribe_event("toast_action_handled", _notify_window_toast_update)
     _ctx.subscribe_event("portal_scan_ready", _notify_window_portal_scan)
 
+    prefs_svc = _ctx.get_service("preferences")
+    initial_title = (
+        prefs_svc.get_addressing()["app_title"]
+        if prefs_svc is not None
+        else config.app_name
+    )
+
+    def _sync_native_window_title(new_title: str) -> None:
+        win = state.get("window")
+        if win is not None and not state.get("quitting"):
+            try:
+                win.set_title(new_title)
+            except Exception:
+                pass
+            native = getattr(win, "native", None)
+            if native is not None:
+                try:
+                    import System
+
+                    def _set_txt() -> None:
+                        try:
+                            native.Text = new_title
+                        except Exception:
+                            pass
+
+                    if getattr(native, "InvokeRequired", False):
+                        native.BeginInvoke(System.Action(_set_txt))
+                    else:
+                        _set_txt()
+                except Exception:
+                    pass
+        notifier_svc = _ctx.get_service("notifier")
+        tray = getattr(notifier_svc, "tray", None) if notifier_svc is not None else None
+        if tray is not None and getattr(tray, "_icon", None) is not None:
+            try:
+                tray.app_name = new_title
+                tray._icon.title = new_title
+            except Exception:
+                pass
+
+    def _on_preferences_updated(updated_prefs: object) -> None:
+        if not isinstance(updated_prefs, dict):
+            return
+        new_title = get_user_addressing(updated_prefs)["app_title"]
+        _sync_native_window_title(new_title)
+
+    _ctx.subscribe_event("preferences_updated", _on_preferences_updated)
+
     uv_config = uvicorn.Config(
         app=app,
         host=ALLOWED_HOST,  # Strictly 127.0.0.1 — never 0.0.0.0
@@ -875,7 +893,7 @@ def main() -> None:
     _wait_for_local_server(url, timeout=10.0)
 
     window = webview.create_window(
-        title=config.app_name,
+        title=initial_title,
         url=url,
         width=1050,
         height=700,

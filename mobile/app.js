@@ -55,11 +55,13 @@
     const prof = state.snap?.preferences?.profile || {};
     const name = String(prof.user_name || "Hoàng").trim() || "Hoàng";
     const isFemale = prof.gender === "female";
+    const pronoun = String(prof.pronoun || "").trim() || (isFemale ? "chị" : "anh");
+    const pronounCap = pronoun.charAt(0).toUpperCase() + pronoun.slice(1);
     return {
       name,
-      pronoun: isFemale ? "chị" : "anh",
-      pronounCap: isFemale ? "Chị" : "Anh",
-      full: `${isFemale ? "chị" : "anh"} ${name}`,
+      pronoun,
+      pronounCap,
+      full: `${pronoun} ${name}`,
       title: `Thư ký của ${name}`
     };
   }
@@ -678,7 +680,8 @@ Trả về JSON:
     const openSettings = () => {
       const prof = state.snap.preferences.profile || {};
       document.getElementById("m-user-name").value = prof.user_name || "Hoàng";
-      document.getElementById("m-user-gender").value = prof.gender || "male";
+      const prEl = document.getElementById("m-user-pronoun");
+      if (prEl) prEl.value = getAddressing().pronoun;
       document.getElementById("m-gemini-key").value = state.secrets.gemini_api_key || "";
       document.getElementById("m-gemini-model").value = state.secrets.gemini_model || "gemini-3.5-flash-lite";
       document.getElementById("m-gemini-status").textContent = state.secrets.gemini_api_key
@@ -964,11 +967,18 @@ Trả về JSON: {"core": "...", "apply": "...", "review": "..."}`
     });
 
     // Settings: Profile, Gemini Key & 2-Way JSON Export/Import
+    document.querySelectorAll("#m-pronoun-chips [data-m-pronoun]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const prEl = document.getElementById("m-user-pronoun");
+        if (prEl) prEl.value = btn.dataset.mPronoun || "anh";
+      });
+    });
     document.getElementById("btn-save-profile")?.addEventListener("click", async () => {
       const name = document.getElementById("m-user-name").value.trim() || "Hoàng";
-      const gender = document.getElementById("m-user-gender").value === "female" ? "female" : "male";
-      state.snap.preferences.profile = { user_name: name, gender };
-      state.snap.preferences.urgency_tiers.tier_4.label = `Em nhắc ${gender === "female" ? "chị" : "anh"}`;
+      const pronoun = (document.getElementById("m-user-pronoun")?.value || "anh").trim() || "anh";
+      const gender = ["chị", "chi", "cô", "co", "dì", "di", "bà", "ba"].includes(pronoun.toLowerCase()) ? "female" : "male";
+      state.snap.preferences.profile = { user_name: name, gender, pronoun };
+      state.snap.preferences.urgency_tiers.tier_4.label = `Em nhắc ${pronoun}`;
       await store.saveSnapshot(state.snap);
       renderAll();
       showToast(`Đã lưu hồ sơ: ${getAddressing().title}`);

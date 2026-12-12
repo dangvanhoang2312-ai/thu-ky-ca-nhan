@@ -63,6 +63,26 @@ class FinanceParsePayload(BaseModel):
     default_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
+class TransactionUpdatePayload(BaseModel):
+    tx_type: str | None = Field(
+        default=None,
+        pattern=r"^(income|transfer|expense_consumption|expense_liability|expense_asset|borrow|lend|repay_borrow|collect_lend)$",
+    )
+    amount: float | None = Field(default=None, gt=0)
+    account_id: int | None = None
+    target_account_id: int | None = None
+    counterparty: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=300)
+    tx_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class FinancialReportGeneratePayload(BaseModel):
+    period_type: str = Field(default="month", pattern=r"^(month|quarter)$")
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    period_num: int | None = Field(default=None, ge=1, le=12)
+    ref_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
 def create_finance_router(service: FinanceService) -> APIRouter:
     router = APIRouter(prefix="/api/finance", tags=["finance"])
 
@@ -117,12 +137,38 @@ def create_finance_router(service: FinanceService) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.patch("/transactions/{tx_id}")
+    def update_transaction(tx_id: int, payload: TransactionUpdatePayload) -> dict[str, Any]:
+        try:
+            return service.update_transaction(tx_id, payload.model_dump(exclude_unset=True))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @router.delete("/transactions/{tx_id}")
     def delete_transaction(tx_id: int) -> dict[str, Any]:
         try:
             return service.delete_transaction(tx_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/reports")
+    def list_reports(
+        period_type: str | None = Query(default=None, pattern=r"^(month|quarter)$"),
+        limit: int = Query(default=24, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return {"items": service.list_financial_reports(period_type=period_type, limit=limit)}
+
+    @router.post("/reports/generate")
+    def generate_report(payload: FinancialReportGeneratePayload) -> dict[str, Any]:
+        rep = service.generate_financial_report(
+            period_type=payload.period_type,
+            year=payload.year,
+            period_num=payload.period_num,
+            ref_date=payload.ref_date,
+        )
+        return {"ok": True, "report": rep}
 
     @router.get("/debts")
     def list_debts() -> dict[str, Any]:

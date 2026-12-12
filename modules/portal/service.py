@@ -86,11 +86,15 @@ class PortalService:
         self,
         ctx: AppContext,
         on_open_portal_window: Callable[[str], bool] | None = None,
+        is_portal_window_open: Callable[[], bool] | None = None,
+        on_scan_open_portal_window: Callable[[], dict[str, Any]] | None = None,
         gemini_transport: Any = None,
     ) -> None:
         self.ctx = ctx
         self.prefs = PreferencesManager(ctx.db)
         self.on_open_portal_window = on_open_portal_window
+        self.is_portal_window_open = is_portal_window_open
+        self.on_scan_open_portal_window = on_scan_open_portal_window
         self.gemini_transport = gemini_transport
         self._pending_scan: dict[str, Any] | None = None
         self._scan_seq: int = 0
@@ -125,6 +129,45 @@ class PortalService:
             "preset_urls": list(self.PRESET_URLS),
         }
 
+    def is_window_open(self) -> bool:
+        if self.is_portal_window_open is None:
+            return False
+        try:
+            return bool(self.is_portal_window_open())
+        except Exception:
+            return False
+
+    def scan_open_window(self) -> dict[str, Any]:
+        """Run 2-Tier scan directly on the currently open native Portal window from the main window button."""
+        if not self.is_window_open():
+            return {
+                "ok": False,
+                "window_open": False,
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "message": "Cửa sổ Portal chưa mở. Hãy bấm «Đồng bộ Portal» để mở và đăng nhập trước.",
+            }
+        if self.on_scan_open_portal_window is None:
+            return {
+                "ok": False,
+                "window_open": True,
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "message": "Chế độ trình duyệt không hỗ trợ quét cửa sổ Portal phụ trực tiếp.",
+            }
+        res = self.on_scan_open_portal_window()
+        if isinstance(res, dict):
+            res.setdefault("window_open", self.is_window_open())
+            return res
+        return {
+            "ok": False,
+            "window_open": self.is_window_open(),
+            "new_count": 0,
+            "message": "Không đọc được kết quả quét Portal.",
+        }
+
     def open_portal_window(self, override_url: str | None = None, persist_url: bool = True) -> dict[str, Any]:
         if override_url and override_url.strip():
             url = self.save_portal_url(override_url) if persist_url else self.normalize_portal_url(override_url)
@@ -141,6 +184,7 @@ class PortalService:
             "portal_url": url,
             "preset_urls": list(self.PRESET_URLS),
             "opened_native": opened_native,
+            "window_open": self.is_window_open() or opened_native,
             "fallback_mode": not opened_native,
         }
 
@@ -642,6 +686,7 @@ class PortalService:
         return {
             "scan_seq": self._scan_seq,
             "pending": self._pending_scan,
+            "window_open": self.is_window_open(),
         }
 
     def dismiss_pending(self) -> dict[str, Any]:

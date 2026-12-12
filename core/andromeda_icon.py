@@ -6,6 +6,8 @@ Andromeda Galaxy PNG + vector SVG fallback and synchronizes all desktop & mobile
 
 from __future__ import annotations
 
+import base64
+import io
 import math
 import random
 from pathlib import Path
@@ -229,6 +231,18 @@ def render_fallback_andromeda_png(size: int = 512) -> Image.Image:
     return out
 
 
+def _apply_rounded_squircle_mask(img: Image.Image, radius_ratio: float = 0.215) -> Image.Image:
+    """Apply smooth rounded-square alpha mask matching the uploaded Andromeda icon border."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    mask = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(mask)
+    radius = max(4, int(round(min(w, h) * radius_ratio)))
+    draw.rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+    r_ch, g_ch, b_ch, a_ch = rgba.split()
+    return Image.merge("RGBA", (r_ch, g_ch, b_ch, ImageChops.multiply(a_ch, mask)))
+
+
 def _prepare_master_from_source(src_path: Path, target_size: int = 512) -> Image.Image:
     """Load user-provided `andromeda_icon.png` and normalize to square RGBA `target_size x target_size`."""
     with Image.open(src_path) as im:
@@ -239,7 +253,20 @@ def _prepare_master_from_source(src_path: Path, target_size: int = 512) -> Image
             left = (w - side) // 2
             top = (h - side) // 2
             rgba = rgba.crop((left, top, left + side, top + side))
-        return rgba.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        resized = rgba.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        return _apply_rounded_squircle_mask(resized)
+
+
+def _embed_png_as_svg(png_img: Image.Image, size: int = 192) -> str:
+    """Embed the exact raster icon inside a clean SVG wrapper so SVG references match 100%."""
+    buf = io.BytesIO()
+    png_img.resize((size, size), Image.Resampling.LANCZOS).save(buf, format="PNG", optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}">'
+        f'<image href="data:image/png;base64,{b64}" width="{size}" height="{size}" />'
+        "</svg>\n"
+    )
 
 
 def sync_andromeda_icons(
@@ -258,6 +285,7 @@ def sync_andromeda_icons(
     png_out = assets_dir / "icon.png"
     png_192_out = assets_dir / "icon-192.png"
     png_512_out = assets_dir / "icon-512.png"
+    apple_out = assets_dir / "apple-touch-icon.png"
     svg_out = assets_dir / "icon.svg"
 
     mobile_icons_dir = proj / "mobile" / "icons"
@@ -265,9 +293,9 @@ def sync_andromeda_icons(
     mob_512 = mobile_icons_dir / "icon-512.png"
     mob_apple = mobile_icons_dir / "apple-touch-icon.png"
 
-    if only_if_needed and ico_out.exists() and png_out.exists():
+    if only_if_needed and ico_out.exists() and png_out.exists() and apple_out.exists():
         if not root_png.exists() or ico_out.stat().st_mtime >= root_png.stat().st_mtime:
-            if not write_mobile_icons or (mob_192.exists() and mob_512.exists()):
+            if not write_mobile_icons or (mob_192.exists() and mob_512.exists() and mob_apple.exists()):
                 return {
                     "ok": True,
                     "skipped": True,
@@ -277,20 +305,40 @@ def sync_andromeda_icons(
                 }
 
     used_source = "andromeda_fallback"
+    opaque_source: Image.Image | None = None
     if root_png.exists() and root_png.stat().st_size > 0:
         try:
-            master = _prepare_master_from_source(root_png, target_size=512)
+            with Image.open(root_png) as src_im:
+                sq = src_im.convert("RGBA")
+                w, h = sq.size
+                if w != h:
+                    side = min(w, h)
+                    sq = sq.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
+                opaque_source = sq.resize((512, 512), Image.Resampling.LANCZOS)
+            master = _apply_rounded_squircle_mask(opaque_source)
             used_source = "andromeda_icon.png"
         except Exception:
             master = render_fallback_andromeda_png(size=512)
     else:
         master = render_fallback_andromeda_png(size=512)
 
-    svg_out.write_text(ANDROMEDA_SVG, encoding="utf-8")
+    img_192 = master.resize((192, 192), Image.Resampling.LANCZOS)
+    svg_out.write_text(
+        _embed_png_as_svg(master, size=192) if used_source == "andromeda_icon.png" else ANDROMEDA_SVG,
+        encoding="utf-8",
+    )
     master.save(png_out, format="PNG", optimize=True)
     master.save(png_512_out, format="PNG", optimize=True)
-    img_192 = master.resize((192, 192), Image.Resampling.LANCZOS)
     img_192.save(png_192_out, format="PNG", optimize=True)
+
+    # Opaque 180x180 RGB apple-touch-icon for iPhone home screen (iOS fills transparent areas with black)
+    apple_base = Image.new("RGB", (512, 512), (11, 15, 23))
+    if opaque_source is not None:
+        apple_base.paste(opaque_source.convert("RGB"), (0, 0))
+    else:
+        apple_base.paste(master.convert("RGB"), (0, 0))
+    img_apple = apple_base.resize((180, 180), Image.Resampling.LANCZOS)
+    img_apple.save(apple_out, format="PNG", optimize=True)
 
     # Save multi-resolution Windows .ico (16..256) for Desktop Shortcut, Taskbar & pywebview Titlebar
     master.save(ico_out, format="ICO", sizes=list(ICO_SIZES))
@@ -300,7 +348,7 @@ def sync_andromeda_icons(
         mobile_icons_dir.mkdir(parents=True, exist_ok=True)
         img_192.save(mob_192, format="PNG", optimize=True)
         master.save(mob_512, format="PNG", optimize=True)
-        master.resize((180, 180), Image.Resampling.LANCZOS).save(mob_apple, format="PNG", optimize=True)
+        img_apple.save(mob_apple, format="PNG", optimize=True)
         written_mobile = [str(mob_192), str(mob_512), str(mob_apple)]
 
     return {
@@ -312,6 +360,7 @@ def sync_andromeda_icons(
         "icon_svg": str(svg_out),
         "icon_192": str(png_192_out),
         "icon_512": str(png_512_out),
+        "apple_touch_icon": str(apple_out),
         "mobile_icons": written_mobile,
     }
 

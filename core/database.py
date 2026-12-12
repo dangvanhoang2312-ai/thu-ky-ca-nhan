@@ -350,6 +350,49 @@ CREATE TABLE IF NOT EXISTS finance_nav_snapshots (
     nav REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS finance_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_type TEXT NOT NULL,
+    period_key TEXT NOT NULL UNIQUE,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    total_income REAL NOT NULL DEFAULT 0,
+    expense_consumption REAL NOT NULL DEFAULT 0,
+    expense_liability REAL NOT NULL DEFAULT 0,
+    expense_asset REAL NOT NULL DEFAULT 0,
+    real_spend REAL NOT NULL DEFAULT 0,
+    net_cashflow REAL NOT NULL DEFAULT 0,
+    accumulation_rate_pct REAL NOT NULL DEFAULT 0,
+    nav_start REAL NOT NULL DEFAULT 0,
+    nav_end REAL NOT NULL DEFAULT 0,
+    nav_delta REAL NOT NULL DEFAULT 0,
+    nav_delta_pct REAL NOT NULL DEFAULT 0,
+    ai_commentary TEXT NOT NULL DEFAULT '',
+    source_engine TEXT NOT NULL DEFAULT 'local',
+    report_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    target_date TEXT NOT NULL DEFAULT '',
+    start_time TEXT,
+    end_time TEXT,
+    duration_minutes INTEGER NOT NULL DEFAULT 60,
+    status TEXT NOT NULL DEFAULT 'pending',
+    schedule_item_id INTEGER REFERENCES schedule_items(id) ON DELETE SET NULL,
+    source_note_id INTEGER,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_steps_goal ON plan_steps(goal_id, sort_order, id);
+CREATE INDEX IF NOT EXISTS idx_plan_steps_sched ON plan_steps(schedule_item_id);
 """
 
 
@@ -400,6 +443,12 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE goals ADD COLUMN scope TEXT NOT NULL DEFAULT 'day'")
             if "est_minutes" not in goal_cols:
                 conn.execute("ALTER TABLE goals ADD COLUMN est_minutes INTEGER NOT NULL DEFAULT 60")
+            if "parent_id" not in goal_cols:
+                conn.execute("ALTER TABLE goals ADD COLUMN parent_id INTEGER")
+            if "source_note_id" not in goal_cols:
+                conn.execute("ALTER TABLE goals ADD COLUMN source_note_id INTEGER")
+            if "period_label" not in goal_cols:
+                conn.execute("ALTER TABLE goals ADD COLUMN period_label TEXT NOT NULL DEFAULT ''")
             kr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(daily_knowledge_reviews)").fetchall()}
             if "is_locked" not in kr_cols:
                 conn.execute("ALTER TABLE daily_knowledge_reviews ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0")
