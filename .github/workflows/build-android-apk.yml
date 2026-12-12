@@ -77,6 +77,8 @@ jobs:
       - name: Biên dịch file APK (assembleDebug)
         working-directory: mobile/android
         run: |
+          sed -i 's/gradle-8\.[0-9.]*-all\.zip/gradle-8.7-all.zip/g' gradle/wrapper/gradle-wrapper.properties
+          sed -i 's/com\.android\.tools\.build:gradle:8\.[0-9.]*/com.android.tools.build:gradle:8.4.2/g' build.gradle
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
           mkdir -p ../dist
