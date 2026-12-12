@@ -42,6 +42,9 @@ _GENERIC_RULER_TITLES = {
     "thực tế: rảnh / sinh hoạt",
 }
 
+OVERNIGHT_TAIL_START_MIN = 1080  # 18:00 — symmetric threshold for D-1 late tail -> D
+MIDNIGHT_SNAP_MIN = 1435         # 23:55 — snap near-midnight sleep end to 24:00 (1440)
+
 
 def _merge_adjacent_ruler_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive or overlapping ruler blocks sharing the same 3-group category into 1 block."""
@@ -304,13 +307,27 @@ class JournalService:
         sleep_start: str | None = None,
         sleep_end: str | None = None,
     ) -> dict[str, Any]:
-        """Store quick-entered daily sleep hours (and optional sleep/wake window) for 8-8-8 analytics."""
+        """Store quick-entered daily sleep hours (and optional sleep/wake window) with clean D-1 -> D overnight split."""
         resolved_date = target_date or date.today().isoformat()
         assert_date_editable(resolved_date)
-        sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
-        s_time = sleep_start or "23:00"
-        e_time = sleep_end or "07:00"
         now = utc_now_iso()
+
+        if sleep_start and sleep_end:
+            ms = time_to_minutes(sleep_start)
+            me = time_to_minutes(sleep_end)
+            if ms > me:
+                sleep_mins = max(0, min(960, (1440 - ms) + me))
+            elif me > ms:
+                sleep_mins = max(0, min(960, me - ms))
+            else:
+                sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
+            s_time = sleep_start
+            e_time = sleep_end
+        else:
+            sleep_mins = max(0, min(960, round(float(sleep_hours) * 60)))
+            s_time = sleep_start or "23:00"
+            e_time = sleep_end or "07:00"
+
         with self.ctx.db.session() as conn:
             conn.execute(
                 """
@@ -325,6 +342,59 @@ class JournalService:
                 """,
                 (resolved_date, s_time, e_time, sleep_mins, now, sleep_start, sleep_end),
             )
+            if sleep_start and sleep_end:
+                ms = time_to_minutes(sleep_start)
+                me = time_to_minutes(sleep_end)
+                prev_date = (date.fromisoformat(resolved_date) - timedelta(days=1)).isoformat()
+                prev_editable = not is_date_edit_locked(prev_date)
+                if ms > me:
+                    # Overnight D-1 [ms, 1440) -> D [0, me)
+                    if me > 0:
+                        end_d_str = "24:00" if me >= 1440 else minutes_to_time(me)
+                        conn.execute(
+                            """
+                            INSERT INTO daily_routine_overrides(override_date, routine_key, title, start_time, end_time, category, updated_at)
+                            VALUES (?, 'sleep-default', 'Giờ ngủ', '00:00', ?, 'sleep', ?)
+                            ON CONFLICT(override_date, routine_key) DO UPDATE SET
+                                title = excluded.title, start_time = excluded.start_time, end_time = excluded.end_time,
+                                category = excluded.category, updated_at = excluded.updated_at
+                            """,
+                            (resolved_date, end_d_str, now),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM daily_routine_overrides WHERE override_date = ? AND routine_key = 'sleep-default'",
+                            (resolved_date,),
+                        )
+                    if prev_editable and ms < 1440:
+                        conn.execute(
+                            """
+                            INSERT INTO daily_routine_overrides(override_date, routine_key, title, start_time, end_time, category, updated_at)
+                            VALUES (?, 'sleep-overnight-pm', 'Giờ ngủ đêm', ?, '24:00', 'sleep', ?)
+                            ON CONFLICT(override_date, routine_key) DO UPDATE SET
+                                title = excluded.title, start_time = excluded.start_time, end_time = excluded.end_time,
+                                category = excluded.category, updated_at = excluded.updated_at
+                            """,
+                            (prev_date, minutes_to_time(ms), now),
+                        )
+                elif me > ms:
+                    # Same-day sleep (including late sleep after 00:00 e.g. 01:00 -> 06:30)
+                    end_d_str = "24:00" if me >= 1440 else minutes_to_time(me)
+                    conn.execute(
+                        """
+                        INSERT INTO daily_routine_overrides(override_date, routine_key, title, start_time, end_time, category, updated_at)
+                        VALUES (?, 'sleep-default', 'Giờ ngủ', ?, ?, 'sleep', ?)
+                        ON CONFLICT(override_date, routine_key) DO UPDATE SET
+                            title = excluded.title, start_time = excluded.start_time, end_time = excluded.end_time,
+                            category = excluded.category, updated_at = excluded.updated_at
+                        """,
+                        (resolved_date, minutes_to_time(ms), end_d_str, now),
+                    )
+                    if prev_editable:
+                        conn.execute(
+                            "DELETE FROM daily_routine_overrides WHERE override_date = ? AND routine_key = 'sleep-overnight-pm'",
+                            (prev_date,),
+                        )
         self.record_event("sleep_updated", f"Ngủ {round(sleep_mins / 60.0, 1)}h", "", resolved_date)
         return {"ok": True, "sleep_hours": round(sleep_mins / 60.0, 1), "analytics": self.compute_daily_time_analytics(resolved_date)}
 
@@ -582,7 +652,7 @@ class JournalService:
             )
             total_actual_work_mins += int(da.get("actual_real_work_minutes") or 0)
             total_planned_work_mins += int(da.get("work_minutes") or 0)
-            total_sleep_mins += int(da.get("sleep_minutes") or 0)
+            total_sleep_mins += int(da.get("overnight_sleep_minutes") if da.get("overnight_sleep_minutes") is not None else (da.get("sleep_minutes") or 0))
             total_free_mins += int(da.get("free_minutes") or 0)
             total_laziness += int(da.get("laziness_count") or 0)
             total_plan_conflicts += int(da.get("plan_conflict_count") or 0)
@@ -593,7 +663,7 @@ class JournalService:
                     "actual_work_hours": da.get("actual_real_work_hours", 0.0),
                     "planned_work_hours": da.get("work_hours", 0.0),
                     "efficiency_pct": da.get("actual_efficiency_pct", 0.0),
-                    "sleep_hours": da.get("sleep_hours", 0.0),
+                    "sleep_hours": da.get("overnight_sleep_hours", da.get("sleep_hours", 0.0)),
                     "free_hours": da.get("free_hours", 0.0),
                     "laziness_count": da.get("laziness_count", 0),
                     "completed_count": ts["done"],
@@ -712,10 +782,18 @@ class JournalService:
             ).fetchall()
         )
         ov_map = {str(r["routine_key"]): r for r in ov_rows}
-        has_sleep_ov = "sleep-default" in ov_map or any(k.startswith("sleep-default::") for k in ov_map)
+        has_sleep_ov = (
+            "sleep-default" in ov_map
+            or "sleep-overnight-pm" in ov_map
+            or any(k.startswith(("sleep-default::", "sleep-overnight-pm::")) for k in ov_map)
+        )
         for rk, ov in ov_map.items():
             low_t = (ov.get("title") or "").lower()
-            if rk.startswith("sleep-default") or (ov.get("category") == "sleep" and ("ngủ" in low_t or "sleep" in low_t)):
+            if (
+                rk.startswith("sleep-default")
+                or rk.startswith("sleep-overnight")
+                or (ov.get("category") == "sleep" and ("ngủ" in low_t or "sleep" in low_t))
+            ):
                 ms, me = time_to_minutes(ov["start_time"]), time_to_minutes(ov["end_time"])
                 if me > ms:
                     planned_sleep.append((ms, me))
@@ -754,9 +832,9 @@ class JournalService:
                 if me > ms:
                     planned_sleep.append((ms, me))
                 elif me < ms:
+                    # Only morning part [0, me) belongs to day D; [ms, 1440) belongs to D-1
                     if me > 0:
                         planned_sleep.append((0, me))
-                    planned_sleep.append((ms, 1440))
             elif not actual_sleep and morning["sleep_minutes"] is not None:
                 sm_val = max(0, min(1440, int(morning["sleep_minutes"])))
                 if sm_val > 0:
@@ -794,7 +872,7 @@ class JournalService:
         actual_only: bool = False,
     ) -> dict[str, Any]:
         """Compute continuous overnight sleep for day D: (D-1 late night -> 24:00) + (D non-tail sleep).
-        Excludes D's own late-night sleep reaching 24:00 so it counts cleanly on D+1."""
+        Uses symmetric midnight-tail bounds so late-night intervals are never double-counted or dropped."""
         d_obj = date.fromisoformat(resolved_date)
         prev_str = (d_obj - timedelta(days=1)).isoformat()
 
@@ -804,25 +882,50 @@ class JournalService:
 
             # D-1 late night tail reaching midnight (end >= 1435, starting >= 18:00 / 1080)
             prev_tail = 0
-            if prev_ivs and prev_ivs[-1][1] >= 1435 and prev_ivs[-1][0] >= 1080:
+            if prev_ivs and prev_ivs[-1][1] >= MIDNIGHT_SNAP_MIN and prev_ivs[-1][0] >= OVERNIGHT_TAIL_START_MIN:
                 tail_s, tail_e = prev_ivs[-1]
-                prev_tail = (1440 if tail_e >= 1435 else tail_e) - tail_s
+                prev_tail = (1440 if tail_e >= MIDNIGHT_SNAP_MIN else tail_e) - tail_s
 
-            # D's own late night tail reaching midnight (end >= 1435, starting >= 20:00 / 1200) belongs to D+1
+            # Legacy fallback: if D has morning_log with sleep_time > wake_time and D-1 had no sleep interval
+            if not actual_only and prev_tail == 0:
+                m_row = c.execute("SELECT sleep_time, wake_time FROM daily_morning_logs WHERE log_date = ?", (resolved_date,)).fetchone()
+                if m_row and m_row["sleep_time"] and m_row["wake_time"]:
+                    ms = time_to_minutes(m_row["sleep_time"])
+                    me = time_to_minutes(m_row["wake_time"])
+                    if ms > me and ms >= OVERNIGHT_TAIL_START_MIN and (m_row["sleep_time"] != "23:00" or m_row["wake_time"] != "07:00"):
+                        has_prev_ov = c.execute(
+                            "SELECT 1 FROM daily_routine_overrides WHERE override_date = ? AND routine_key LIKE 'sleep-%'",
+                            (prev_str,),
+                        ).fetchone()
+                        if not has_prev_ov:
+                            prev_tail = 1440 - ms
+
+            # D's own late night tail reaching midnight (end >= 1435, starting >= 18:00 / 1080) belongs to D+1
             curr_tail = 0
-            day_sleep = 0
+            morning_sleep = 0
+            daytime_nap = 0
             for idx, (s_m, e_m) in enumerate(curr_ivs):
-                if idx == len(curr_ivs) - 1 and e_m >= 1435 and s_m >= 1200:
-                    curr_tail = (1440 if e_m >= 1435 else e_m) - s_m
+                if idx == len(curr_ivs) - 1 and e_m >= MIDNIGHT_SNAP_MIN and s_m >= OVERNIGHT_TAIL_START_MIN:
+                    curr_tail = (1440 if e_m >= MIDNIGHT_SNAP_MIN else e_m) - s_m
                 else:
-                    day_sleep += max(0, e_m - s_m)
+                    seg_m = max(0, e_m - s_m)
+                    if s_m < 660:
+                        morning_sleep += seg_m
+                    else:
+                        daytime_nap += seg_m
 
+            day_sleep = morning_sleep + daytime_nap
+            night_sleep = prev_tail + morning_sleep
             total_m = prev_tail + day_sleep
             return {
                 "total_minutes": total_m,
                 "total_hours": round(total_m / 60.0, 2),
                 "prev_night_tail_minutes": prev_tail,
+                "morning_sleep_minutes": morning_sleep,
+                "daytime_nap_minutes": daytime_nap,
                 "day_sleep_minutes": day_sleep,
+                "night_sleep_minutes": night_sleep,
+                "night_sleep_hours": round(night_sleep / 60.0, 2),
                 "excluded_late_tail_minutes": curr_tail,
             }
 
@@ -918,7 +1021,15 @@ class JournalService:
         )
         sleep_ov = routine_overrides.get("sleep-default")
         ruler_blocks: list[dict[str, Any]] = []
-        has_sleep_override = sleep_ov is not None or any(k.startswith("sleep-default::") for k in routine_overrides)
+        has_sleep_override = (
+            sleep_ov is not None
+            or "sleep-overnight-pm" in routine_overrides
+            or any(k.startswith(("sleep-default::", "sleep-overnight-pm::")) for k in routine_overrides)
+        )
+        has_actual_night_sleep = any(
+            str(al.get("category") or "") == "sleep" and int(al.get("start_min", 0)) < 660
+            for al in actual_log_rows
+        )
         if sleep_ov is not None:
             ms = time_to_minutes(sleep_ov["start_time"])
             me = time_to_minutes(sleep_ov["end_time"])
@@ -958,8 +1069,8 @@ class JournalService:
                     }
                 )
             elif me < ms:
+                # Morning portion [0, me) belongs to today; [ms, 24:00) belongs to D-1
                 _fill_range(0, me, "hygiene")
-                _fill_range(ms, 1440, "hygiene")
                 if me > 0:
                     ruler_blocks.append(
                         {
@@ -975,7 +1086,7 @@ class JournalService:
                     )
         else:
             def_sleep_end = min(1440, sleep_minutes)
-            if not has_sleep_routine and def_sleep_end > 0 and not has_sleep_override:
+            if not has_sleep_routine and def_sleep_end > 0 and not has_sleep_override and not has_actual_night_sleep:
                 _fill_range(0, def_sleep_end, "hygiene")
                 end_hhmm = "24:00" if def_sleep_end == 1440 else f"{def_sleep_end // 60:02d}:{def_sleep_end % 60:02d}"
                 ruler_blocks.append(
@@ -992,7 +1103,11 @@ class JournalService:
                 )
 
         for split_rk, split_ov in sorted(routine_overrides.items()):
-            if split_rk.startswith("sleep-default::"):
+            if (
+                split_rk.startswith("sleep-default::")
+                or split_rk in ("sleep-overnight-pm", "sleep-default-pm")
+                or split_rk.startswith("sleep-overnight-pm::")
+            ):
                 ms = time_to_minutes(split_ov["start_time"])
                 me = time_to_minutes(split_ov["end_time"])
                 if me > ms:
@@ -1831,7 +1946,7 @@ class JournalService:
         """Write a concise, candid end-of-day commentary (good points, plan drift, next-day tip)."""
         pcts = analytics.get("percentages") or {}
         eff = float(pcts.get("work_vs_8h") or 0.0)
-        sleep_h = float(analytics.get("sleep_hours") or 8.0)
+        sleep_h = float(analytics.get("overnight_sleep_hours") or analytics.get("sleep_hours") or 8.0)
 
         store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
         cfg = store.load()
@@ -2017,12 +2132,14 @@ class JournalService:
         type_percentages = {k: round(v * 100.0 / total_type_m, 1) for k, v in type_mins.items()}
 
         ov_sleep_h = analytics.get("overnight_sleep_hours", analytics["sleep_hours"])
+        ov_sleep_m = int(analytics.get("overnight_sleep_minutes") if analytics.get("overnight_sleep_minutes") is not None else analytics.get("sleep_minutes", 0))
+        ov_sleep_pct = round(ov_sleep_m * 100.0 / 1440.0, 1)
         lines: list[str] = [f"Tổng kết ngày {resolved_date} (Mô hình 8-8-8)"]
         lines.append(
             f"• Hoàn thành: {len(completed_tasks)} việc (~{total_completed_minutes} phút) | Còn dang dở: {len(pending_tasks)} việc"
         )
         lines.append(
-            f"• Quy chuẩn 8-8-8: Ngủ xuyên đêm {ov_sleep_h}h ({pcts['sleep']}%) | Học/Làm {analytics['work_hours']}h/{8}h (đạt {pcts['work_vs_8h']}% mục tiêu 8h) | Sinh hoạt & Rảnh {analytics['free_hours']}h ({pcts['free']}%)"
+            f"• Quy chuẩn 8-8-8: Ngủ xuyên đêm {ov_sleep_h}h ({ov_sleep_pct}%) | Học/Làm {analytics['work_hours']}h/{8}h (đạt {pcts['work_vs_8h']}% mục tiêu 8h) | Sinh hoạt & Rảnh {analytics['free_hours']}h ({pcts['free']}%)"
         )
         lines.append(
             f"• Tỷ lệ việc có ích (Học/Làm): {pcts['useful_tasks']}% — Sinh hoạt & Rảnh: {pcts['leisure_tasks']}%"

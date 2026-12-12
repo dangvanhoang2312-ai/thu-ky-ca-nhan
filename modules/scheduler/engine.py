@@ -368,9 +368,8 @@ class SchedulerService:
             me = time_to_minutes(morning["wake_time"])
             if me > ms:
                 protected.append({"start_min": ms, "end_min": me, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
-            elif me < ms:
+            elif me < ms and me > 0:
                 protected.append({"start_min": 0, "end_min": me, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
-                protected.append({"start_min": ms, "end_min": 1440, "title": "Giờ ngủ cố định", "routine_key": "sleep-default", "category": "sleep"})
         elif not has_sleep_routine and morning is None:
             # Flexible recurring daily sleep window from user preferences (default 00:00 - 08:00, never hard-locked)
             prefs = self._get_preferences()
@@ -388,7 +387,7 @@ class SchedulerService:
                     protected.append({"start_min": ss_m, "end_min": 1440, "title": "Giờ ngủ", "routine_key": "sleep-default-pm", "category": "sleep"})
 
         for split_rk, split_ov in sorted(overrides.items()):
-            if split_rk.startswith("sleep-default::"):
+            if split_rk.startswith(("sleep-default::", "sleep-overnight-pm")):
                 sm = time_to_minutes(split_ov["start_time"])
                 em = time_to_minutes(split_ov["end_time"])
                 if em > sm:
@@ -843,6 +842,7 @@ class SchedulerService:
             p_title_low = (p.get("title") or "").lower()
             if (
                 p_rk.startswith("sleep-default")
+                or p_rk.startswith("sleep-overnight")
                 or p_rk.startswith("daily-summary-15m")
                 or p.get("category") in ("sleep", "summary")
                 or "ngủ" in p_title_low
@@ -1510,7 +1510,7 @@ class SchedulerService:
                         }
                     )
         for split_rk, split_ov in sorted(overrides.items()):
-            if split_rk.startswith("sleep-default::"):
+            if split_rk.startswith(("sleep-default::", "sleep-overnight-pm")):
                 s_m = time_to_minutes(split_ov["start_time"])
                 e_m = time_to_minutes(split_ov["end_time"])
                 if e_m > s_m:

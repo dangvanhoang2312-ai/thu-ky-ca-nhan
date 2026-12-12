@@ -329,6 +329,29 @@
         <div class="divider"></div>
 
         <div class="settings-section">
+          <h4>Tối ưu bộ nhớ SQLite (VACUUM) &amp; Dọn cache thừa</h4>
+          <p class="muted-xs" style="margin:0 0 6px;">Thu hồi dung lượng trống trong SQLite (<code>PRAGMA auto_vacuum = INCREMENTAL</code> + <code>VACUUM</code>) và cắt gọn log thừa. Tuyệt đối không xóa dữ liệu người dùng.</p>
+          <div class="settings-row">
+            <span id="storage-stats-summary" class="muted-xs">Dung lượng DB: đang đo...</span>
+            <button type="button" id="btn-vacuum-db" class="btn btn-secondary btn-sm">Tối ưu bộ nhớ (VACUUM)</button>
+          </div>
+          <div id="vacuum-status-msg" class="muted-xs" style="margin-top:4px;"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
+          <h4>Đồng bộ Portal trường</h4>
+          <div class="inline-adder">
+            <input type="url" id="pref-portal-url" value="https://portal.edu.ut.edu.vn" placeholder="https://portal.edu.ut.edu.vn" maxlength="300" />
+            <button type="button" id="btn-save-portal-url" class="btn btn-secondary btn-sm">Lưu link Portal</button>
+          </div>
+          <div class="muted-xs" style="margin-top:4px;">Khi bấm "Đồng bộ Portal", cửa sổ sẽ mở đúng địa chỉ này để đăng nhập tay qua CAPTCHA (không lưu mật khẩu).</div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-section">
           <h4>Từ điển giọng nói tự học (chống sai tên riêng / môn học)</h4>
           <div class="inline-adder">
             <input type="text" id="lex-wrong-input" placeholder="Từ hay nghe nhầm (VD: thư ký của Ho)..." />
@@ -565,17 +588,16 @@
         <span class="brand-title">Thư ký của Hoàng</span>
       </div>
       <div class="top-actions">
-        <button id="btn-open-cmd-palette" class="btn btn-ghost btn-ico" title="Bảng lệnh nhanh (Ctrl+K)">
-          <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>Lệnh nhanh</span>
-          <kbd class="kbd-chip">Ctrl+K</kbd>
+        <button id="btn-portal-sync" type="button" class="btn btn-portal-sync btn-ico" data-tip="Mở Portal trường đăng nhập tay qua CAPTCHA & quét lịch về Thư ký">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <span>Đồng bộ Portal</span>
         </button>
-        <button id="btn-open-goals" class="btn btn-ghost btn-ico">
+        <button id="btn-open-goals" type="button" class="btn btn-ghost btn-ico" data-tip="Thiết lập Mục tiêu & Lịch cố định">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
           <span>Mục tiêu</span>
           <span id="onboarding-pill" class="pill-warn hidden">!</span>
         </button>
-        <button id="btn-open-settings" class="btn btn-ghost btn-ico">
+        <button id="btn-open-settings" type="button" class="btn btn-ghost btn-ico" data-tip="Cài đặt hệ thống, Portal & Sao lưu">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
           <span>Cài đặt</span>
         </button>
@@ -612,15 +634,16 @@
       </div>
     </section>
 
-    <!-- Voice Multi-Task Approval Banner (Always visible across tabs until user clicks Ôkê / Vứt) -->
+    <!-- Voice Multi-Task & Portal Approval Banners (Always visible across tabs until user clicks Ôkê / Vứt) -->
     <section id="voice-approval-banner" class="voice-approval-banner hidden" aria-live="polite"></section>
+    <section id="portal-approval-banner" class="voice-approval-banner portal-approval-banner hidden" aria-live="polite"></section>
 
-    <!-- 3. Single-Column 3-Tab Navigation -->
+    <!-- 3. Single-Column 4-Tab Navigation -->
     <nav class="main-nav-tabs" id="main-view-tabs" aria-label="Điều hướng chính">
-      <button type="button" class="main-nav-tab active" data-main-tab="schedule">Lịch trình</button>
-      <button type="button" class="main-nav-tab" data-main-tab="analytics">Hiệu suất</button>
-      <button type="button" class="main-nav-tab" data-main-tab="ai">Ghi chú</button>
-      <button type="button" class="main-nav-tab" data-main-tab="finance">Tài chính</button>
+      <button type="button" class="main-nav-tab active" data-main-tab="schedule" data-tip="Mở tab Lịch trình" data-shortcut="Ctrl + 1">Lịch trình</button>
+      <button type="button" class="main-nav-tab" data-main-tab="analytics" data-tip="Mở tab Hiệu suất & Trục 24h" data-shortcut="Ctrl + 2">Hiệu suất</button>
+      <button type="button" class="main-nav-tab" data-tip="Mở tab Ghi chú & Review 5W1H" data-shortcut="Ctrl + 3" data-main-tab="ai">Ghi chú</button>
+      <button type="button" class="main-nav-tab" data-main-tab="finance" data-tip="Mở tab Báo cáo Tài chính" data-shortcut="Ctrl + 4">Tài chính</button>
       <div id="focus-timer-pill" class="focus-timer-pill hidden" aria-live="polite">
         <span class="focus-live-dot"></span>
         <span id="focus-timer-title" class="focus-timer-title">Tập trung</span>
@@ -682,6 +705,7 @@
               </div>
 
               <div id="time-donut-legend" class="donut-legend"></div>
+              <div id="overnight-sleep-pill" class="overnight-sleep-pill hidden" data-tip="Tổng ngủ xuyên đêm liên tục từ tối D-1 qua 00:00 tới sáng D"></div>
 
               <div class="perf-3group-steppers" id="perf-3group-steppers">
                 <div class="stepper-row">
@@ -850,7 +874,7 @@
               </div>
               <span id="date-lock-badge" class="date-lock-badge hidden" title="Ngày đã quá 5 ngày — Chỉ xem"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Chỉ xem (&gt;5 ngày)</span></span>
               <button id="btn-today-date" class="btn btn-ghost btn-sm hidden" title="Về ngày hôm nay">Hôm nay</button>
-              <button id="btn-daily-summary" class="btn btn-secondary btn-sm btn-ico" title="Tổng kết tiến trình và lưu lịch sử cuối ngày">
+              <button id="btn-daily-summary" type="button" class="btn btn-summary-highlight btn-sm btn-ico" data-tip="Tổng kết tiến trình và lưu lịch sử cuối ngày" data-shortcut="Ctrl + S">
                 <svg class="ico" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
                 <span>Tổng kết ngày</span>
               </button>
@@ -1000,26 +1024,25 @@
         </div>
       </aside>
 
-      <!-- TAB 4: Personal Finance (100% SQLite) -->
+      <!-- TAB 4: Personal Finance (100% SQLite — Financial Statement: Balance Sheet + Asset Allocation + Cash Flow) -->
       <section class="col-finance main-tab-pane" id="finance-col" data-tab-panel="finance">
         <div class="panel finance-panel">
           <div class="finance-topbar">
             <div class="panel-title-group">
-              <h3>Tài chính &amp; Tài sản ròng</h3>
+              <h3>Báo cáo Tài chính cá nhân</h3>
               <span class="mini-stats" id="fin-period-range">--/--</span>
             </div>
             <div class="finance-topbar-actions">
               <div class="scope-switch" id="fin-scope-switch">
-                <button type="button" class="scope-btn" data-fin-scope="day">Ngày</button>
-                <button type="button" class="scope-btn" data-fin-scope="week">Tuần</button>
-                <button type="button" class="scope-btn active" data-fin-scope="month">Tháng</button>
+                <button type="button" class="scope-btn" data-fin-scope="day" data-tip="Xem dòng tiền trong ngày">Ngày</button>
+                <button type="button" class="scope-btn" data-fin-scope="week" data-tip="Xem dòng tiền trong tuần">Tuần</button>
+                <button type="button" class="scope-btn active" data-fin-scope="month" data-tip="Xem dòng tiền trong tháng">Tháng</button>
               </div>
-              <button type="button" id="btn-fin-quick-add" class="btn btn-primary btn-sm">+ Ghi nhanh</button>
-              <button type="button" id="btn-fin-refresh-stocks" class="btn btn-secondary btn-sm btn-ico" title="Làm mới giá cổ phiếu Việt Nam">
+              <button type="button" id="btn-fin-refresh-stocks" class="btn btn-secondary btn-sm btn-ico" data-tip="Làm mới dữ liệu & giá cổ phiếu Việt Nam" data-shortcut="F5">
                 <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                 <span>Làm mới</span>
               </button>
-              <button type="button" id="btn-fin-toggle-privacy" class="btn btn-ghost btn-sm btn-ico" title="Ẩn/Hiện toàn bộ số tiền">
+              <button type="button" id="btn-fin-toggle-privacy" class="btn btn-ghost btn-sm btn-ico" data-tip="Ẩn hoặc hiện toàn bộ số tiền">
                 <svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
                 <span>Ẩn/Hiện số tiền</span>
               </button>
@@ -1028,6 +1051,86 @@
 
           <div id="fin-budget-alerts" class="fin-budget-alerts hidden"></div>
 
+          <!-- 1. Balance Sheet + Asset Allocation -->
+          <div class="fin-statement-grid">
+            <div class="fin-card fin-balance-card">
+              <div class="section-row">
+                <div>
+                  <span class="fin-eyebrow">BALANCE SHEET</span>
+                  <strong style="display:block;font-size:0.95rem;">Bảng Cân đối Tài sản</strong>
+                </div>
+                <span id="fin-equity-badge" class="fin-equity-pill">Vốn chủ: 100%</span>
+              </div>
+              <div id="fin-balance-sheet" class="fin-balance-sheet"></div>
+            </div>
+
+            <div class="fin-card fin-allocation-card" id="fin-allocation-card">
+              <div class="section-row">
+                <div>
+                  <span class="fin-eyebrow">ASSET ALLOCATION</span>
+                  <strong style="display:block;font-size:0.95rem;">Tỷ trọng Tài sản</strong>
+                </div>
+                <span class="muted-xs" id="fin-allocation-total-lbl">0đ</span>
+              </div>
+              <div id="fin-allocation-chart" class="fin-allocation-chart"></div>
+            </div>
+          </div>
+
+          <!-- 2. Prominent Inline Quick Transaction Bar -->
+          <section class="fin-card fin-quick-entry-card" id="fin-inline-quick-entry" aria-label="Ghi nhanh giao dịch tài chính">
+            <div class="section-row">
+              <div>
+                <span class="fin-eyebrow">Ghi nhanh giao dịch</span>
+                <strong style="font-size:0.92rem;">Nhập nhanh Cash Flow</strong>
+              </div>
+              <span class="muted-xs">3 giỏ chi tối giản • Chống trùng khi bấm đúp</span>
+            </div>
+            <div class="fin-qe-type-pills" id="fin-qe-type-pills" role="tablist" aria-label="Loại giao dịch">
+              <button type="button" class="fin-qe-pill active" data-tx-type="expense_consumption">Chi tiêu dùng</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="expense_liability">Chi tiêu sản</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="expense_asset">Mua tài sản</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="income">Thu nhập</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="transfer">Chuyển khoản nội bộ</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="borrow">Đi vay</button>
+              <button type="button" class="fin-qe-pill" data-tx-type="lend">Cho vay</button>
+            </div>
+            <form id="fin-inline-quick-form" class="fin-qe-form">
+              <input type="hidden" id="fin-qe-tx-type" value="expense_consumption" />
+              <div class="fin-qe-fields">
+                <label class="fin-qe-field fin-qe-amt-wrap">
+                  <span class="muted-xs">Số tiền (45k, 2tr...)</span>
+                  <input type="text" id="fin-qe-amount" class="fin-qe-input-lg" placeholder="VD: 45k, 2tr, 150000..." required data-tip="Ô nhập số tiền mới" data-shortcut="Ctrl + N" />
+                </label>
+                <label class="fin-qe-field">
+                  <span class="muted-xs">Ví nguồn / Nhận tiền</span>
+                  <select id="fin-qe-account" class="fin-qe-input-lg"></select>
+                </label>
+                <label class="fin-qe-field hidden" id="fin-qe-target-wrap">
+                  <span class="muted-xs">Ví / Tài sản đích</span>
+                  <select id="fin-qe-target-account" class="fin-qe-input-lg"></select>
+                </label>
+                <label class="fin-qe-field hidden" id="fin-qe-stock-wrap">
+                  <span class="muted-xs">SL cổ phiếu</span>
+                  <input type="number" id="fin-qe-stock-qty" class="fin-qe-input-lg" min="0" step="1" placeholder="VD: 100" />
+                </label>
+                <label class="fin-qe-field hidden" id="fin-qe-party-wrap">
+                  <span class="muted-xs">Đối tác</span>
+                  <input type="text" id="fin-qe-party" class="fin-qe-input-lg" placeholder="Tên người vay/cho vay..." maxlength="120" />
+                </label>
+                <label class="fin-qe-field fin-qe-desc-wrap">
+                  <span class="muted-xs">Mô tả giao dịch</span>
+                  <input type="text" id="fin-qe-desc" class="fin-qe-input-lg" placeholder="VD: Ăn trưa, Nạp FPT, Lương tháng..." maxlength="300" />
+                </label>
+                <label class="fin-qe-field fin-qe-date-wrap">
+                  <span class="muted-xs">Ngày</span>
+                  <input type="date" id="fin-qe-date" class="fin-qe-input-lg" required />
+                </label>
+                <button type="submit" id="btn-fin-qe-submit" class="btn btn-primary fin-qe-submit-btn" data-tip="Lưu giao dịch tài chính" data-shortcut="Ctrl + S">Lưu giao dịch</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- 3. Cash Flow KPIs & Charts -->
           <div class="fin-kpi-grid" id="fin-kpi-grid"></div>
 
           <div class="fin-charts-grid">
@@ -1067,7 +1170,7 @@
             <div class="fin-right-col">
               <div class="fin-card fin-tx-card">
                 <div class="section-row">
-                  <strong>Dòng tiền trong kỳ</strong>
+                  <strong>Dòng tiền trong kỳ (Cash Flow)</strong>
                   <span class="muted-xs" id="fin-tx-count-lbl">0 giao dịch</span>
                 </div>
                 <div id="fin-transactions-list" class="fin-scroll-list"></div>
@@ -1103,15 +1206,41 @@
     </div>
   </div>
 
-  <!-- Command Palette Overlay (Ctrl+K) -->
-  <div id="cmd-palette-modal" class="overlay hidden" role="dialog" aria-label="Bảng lệnh nhanh">
+  <!-- Quick Search Overlay (Ctrl+F) -->
+  <div id="cmd-palette-modal" class="overlay hidden" role="dialog" aria-label="Tìm kiếm nhanh">
     <div class="modal-card cmd-palette-card">
       <div class="cmd-palette-search-row">
         <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input type="text" id="cmd-palette-input" placeholder="Tìm xuyên app, nhảy ngày (mai, 15/12), + việc, chi 45k..., ghi..." autocomplete="off" />
+        <input type="text" id="cmd-palette-input" placeholder="Tìm nhanh xuyên 4 tab, nhảy ngày (mai, 15/12), + việc, chi 45k..., ghi... (Ctrl+F)" autocomplete="off" />
         <kbd class="kbd-chip">Esc</kbd>
       </div>
       <div id="cmd-palette-list" class="cmd-palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Portal Fallback Modal (used when running in external browser mode instead of pywebview) -->
+  <div id="portal-fallback-modal" class="overlay hidden" role="dialog" aria-label="Đồng bộ Portal trường">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>Đồng bộ trực tiếp Portal trường</h3>
+          <p class="muted" id="portal-fallback-desc">Mở Portal để đăng nhập tay qua CAPTCHA, hoặc dán nội dung/HTML trang Lịch học, Lịch thi, Thông báo, Học phí vào đây để quét về Thư ký.</p>
+        </div>
+        <button type="button" class="btn-icon" id="close-portal-fallback-modal" aria-label="Đóng">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="stack-form">
+        <div class="inline-adder">
+          <input type="url" id="portal-fallback-url" value="https://portal.edu.ut.edu.vn" readonly />
+          <a id="portal-open-tab-link" href="https://portal.edu.ut.edu.vn" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">Mở Portal ở tab mới</a>
+        </div>
+        <textarea id="portal-fallback-html" rows="7" placeholder="Dán HTML hoặc nội dung trang Lịch học / Lịch thi / Thông báo / Học phí từ Portal vào đây rồi bấm Quét về Thư ký..."></textarea>
+        <div class="modal-footer">
+          <span class="muted-xs">Chống trùng lặp 100% • Tuyệt đối không lưu mật khẩu sinh viên</span>
+          <button type="button" id="btn-portal-fallback-scan" class="btn btn-primary" data-kbd-confirm="true">Quét về Thư ký</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1132,6 +1261,7 @@
     <span id="proactive-mini-label">Thư ký</span>
   </button>
 
+  <div id="office-tooltip" class="office-tooltip hidden" role="tooltip"></div>
   <div id="zoom-toast-badge" class="zoom-toast-badge hidden" aria-live="polite">100%</div>
   <div id="toast-banner" class="toast-banner hidden"></div>
   <script src="/static/app.js"></script>

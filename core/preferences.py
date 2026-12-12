@@ -77,6 +77,9 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
             "expense_liability": 0.0,
         },
     },
+    "portal": {
+        "url": "https://portal.edu.ut.edu.vn",
+    },
 }
 
 BACKUP_TABLES: tuple[str, ...] = (
@@ -272,6 +275,15 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
             "expense_consumption": _nonneg(mb.get("expense_consumption", 0.0)),
             "expense_liability": _nonneg(mb.get("expense_liability", 0.0)),
         },
+    }
+
+    # 12. School Portal URL
+    portal_cfg = merged.get("portal") if isinstance(merged.get("portal"), dict) else {}
+    raw_portal_url = str(portal_cfg.get("url") or "https://portal.edu.ut.edu.vn").strip()[:300]
+    if not re.match(r"^https?://[^\s]+$", raw_portal_url, re.IGNORECASE):
+        raw_portal_url = "https://portal.edu.ut.edu.vn"
+    merged["portal"] = {
+        "url": raw_portal_url,
     }
     return merged
 

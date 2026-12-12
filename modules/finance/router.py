@@ -48,6 +48,8 @@ class TransactionCreatePayload(BaseModel):
     description: str = Field(default="", max_length=300)
     tx_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     source: str = Field(default="manual", max_length=32)
+    idempotency_key: str = Field(default="", max_length=64)
+    prevent_duplicate: bool = False
 
 
 class DebtSettlePayload(BaseModel):

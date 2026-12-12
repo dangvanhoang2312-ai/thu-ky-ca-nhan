@@ -1128,3 +1128,212 @@ def test_ux_polish_smart_cmd_palette_loading_and_clean_assets(isolated_app) -> N
     for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
         assert raw_emoji not in index_html
         assert raw_emoji not in app_js
+
+
+def test_portal_parser_and_100_percent_deduplication(isolated_app) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_d = date.today()
+    d_str = today_d.strftime("%d/%m/%Y")
+    d_iso = today_d.isoformat()
+
+    portal_html = f"""
+    <html>
+      <head><title>Thời khóa biểu &amp; Lịch thi sinh viên</title></head>
+      <body>
+        <table>
+          <tr><th>Môn học</th><th>Ngày</th><th>Tiết / Giờ</th><th>Phòng</th><th>Giảng viên</th></tr>
+          <tr><td>Giải tích 2</td><td>{d_str}</td><td>07:00 - 09:15</td><td>B101</td><td>TS. Hùng</td></tr>
+          <tr><td>Kỹ năng mềm</td><td>{d_str}</td><td>09:30 - 11:30</td><td>E-learning</td><td>ThS. Lan</td></tr>
+          <tr><td>Lịch thi Cấu trúc dữ liệu</td><td>{d_str}</td><td>13:30 - 15:00</td><td>A204</td><td>Phòng thi cuối kỳ</td></tr>
+        </table>
+        <div class="thong-bao">Thông báo nghỉ học môn Vật lý đại cương ngày {d_str} để bảo trì phòng thí nghiệm</div>
+        <table>
+          <tr><th>Nội dung</th><th>Học phí phải đóng</th></tr>
+          <tr><td>Học phí HK1 2026-2027</td><td>6.500.000 đ</td></tr>
+        </table>
+      </body>
+    </html>
+    """
+
+    # 1. First scan extracts physical room class, E-learning class, exam (Deadline), announcement & tuition
+    scan1 = client.post(
+        "/api/portal/scan-dom",
+        json={"page_url": "https://portal.edu.ut.edu.vn/lich-hoc", "page_title": "Portal UTH", "html": portal_html},
+    ).json()
+    assert scan1["ok"] is True
+    assert scan1["duplicate_count"] == 0
+    assert len(scan1["schedule_items"]) == 3
+    assert len(scan1["announcements"]) >= 1
+    assert len(scan1["tuition_items"]) == 1
+    assert scan1["tuition_items"][0]["amount"] == 6_500_000
+
+    b101 = next(x for x in scan1["schedule_items"] if "Giải tích" in x["title"])
+    el_cls = next(x for x in scan1["schedule_items"] if "Kỹ năng" in x["title"])
+    exam = next(x for x in scan1["schedule_items"] if "Cấu trúc dữ liệu" in x["title"])
+    assert b101["is_elearning"] is False and b101["location"] == "B101" and b101["start_time"] == "07:00"
+    assert el_cls["is_elearning"] is True and el_cls["location"] == "E-learning" and el_cls["start_time"] is None
+    assert exam["is_exam"] is True and exam["item_type"] == "exam"
+
+    # 2. Apply approved items
+    app_res = client.post("/api/portal/apply").json()
+    assert app_res["ok"] is True
+    assert app_res["saved_schedule_count"] == 3
+    assert app_res["saved_notes_count"] >= 1
+    assert app_res["saved_tuition_count"] == 1
+
+    # Verify routing: B101 on 24h timeline, E-learning ONLY in untimed/roadmap, exam in Deadline group
+    tl = client.get(f"/api/scheduler/timeline?target_date={d_iso}").json()
+    assert any("Giải tích" in b["title"] for b in tl["timeline"])
+    assert not any("Kỹ năng" in b["title"] for b in tl["timeline"])
+    assert any("Kỹ năng" in u["title"] and u["is_elearning"] is True for u in tl["untimed_tasks"])
+    exam_blk = next(b for b in tl["timeline"] if "Cấu trúc dữ liệu" in b["title"])
+    assert exam_blk["color_group"] == "deadline"
+
+    # 3. Second scan of identical DOM -> 100% deduplicated (zero new items)
+    scan2 = client.post(
+        "/api/portal/scan-dom",
+        json={"page_url": "https://portal.edu.ut.edu.vn/lich-hoc", "page_title": "Portal UTH", "html": portal_html},
+    ).json()
+    assert scan2["new_count"] == 0
+    assert scan2["duplicate_count"] >= 5
+
+
+def test_overnight_sleep_all_edge_cases_synced(isolated_app) -> None:
+    client, ctx, _tmp = isolated_app
+    proactive = ctx.get_service("proactive")
+    journal = ctx.get_service("journal")
+
+    today_d = date.today()
+    yest_d = today_d - timedelta(days=1)
+    yest_str = yest_d.isoformat()
+    today_str = today_d.isoformat()
+
+    # Case A: 22:30 (D-1) -> 06:00 (D) saved via sleep-hours endpoint => 7.5h synced everywhere, NO nap suggestion
+    res_a = client.post(
+        "/api/journal/sleep-hours",
+        json={"sleep_hours": 7.5, "target_date": today_str, "sleep_start": "22:30", "sleep_end": "06:00"},
+    ).json()
+    assert res_a["ok"] is True
+    an_today = res_a["analytics"]
+    assert an_today["overnight_sleep_hours"] == 7.5
+    assert an_today["overnight_sleep_breakdown"]["prev_night_tail_minutes"] == 90
+    assert an_today["overnight_sleep_breakdown"]["morning_sleep_minutes"] == 360
+
+    an_yest = client.get(f"/api/journal/time-analytics?target_date={yest_str}").json()
+    assert any(b["start_time"] == "22:30" and b["end_time"] == "24:00" and b["category"] == "sleep" for b in an_yest["ruler_blocks"])
+
+    sum_a = client.post("/api/journal/summary", json={"target_date": today_str}).json()
+    assert "Ngủ xuyên đêm 7.5h" in sum_a["summary_text"]
+
+    perf_a = client.get(f"/api/journal/performance?scope=day&target_date={today_str}").json()
+    assert perf_a["sleep_hours"] == 7.5
+    assert proactive.check_nap_recovery_suggestion(now_dt=datetime(today_d.year, today_d.month, today_d.day, 9, 0)) is None
+
+    # Case B: Symmetric early sleep 19:30-24:00 on D must NOT double-count between D and D+1
+    with ctx.db.session() as conn:
+        conn.execute("DELETE FROM daily_morning_logs")
+        conn.execute("DELETE FROM daily_routine_overrides")
+        conn.execute("DELETE FROM actual_time_logs")
+    proactive.create_actual_log(today_str, "19:30", "24:00", "sleep")
+    ov_d = journal.compute_overnight_sleep_minutes(today_str, actual_only=True)
+    assert ov_d["excluded_late_tail_minutes"] == 270
+    assert ov_d["day_sleep_minutes"] == 0
+    tmr_str = (today_d + timedelta(days=1)).isoformat()
+    ov_tmr = journal.compute_overnight_sleep_minutes(tmr_str, actual_only=True)
+    assert ov_tmr["prev_night_tail_minutes"] == 270
+
+    # Case C: Late sleep after midnight 01:30-05:30 (4.0h <= 5h) -> 24h chart shows 4.0h (no phantom 00:00-08:00), triggers nap
+    with ctx.db.session() as conn:
+        conn.execute("DELETE FROM actual_time_logs")
+    proactive.create_actual_log(today_str, "01:30", "05:30", "sleep")
+    an_late = journal.compute_daily_time_analytics(target_date=today_str)
+    assert an_late["sleep_hours"] == 4.0
+    assert an_late["overnight_sleep_hours"] == 4.0
+    nap_late = proactive.check_nap_recovery_suggestion(now_dt=datetime(today_d.year, today_d.month, today_d.day, 9, 0))
+    assert nap_late is not None and nap_late["last_night_sleep_hours"] == 4.0
+
+    # Case D: Dragging/editing sleep block on 24h ruler updates overnight total immediately
+    with ctx.db.session() as conn:
+        conn.execute("DELETE FROM actual_time_logs")
+    client.post(
+        "/api/scheduler/routine-override",
+        json={"override_date": yest_str, "routine_key": "sleep-overnight-pm", "title": "Giờ ngủ đêm", "start_time": "23:00", "end_time": "24:00", "category": "sleep"},
+    )
+    client.post(
+        "/api/scheduler/routine-override",
+        json={"override_date": today_str, "routine_key": "sleep-default", "title": "Giờ ngủ", "start_time": "00:00", "end_time": "06:30", "category": "sleep"},
+    )
+    an_edit = client.get(f"/api/journal/time-analytics?target_date={today_str}").json()
+    assert an_edit["overnight_sleep_hours"] == 7.5
+
+
+def test_sqlite_auto_vacuum_and_safe_vacuum_preserves_all_data(isolated_app) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_iso = date.today().isoformat()
+
+    # Seed user data across tables
+    s_res = client.post("/api/scheduler/items", json={"title": "Giữ nguyên sau VACUUM", "target_date": today_iso, "start_time": "09:00", "end_time": "10:00"})
+    assert s_res.status_code == 200
+    n_res = client.post("/api/journal/daily-notes", json={"content": "Ghi chú an toàn tuyệt đối", "note_date": today_iso})
+    assert n_res.status_code == 200
+    f_res = client.post("/api/finance/transactions", json={"tx_type": "income", "amount": 250000, "description": "Thu nhập an toàn", "tx_date": today_iso})
+    assert f_res.status_code == 200
+
+    st = client.get("/api/system/storage").json()
+    assert st["auto_vacuum_mode"] == "INCREMENTAL"
+    assert st["total_bytes"] > 0
+
+    vac = client.post("/api/system/vacuum").json()
+    assert vac["ok"] is True
+    assert vac["integrity_ok"] is True
+    assert vac["auto_vacuum_mode"] == "INCREMENTAL"
+    assert vac["db_bytes_before"] > 0
+    assert vac["db_bytes_after"] > 0
+
+    # Verify 100% user data preserved
+    tl = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+    assert any(b["title"] == "Giữ nguyên sau VACUUM" for b in tl["timeline"])
+    notes = client.get("/api/journal/daily-notes").json()["items"]
+    assert any(n["content"] == "Ghi chú an toàn tuyệt đối" for n in notes)
+    dash = client.get(f"/api/finance/dashboard?scope=month&date={today_iso}").json()
+    assert dash["summary"]["nav"] == 250000
+
+
+def test_v219_ui_financial_statement_office_shortcuts_and_no_quick_cmd(isolated_app) -> None:
+    _client, _ctx, _tmp = isolated_app
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="btn-open-cmd-palette"' not in index_html
+    assert "Ctrl+K" not in index_html
+    for marker in (
+        'id="btn-portal-sync"',
+        'id="fin-balance-sheet"',
+        'id="fin-allocation-chart"',
+        'id="fin-inline-quick-entry"',
+        'id="office-tooltip"',
+        "btn-summary-highlight",
+        'id="btn-vacuum-db"',
+        'id="pref-portal-url"',
+    ):
+        assert marker in index_html
+
+    for css_cls in (".btn-summary-highlight", ".office-tooltip", ".fin-statement-grid", ".fin-qe-pill"):
+        assert css_cls in styles_css
+
+    for js_sym in (
+        "renderFinanceBalanceSheet",
+        "renderFinanceAssetAllocation",
+        "setupOfficeTooltips",
+        "setupPortalSyncHandlers",
+        "triggerContextNewAction",
+        "triggerContextSaveAction",
+        "triggerContextRefreshAction",
+    ):
+        assert js_sym in app_js
+
+    for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
+        assert raw_emoji not in index_html
+        assert raw_emoji not in app_js

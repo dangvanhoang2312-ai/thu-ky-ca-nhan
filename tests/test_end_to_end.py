@@ -1826,7 +1826,7 @@ def test_phase2_non_breaking_command_palette_focus_timer_finish_estimate_and_gly
 
     # 2. Additive Phase 2 UX features present
     assert 'id="cmd-palette-modal"' in index_html
-    assert 'id="btn-open-cmd-palette"' in index_html
+    assert 'id="btn-open-cmd-palette"' not in index_html
     assert 'id="focus-timer-pill"' in index_html
     assert 'id="focus-hairline-progress"' in index_html
     assert 'id="timeline-finish-est"' in index_html

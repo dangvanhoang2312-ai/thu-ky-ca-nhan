@@ -2382,9 +2382,23 @@ class ProactiveService:
         else:
             # Evaluate continuous overnight sleep (D-1 late tail + D morning/day, excluding D late tail)
             journal_svc = self.ctx.get_service("journal") if self.ctx else None
+            tot_m = 0
             if journal_svc is not None and hasattr(journal_svc, "compute_overnight_sleep_minutes"):
-                ov_sleep = journal_svc.compute_overnight_sleep_minutes(today_str, actual_only=True)
-                tot_m = int(ov_sleep.get("total_minutes") or 0)
+                ov_actual = journal_svc.compute_overnight_sleep_minutes(today_str, actual_only=True)
+                tot_m = int(ov_actual.get("night_sleep_minutes") or ov_actual.get("total_minutes") or 0)
+                if tot_m <= 0:
+                    prev_day_str = (now.date() - timedelta(days=1)).isoformat()
+                    with self.ctx.db.session() as conn:
+                        has_explicit = bool(
+                            conn.execute("SELECT 1 FROM daily_morning_logs WHERE log_date = ?", (today_str,)).fetchone()
+                            or conn.execute(
+                                "SELECT 1 FROM daily_routine_overrides WHERE (override_date = ? AND routine_key LIKE 'sleep-%') OR (override_date = ? AND routine_key LIKE 'sleep-overnight%')",
+                                (today_str, prev_day_str),
+                            ).fetchone()
+                        )
+                    if has_explicit:
+                        ov_planned = journal_svc.compute_overnight_sleep_minutes(today_str, actual_only=False)
+                        tot_m = int(ov_planned.get("night_sleep_minutes") or ov_planned.get("total_minutes") or 0)
             else:
                 prev_day_str = (now.date() - timedelta(days=1)).isoformat()
                 with self.ctx.db.session() as conn:
@@ -2393,7 +2407,7 @@ class ProactiveService:
                         (prev_day_str,),
                     ).fetchall()
                     rows = conn.execute(
-                        "SELECT start_min, end_min FROM actual_time_logs WHERE log_date = ? AND category = 'sleep' AND start_min < 600",
+                        "SELECT start_min, end_min FROM actual_time_logs WHERE log_date = ? AND category = 'sleep' AND start_min < 660",
                         (today_str,),
                     ).fetchall()
                 tot_m = sum(max(0, int(r["end_min"]) - int(r["start_min"])) for r in prev_rows) + sum(
@@ -2577,6 +2591,12 @@ class ProactiveService:
             self.carve_plan_by_actual(d_str, s_m, e_m, "sleep", now_dt=now)
 
         undo_bundle = self._build_day_undo_bundle(d_str, before_actual, before_sched)
+        journal_svc = self.ctx.get_service("journal")
+        if journal_svc is not None and hasattr(journal_svc, "compute_overnight_sleep_minutes"):
+            ov_now = journal_svc.compute_overnight_sleep_minutes(d_str, actual_only=True)
+            ov_night_m = int(ov_now.get("night_sleep_minutes") or 0)
+            if ov_night_m > 0:
+                total_sleep_m = ov_night_m
         total_h = round(total_sleep_m / 60.0, 2)
         ssr = dict(st.get("short_sleep_records") or {})
         if total_sleep_m <= 300:

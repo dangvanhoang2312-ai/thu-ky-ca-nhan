@@ -26,7 +26,17 @@ def _ensure_safe_stdio_for_pythonw() -> None:
     """When launched via pythonw.exe on Windows, sys.stdout/stderr are None; redirect to local log."""
     if sys.stdout is None or sys.stderr is None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        log_file = open(DATA_DIR / "desktop_runtime.log", "a", encoding="utf-8", buffering=1)
+        log_path = DATA_DIR / "desktop_runtime.log"
+        try:
+            if log_path.exists() and log_path.stat().st_size > 512 * 1024:
+                tail = log_path.read_bytes()[-(64 * 1024) :]
+                nl = tail.find(b"\n")
+                if nl != -1 and nl + 1 < len(tail):
+                    tail = tail[nl + 1 :]
+                log_path.write_bytes(tail)
+        except OSError:
+            pass
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
             sys.stdout = log_file
         if sys.stderr is None:
@@ -80,6 +90,8 @@ def main() -> None:
     state: dict[str, object] = {
         "server": None,
         "window": None,
+        "portal_window": None,
+        "ctx": None,
         "window_loaded": False,
         "window_visible": not bool(args.start_minimized),
         "quitting": False,
@@ -101,6 +113,12 @@ def main() -> None:
 
     def _quit_app() -> None:
         state["quitting"] = True
+        pwin = state.get("portal_window")
+        if pwin is not None:
+            try:
+                pwin.destroy()
+            except Exception:
+                pass
         win = state.get("window")
         if win is not None:
             try:
@@ -111,12 +129,130 @@ def main() -> None:
         if srv is not None:
             srv.should_exit = True
 
+    class _PortalJsApi:
+        def scan_dom(self, snapshot: dict | None = None) -> dict:
+            ctx_obj = state.get("ctx")
+            portal_svc = ctx_obj.get_service("portal") if ctx_obj is not None else None
+            if portal_svc is None:
+                return {"ok": False, "message": "Dịch vụ Portal chưa sẵn sàng."}
+            snap = snapshot if isinstance(snapshot, dict) else {}
+            return portal_svc.scan_dom(
+                page_url=str(snap.get("url") or ""),
+                page_title=str(snap.get("title") or ""),
+                html=str(snap.get("html") or ""),
+                text=str(snap.get("text") or ""),
+                tables=snap.get("tables") if isinstance(snap.get("tables"), list) else None,
+            )
+
+        def close_portal(self) -> None:
+            pwin = state.get("portal_window")
+            if pwin is not None:
+                try:
+                    pwin.destroy()
+                except Exception:
+                    pass
+                state["portal_window"] = None
+
+    def _inject_portal_toolbar(portal_win) -> None:
+        js_code = r"""
+        (() => {
+          if (document.getElementById('lpa-portal-bar')) return;
+          const bar = document.createElement('div');
+          bar.id = 'lpa-portal-bar';
+          bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(90deg,#0f172a,#1e293b);color:#f8fafc;border-bottom:2px solid #38bdf8;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-family:Segoe UI,sans-serif;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,0.45);';
+          bar.innerHTML = '<div style="display:flex;align-items:center;gap:10px;min-width:0;"><strong style="color:#38bdf8;white-space:nowrap;">Thư ký Portal Sync</strong><span id="lpa-portal-status" style="color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Đăng nhập tay qua CAPTCHA, mở trang Lịch học / Lịch thi / Thông báo / Học phí rồi bấm Quét.</span></div><div style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><button id="lpa-btn-scan-dom" type="button" style="background:#0ea5e9;color:#fff;border:none;border-radius:7px;padding:6px 14px;font-weight:700;cursor:pointer;">Quét về Thư ký</button><button id="lpa-btn-close-portal" type="button" style="background:rgba(255,255,255,0.12);color:#e2e8f0;border:1px solid rgba(255,255,255,0.2);border-radius:7px;padding:6px 10px;cursor:pointer;">Đóng</button></div>';
+          document.documentElement.appendChild(bar);
+          if (document.body) document.body.style.paddingTop = '48px';
+          const statusEl = document.getElementById('lpa-portal-status');
+          const scanBtn = document.getElementById('lpa-btn-scan-dom');
+          scanBtn.addEventListener('click', async () => {
+            scanBtn.disabled = true;
+            scanBtn.textContent = 'Đang quét...';
+            try {
+              const tables = Array.from(document.querySelectorAll('table')).map(tbl =>
+                Array.from(tbl.querySelectorAll('tr')).map(tr =>
+                  Array.from(tr.querySelectorAll('th,td')).map(td => (td.innerText || td.textContent || '').replace(/\s+/g, ' ').trim())
+                ).filter(r => r.some(Boolean))
+              ).filter(t => t.length > 0);
+              const clone = document.documentElement.cloneNode(true);
+              clone.querySelector('#lpa-portal-bar')?.remove();
+              clone.querySelectorAll('input[type="password"]').forEach(el => el.remove());
+              const res = await window.pywebview.api.scan_dom({
+                url: location.href,
+                title: document.title || '',
+                html: clone.outerHTML || '',
+                text: (document.body?.innerText || '').slice(0, 120000),
+                tables: tables
+              });
+              statusEl.textContent = res?.message || 'Đã quét xong!';
+              statusEl.style.color = '#5eead4';
+            } catch (err) {
+              statusEl.textContent = 'Lỗi quét DOM: ' + (err?.message || err);
+              statusEl.style.color = '#fca5a5';
+            } finally {
+              scanBtn.disabled = false;
+              scanBtn.textContent = 'Quét về Thư ký';
+            }
+          });
+          document.getElementById('lpa-btn-close-portal').addEventListener('click', () => {
+            window.pywebview.api.close_portal();
+          });
+        })();
+        """
+        try:
+            portal_win.evaluate_js(js_code)
+        except Exception:
+            pass
+
+    def _open_portal_window(portal_url: str) -> bool:
+        if args.headless or args.browser or args.no_browser:
+            return False
+        try:
+            import webview
+        except Exception:
+            return False
+
+        existing = state.get("portal_window")
+        if existing is not None:
+            try:
+                existing.show()
+                existing.restore()
+                if portal_url:
+                    existing.load_url(portal_url)
+                return True
+            except Exception:
+                state["portal_window"] = None
+
+        try:
+            pwin = webview.create_window(
+                title="Đồng bộ Portal trường — Đăng nhập & bấm Quét về Thư ký",
+                url=portal_url or "https://portal.edu.ut.edu.vn",
+                width=1180,
+                height=760,
+                min_size=(840, 560),
+                js_api=_PortalJsApi(),
+                background_color="#0b0f17",
+            )
+            state["portal_window"] = pwin
+
+            def _on_portal_closed(*_a) -> None:
+                state["portal_window"] = None
+
+            pwin.events.closed += _on_portal_closed
+            if hasattr(pwin.events, "loaded"):
+                pwin.events.loaded += lambda *_a: _inject_portal_toolbar(pwin)
+            return True
+        except Exception:
+            state["portal_window"] = None
+            return False
+
     modules = build_default_modules(
         enable_desktop_hotkey=False,
         enable_tray=not args.headless,
         send_os_toast=not args.headless,
         on_open_dashboard=_open_dashboard,
         on_quit=_quit_app,
+        on_open_portal_window=_open_portal_window,
     )
 
     app, registry, _ctx = create_app(
@@ -124,6 +260,7 @@ def main() -> None:
         modules=modules,
         start_backgrounds=not args.headless,
     )
+    state["ctx"] = _ctx
 
     def _notify_window_toast_update(event_payload: object) -> None:
         """Silently refresh open UI when a Windows Toast button is clicked — never steal focus or open browser."""
@@ -145,7 +282,22 @@ def main() -> None:
 
         threading.Thread(target=_push_js, daemon=True, name="ToastUiSync").start()
 
+    def _notify_window_portal_scan(event_payload: object) -> None:
+        win = state.get("window")
+        if win is None or not state.get("window_loaded") or state.get("quitting"):
+            return
+        payload_js = json.dumps(event_payload if isinstance(event_payload, dict) else {}, ensure_ascii=False)
+
+        def _push_js() -> None:
+            try:
+                win.evaluate_js(f"window.onPortalScanReady && window.onPortalScanReady({payload_js});")
+            except Exception:
+                pass
+
+        threading.Thread(target=_push_js, daemon=True, name="PortalUiSync").start()
+
     _ctx.subscribe_event("toast_action_handled", _notify_window_toast_update)
+    _ctx.subscribe_event("portal_scan_ready", _notify_window_portal_scan)
 
     uv_config = uvicorn.Config(
         app=app,

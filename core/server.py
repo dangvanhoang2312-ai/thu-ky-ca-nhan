@@ -172,6 +172,17 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
         prefs_mgr.update({"system": {"run_on_windows_startup": bool(res["enabled"])}})
         return res
 
+    @router.get("/system/storage")
+    def get_storage_stats() -> dict[str, Any]:
+        return context.db.get_storage_stats()
+
+    @router.post("/system/vacuum")
+    def optimize_storage() -> dict[str, Any]:
+        return context.db.optimize_storage(
+            captures_dir=context.config.captures_dir,
+            log_path=context.config.db_path.parent / "desktop_runtime.log",
+        )
+
     return router
 
 

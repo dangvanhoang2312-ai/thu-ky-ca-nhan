@@ -273,3 +273,96 @@ def test_finance_voice_chat_parser_mixed_and_pure(fin_client):
     assert fin_items[1]["amount"] == 2_000_000
     assert fin_items[1]["tx_type"] == "expense_asset"
     assert fin_items[1]["stock_symbol"] == "HPG"
+
+
+def test_balance_sheet_nav_and_asset_allocation_percentages(fin_client):
+    client, _ = fin_client
+    today = date.today().isoformat()
+    accs = client.get("/api/finance/accounts").json()["items"]
+    bank = next(a for a in accs if a["account_group"] == "bank")
+    cash = next(a for a in accs if a["account_group"] == "cash")
+
+    # Seed income: 5,000,000 bank + 1,000,000 cash
+    assert client.post("/api/finance/transactions", json={"tx_type": "income", "amount": 5_000_000, "account_id": bank["id"], "tx_date": today}).status_code == 200
+    assert client.post("/api/finance/transactions", json={"tx_type": "income", "amount": 1_000_000, "account_id": cash["id"], "tx_date": today}).status_code == 200
+
+    # Add Stock (2,000,000 market value, 1,500,000 cost -> +500,000 PnL), Bond (1,000,000), Savings (500,000)
+    assert client.post(
+        "/api/finance/accounts",
+        json={"name": "FPT", "account_group": "other_asset", "asset_subtype": "stock_vn", "stock_symbol": "FPT", "quantity": 100, "cost_price": 15_000, "current_price": 20_000},
+    ).status_code == 200
+    assert client.post(
+        "/api/finance/accounts",
+        json={"name": "Trái phiếu CP", "account_group": "other_asset", "asset_subtype": "bond", "balance": 1_000_000},
+    ).status_code == 200
+    assert client.post(
+        "/api/finance/accounts",
+        json={"name": "Sổ tiết kiệm", "account_group": "other_asset", "asset_subtype": "savings", "balance": 500_000},
+    ).status_code == 200
+
+    # Lend 500,000 from bank (bank becomes 4,500,000; receivables = 500,000)
+    assert client.post(
+        "/api/finance/transactions",
+        json={"tx_type": "lend", "amount": 500_000, "account_id": bank["id"], "counterparty": "An", "tx_date": today},
+    ).status_code == 200
+
+    # Borrow 2,000,000 into bank (bank becomes 6,500,000; liabilities = 2,000,000)
+    assert client.post(
+        "/api/finance/transactions",
+        json={"tx_type": "borrow", "amount": 2_000_000, "account_id": bank["id"], "counterparty": "Bình", "tx_date": today},
+    ).status_code == 200
+
+    dash = client.get(f"/api/finance/dashboard?scope=month&date={today}").json()
+    s = dash["summary"]
+    # Gross assets = 6.5M (bank) + 1.0M (cash) + 2.0M (stock) + 1.0M (bond) + 0.5M (savings) + 0.5M (receivables) = 11.5M
+    assert s["gross_assets"] == 11_500_000
+    assert s["total_liabilities"] == 2_000_000
+    assert s["nav"] == 9_500_000
+    assert s["stock_pnl_total"] == 500_000
+    assert dash["balance_sheet"]["gross_assets"] == 11_500_000
+    assert dash["balance_sheet"]["total_liabilities"] == 2_000_000
+    assert dash["balance_sheet"]["nav"] == 9_500_000
+
+    alloc = dash["asset_allocation"]
+    alloc_map = {a["key"]: a for a in alloc}
+    assert set(alloc_map.keys()) == {"bank", "cash", "stock_vn", "bond", "savings", "receivables"}
+    assert sum(a["amount"] for a in alloc) == 11_500_000
+    assert alloc_map["bank"]["pct"] == round(6_500_000 / 11_500_000 * 100.0, 1)
+    assert alloc_map["stock_vn"]["pct"] == round(2_000_000 / 11_500_000 * 100.0, 1)
+
+
+def test_finance_double_submit_deduplication(fin_client):
+    client, _ = fin_client
+    today = date.today().isoformat()
+    accs = client.get("/api/finance/accounts").json()["items"]
+    bank = next(a for a in accs if a["account_group"] == "bank")
+
+    # 1. Idempotency key deduplication (double-click same form)
+    payload = {
+        "tx_type": "income",
+        "amount": 1_000_000,
+        "account_id": bank["id"],
+        "tx_date": today,
+        "description": "Thưởng dự án",
+        "idempotency_key": "idem_test_123",
+    }
+    r1 = client.post("/api/finance/transactions", json=payload).json()
+    r2 = client.post("/api/finance/transactions", json=payload).json()
+    assert r1["transaction"]["id"] == r2["transaction"]["id"]
+    assert r2.get("deduplicated") is True
+    assert r2["nav_summary"]["nav"] == 1_000_000
+
+    # 2. Rapid duplicate guard (prevent_duplicate=True within 5s)
+    p2 = {
+        "tx_type": "expense_consumption",
+        "amount": 50_000,
+        "account_id": bank["id"],
+        "tx_date": today,
+        "description": "Cà phê sáng",
+        "prevent_duplicate": True,
+    }
+    d1 = client.post("/api/finance/transactions", json=p2).json()
+    d2 = client.post("/api/finance/transactions", json=p2).json()
+    assert d1["transaction"]["id"] == d2["transaction"]["id"]
+    assert d2.get("deduplicated") is True
+    assert d2["nav_summary"]["nav"] == 950_000

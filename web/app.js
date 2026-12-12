@@ -188,6 +188,11 @@ const state = {
   financeDashboard: null,
   financeHideAmounts: false,
   pendingFinanceApproval: [],
+  pendingPortalScan: null,
+  lastPortalScanSeq: 0,
+  finTxSubmitting: false,
+  finQeIdemKey: "",
+  scheduleClipboard: null,
 };
 
 function getUserAddressing(prefsObj = null) {
@@ -1220,6 +1225,7 @@ function openSettingsModal(defaultTab = "customize") {
   document.getElementById("pin-setup-msg").textContent = "";
   if (state.prefs) populatePreferencesForm(state.prefs);
   loadVoiceLexicon();
+  loadStorageStats();
   api("/api/proactive/wake-anchor").then(renderWakeAnchorInfo).catch(() => {});
   const tabName = typeof defaultTab === "string" && defaultTab ? defaultTab : "customize";
   switchSettingsTab(tabName);
@@ -2215,6 +2221,21 @@ function renderTimeAnalytics(data) {
         </div>`
       )
       .join("");
+  }
+  const ovPill = document.getElementById("overnight-sleep-pill");
+  if (ovPill) {
+    const bd = data.overnight_sleep_breakdown || {};
+    const prevM = Number(bd.prev_night_tail_minutes || 0);
+    const mornM = Number(bd.morning_sleep_minutes || bd.day_sleep_minutes || 0);
+    const ovH = Number(data.overnight_sleep_hours ?? data.sleep_hours ?? 0);
+    if (prevM > 0 || (ovH > 0 && Math.abs(ovH - Number(data.sleep_hours || 0)) >= 0.05)) {
+      ovPill.classList.remove("hidden");
+      ovPill.innerHTML = `<span>Ngủ xuyên đêm (D-1 → D)</span><strong>${formatHoursClean(ovH)}</strong>`;
+      ovPill.dataset.tip = `Đêm trước: ${formatHoursClean(prevM / 60)} • Sáng/ngày nay: ${formatHoursClean(mornM / 60)}`;
+    } else {
+      ovPill.classList.add("hidden");
+      ovPill.innerHTML = "";
+    }
   }
 
   // 24h ruler (00:00 - 24:00, default 5-min / 288-slot precision, grid lines at 30-min intervals)
@@ -5528,7 +5549,7 @@ async function loadAllInitialData() {
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadDailyNotes(), loadGeminiConfig()]);
 }
 
-/* ==================== PHASE 2 UX: FOCUS POMODORO PILL & COMMAND PALETTE (CTRL+K) ==================== */
+/* ==================== PHASE 2 UX: FOCUS POMODORO PILL & QUICK SEARCH (CTRL+F) ==================== */
 function renderFocusTimerUi() {
   const ft = state.focusTimer;
   const pill = document.getElementById("focus-timer-pill");
@@ -5617,11 +5638,19 @@ window.startFocusTimer = (itemId, title, minutes = 25) => {
 
 function getCommandPaletteCommands() {
   return [
-    { id: "tab_schedule", label: "Chuyển sang tab Lịch trình", hint: "Phím 1", run: () => switchMainTab("schedule") },
-    { id: "tab_analytics", label: "Chuyển sang tab Hiệu suất", hint: "Phím 2", run: () => switchMainTab("analytics") },
-    { id: "tab_ai", label: "Chuyển sang tab Ghi chú", hint: "Phím 3", run: () => switchMainTab("ai") },
-    { id: "tab_finance", label: "Chuyển sang tab Tài chính", hint: "Phím 4", run: () => switchMainTab("finance") },
-    { id: "fin_quick_add", label: "Ghi nhanh giao dịch tài chính", hint: "Tài chính", run: () => openFinanceQuickModal() },
+    { id: "tab_schedule", label: "Chuyển sang tab Lịch trình", hint: "Ctrl+1", run: () => switchMainTab("schedule") },
+    { id: "tab_analytics", label: "Chuyển sang tab Hiệu suất", hint: "Ctrl+2", run: () => switchMainTab("analytics") },
+    { id: "tab_ai", label: "Chuyển sang tab Ghi chú", hint: "Ctrl+3", run: () => switchMainTab("ai") },
+    { id: "tab_finance", label: "Chuyển sang tab Tài chính", hint: "Ctrl+4", run: () => switchMainTab("finance") },
+    {
+      id: "fin_quick_add",
+      label: "Ghi nhanh giao dịch tài chính",
+      hint: "Ctrl+N",
+      run: () => {
+        switchMainTab("finance");
+        setTimeout(() => document.getElementById("fin-qe-amount")?.focus(), 40);
+      },
+    },
     {
       id: "focus_25",
       label: "Bắt đầu tập trung 25p (Việc ưu tiên)",
@@ -5641,7 +5670,7 @@ function getCommandPaletteCommands() {
     {
       id: "quick_add",
       label: "Thêm việc nhanh mới",
-      hint: "Phím T",
+      hint: "Ctrl+N",
       run: () => {
         switchMainTab("schedule");
         setTimeout(() => document.getElementById("qt-title")?.focus(), 40);
@@ -5650,7 +5679,8 @@ function getCommandPaletteCommands() {
     { id: "go_today", label: "Quay về ngày Hôm nay", hint: "Lịch", run: () => setTimelineDateToToday(true) && reloadCurrentScheduleScope() },
     { id: "go_prev_day", label: "Xem ngày hôm qua / lùi 1 ngày", hint: "Phím [", run: () => jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), -1)) },
     { id: "go_next_day", label: "Xem ngày mai / tiến 1 ngày", hint: "Phím ]", run: () => jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), 1)) },
-    { id: "daily_summary", label: "Mở Tổng kết ngày", hint: "Báo cáo", run: () => generateAndShowDailySummary() },
+    { id: "daily_summary", label: "Mở Tổng kết ngày", hint: "Ctrl+S", run: () => generateAndShowDailySummary() },
+    { id: "refresh_tab", label: "Làm mới dữ liệu / giá cổ phiếu", hint: "F5", run: () => triggerContextRefreshAction() },
     { id: "open_goals", label: "Mở cài đặt Mục tiêu", hint: "Mục tiêu", run: () => openGoalsModal() },
     { id: "open_settings", label: "Mở Cài đặt & Tùy chỉnh giao diện", hint: "Cài đặt", run: () => openSettingsModal("customize") },
     { id: "export_backup", label: "Sao lưu dữ liệu ra file JSON (Backup)", hint: "An toàn", run: () => exportBackupJson() },
@@ -5897,7 +5927,7 @@ function renderCommandPalette(query = "") {
   const smartItems = buildSmartPaletteActions(rawQ);
   const cmdItems = getCommandPaletteCommands()
     .filter((c) => !qFold || foldVn(`${c.label} ${c.hint}`).includes(qFold))
-    .map((c) => ({ ...c, group: "Lệnh nhanh" }));
+    .map((c) => ({ ...c, group: "Điều hướng nhanh" }));
 
   const searchItems = (rawQ.length >= 2 && state.cmdSearchQuery === rawQ ? state.cmdSearchResults || [] : []).map((r) => {
     const typeLbl = SEARCH_TYPE_LABELS[r.type] || r.type;
@@ -5986,7 +6016,6 @@ function setupPhase2Enhancements() {
   document.getElementById("btn-focus-complete")?.addEventListener("click", completeFocusSession);
   document.getElementById("btn-focus-stop")?.addEventListener("click", () => stopFocusTimer(false));
 
-  document.getElementById("btn-open-cmd-palette")?.addEventListener("click", openCommandPalette);
   const cmdModal = document.getElementById("cmd-palette-modal");
   const cmdInp = document.getElementById("cmd-palette-input");
   cmdModal?.addEventListener("click", (e) => {
@@ -6357,6 +6386,13 @@ function populatePreferencesForm(prefs) {
   setVal("pref-budget-consumption", Number(mb.expense_consumption || 0));
   setVal("pref-budget-liability", Number(mb.expense_liability || 0));
   updatePrivacyButtonLabel();
+
+  const portalUrl = (prefs.portal || {}).url || "https://portal.edu.ut.edu.vn";
+  setVal("pref-portal-url", portalUrl);
+  const pfUrl = document.getElementById("portal-fallback-url");
+  if (pfUrl) pfUrl.value = portalUrl;
+  const pfLink = document.getElementById("portal-open-tab-link");
+  if (pfLink) pfLink.href = portalUrl;
 }
 
 function collectPreferencesFromUI() {
@@ -6412,6 +6448,9 @@ function collectPreferencesFromUI() {
         expense_consumption: Math.max(0, Number(val("pref-budget-consumption", 0)) || 0),
         expense_liability: Math.max(0, Number(val("pref-budget-liability", 0)) || 0),
       },
+    },
+    portal: {
+      url: String(val("pref-portal-url", "https://portal.edu.ut.edu.vn")).trim() || "https://portal.edu.ut.edu.vn",
     },
   };
 }
@@ -6648,6 +6687,56 @@ function setupPreferencesHandlers() {
       showBanner(err.message, true);
     }
   });
+
+  document.getElementById("btn-vacuum-db")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang tối ưu...", async () => {
+      try {
+        const res = await api("/api/system/vacuum", { method: "POST" });
+        const fmtSz = (b, allowZero = false) => {
+          const n = Number(b || 0);
+          if (n <= 0 && allowZero) return "0 KB";
+          return n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+        };
+        const msg = `Trước: ${fmtSz(res.db_bytes_before)} → Sau: ${fmtSz(res.db_bytes_after)} (Giảm ${fmtSz(res.saved_bytes, true)} • Toàn vẹn: ${res.integrity_ok ? "OK" : "Lỗi"})`;
+        const msgEl = document.getElementById("vacuum-status-msg");
+        if (msgEl) msgEl.textContent = msg;
+        await loadStorageStats();
+        showBanner(`Đã tối ưu bộ nhớ SQLite (${fmtSz(res.db_bytes_before)} → ${fmtSz(res.db_bytes_after)}).`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
+
+  document.getElementById("btn-save-portal-url")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
+      const urlVal = (document.getElementById("pref-portal-url")?.value || "").trim() || "https://portal.edu.ut.edu.vn";
+      try {
+        const updated = await api("/api/preferences", {
+          method: "PATCH",
+          body: JSON.stringify({ portal: { url: urlVal } }),
+        });
+        state.prefs = updated;
+        populatePreferencesForm(updated);
+        showBanner(`Đã lưu link Portal: ${updated?.portal?.url || urlVal}`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
+}
+
+async function loadStorageStats() {
+  const el = document.getElementById("storage-stats-summary");
+  if (!el) return;
+  try {
+    const s = await api("/api/system/storage");
+    const totalB = Number(s?.total_bytes || 0);
+    const szStr = totalB >= 1024 * 1024 ? `${(totalB / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(totalB / 1024))} KB`;
+    el.textContent = `Dung lượng DB: ${szStr} (${s?.auto_vacuum_mode || "INCREMENTAL"} • ${s?.freelist_count ?? 0} trang trống)`;
+  } catch (_) {
+    el.textContent = "Dung lượng DB: chưa đo được.";
+  }
 }
 
 /* ==================== RULER MARQUEE SELECTION & WORD/EXCEL CLIPBOARD ==================== */
@@ -8143,6 +8232,7 @@ function _activateFocusedOrConfirm() {
   const prioritySelectors = [
     "#delete-confirm-popover:not(.hidden) [data-kbd-confirm='true']",
     "#conflict-confirm-modal:not(.hidden) [data-kbd-confirm='true']",
+    "#portal-approval-banner:not(.hidden) [data-kbd-confirm='true']",
     "#voice-approval-banner:not(.hidden) [data-kbd-confirm='true']",
     "#proactive-corner-card:not(.hidden) [data-kbd-confirm='true']",
     ".overlay:not(.hidden) [data-kbd-confirm='true']",
@@ -8258,6 +8348,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupPhase2Enhancements();
   setupPreferencesHandlers();
   setupFinanceHandlers();
+  setupPortalSyncHandlers();
+  setupOfficeTooltips();
   setupProactiveAssistant();
   setupKeyboardNavigation();
 
@@ -8387,10 +8479,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
     if (e.key === "Escape") {
+      hideOfficeTooltip();
       closeDeletePopover();
       closeContextMenu();
       closeQuickEditModal();
       closeFinanceQuickModal();
+      closePortalFallbackModal();
       closeCommandPalette();
       closeConflictModal();
       closeSettingsModal();
@@ -8404,18 +8498,44 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      const cmdModal = document.getElementById("cmd-palette-modal");
-      if (cmdModal && !cmdModal.classList.contains("hidden")) closeCommandPalette();
-      else openCommandPalette();
-      return;
-    }
+
+    const kLow = e.key.toLowerCase();
     const active = document.activeElement;
     const isTyping =
       active &&
       (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.tagName === "SELECT" || active.isContentEditable);
     const isCmdOpen = !document.getElementById("cmd-palette-modal")?.classList.contains("hidden");
+    const hasNativeTextSel = Boolean(window.getSelection && window.getSelection().toString().trim());
+
+    // Microsoft Office Standard Shortcuts
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      if (kLow === "f") {
+        e.preventDefault();
+        if (isCmdOpen) closeCommandPalette();
+        else openCommandPalette();
+        return;
+      }
+      if (kLow === "1") { e.preventDefault(); switchMainTab("schedule"); return; }
+      if (kLow === "2") { e.preventDefault(); switchMainTab("analytics"); return; }
+      if (kLow === "3") { e.preventDefault(); switchMainTab("ai"); return; }
+      if (kLow === "4") { e.preventDefault(); switchMainTab("finance"); return; }
+      if (kLow === "n") {
+        e.preventDefault();
+        triggerContextNewAction();
+        return;
+      }
+      if (kLow === "s") {
+        e.preventDefault();
+        await triggerContextSaveAction();
+        return;
+      }
+    }
+
+    if (e.key === "F5" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      await triggerContextRefreshAction();
+      return;
+    }
 
     if (!isTyping && !isCmdOpen && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
@@ -8432,29 +8552,104 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     }
     const isAnalyticsActive = Boolean(document.querySelector('[data-tab-panel="analytics"].active'));
-    const hasNativeTextSel = Boolean(window.getSelection && window.getSelection().toString().trim());
 
-    if (!isTyping && isAnalyticsActive && !e.altKey) {
-      const k = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "c" && state.rulerSelection && !hasNativeTextSel) {
-        e.preventDefault();
-        rulerCopySelection();
-        return;
+    if (!isTyping && !e.altKey) {
+      if (isAnalyticsActive) {
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "c" && state.rulerSelection && !hasNativeTextSel) {
+          e.preventDefault();
+          rulerCopySelection();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "x" && state.rulerSelection && !hasNativeTextSel) {
+          e.preventDefault();
+          await rulerCutSelection();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "v" && state.rulerClipboard) {
+          e.preventDefault();
+          await rulerPasteAtSelection();
+          return;
+        }
+        if (!e.ctrlKey && !e.metaKey && (e.key === "Delete" || e.key === "Backspace") && state.rulerSelection?.blockIndices?.length) {
+          e.preventDefault();
+          await rulerDeleteSelection();
+          return;
+        }
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "x" && state.rulerSelection && !hasNativeTextSel) {
-        e.preventDefault();
-        await rulerCutSelection();
-        return;
+
+      // Context Copy/Cut/Paste & Delete on focused cards (Schedule item / Note / Finance Tx)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "c" && !hasNativeTextSel) {
+        const tlEl = active?.closest?.(".tl-item[data-ctx-type='schedule']");
+        if (tlEl) {
+          const item = state.scheduleById[Number(tlEl.dataset.ctxId)];
+          if (item) {
+            e.preventDefault();
+            state.scheduleClipboard = { ...item };
+            showBanner(`Đã sao chép việc "${item.title}" (Ctrl+V để dán).`);
+            return;
+          }
+        }
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === "v" && state.rulerClipboard) {
-        e.preventDefault();
-        await rulerPasteAtSelection();
-        return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "x" && !hasNativeTextSel) {
+        const tlEl = active?.closest?.(".tl-item[data-ctx-type='schedule']");
+        if (tlEl && !isDateLocked(state.selectedDate)) {
+          const id = Number(tlEl.dataset.ctxId);
+          const item = state.scheduleById[id];
+          if (item) {
+            e.preventDefault();
+            state.scheduleClipboard = { ...item };
+            await api(`/api/scheduler/items/${id}`, { method: "DELETE" });
+            pushUndoRecord({ kind: "schedule_deleted", item, label: `Cắt "${item.title}"` });
+            await reloadCurrentScheduleScope();
+            showBanner(`Đã cắt "${item.title}" (Ctrl+V dán • Ctrl+Z hoàn tác).`);
+            return;
+          }
+        }
       }
-      if (!e.ctrlKey && !e.metaKey && (e.key === "Delete" || e.key === "Backspace") && state.rulerSelection?.blockIndices?.length) {
-        e.preventDefault();
-        await rulerDeleteSelection();
-        return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && kLow === "v" && state.scheduleClipboard) {
+        if (!isDateLocked(state.selectedDate)) {
+          e.preventDefault();
+          const clip = state.scheduleClipboard;
+          const targetDate = state.selectedDate || getLocalDateStr();
+          const saved = await api("/api/scheduler/items", {
+            method: "POST",
+            body: JSON.stringify({
+              title: clip.title,
+              target_date: targetDate,
+              start_time: clip.start_time || null,
+              end_time: clip.end_time || null,
+              duration_minutes: clip.duration_minutes || 60,
+              item_type: clip.item_type || "task",
+              priority: Math.max(1, Math.min(4, Number(clip.priority) || 3)),
+              goal_id: clip.goal_id || null,
+              time_category: clip.time_category || "",
+            }),
+          });
+          if (saved?.id) pushUndoRecord({ kind: "schedule_created", id: saved.id, label: clip.title });
+          await reloadCurrentScheduleScope();
+          showBanner(`Đã dán "${clip.title}" vào ngày ${formatDayMonth(targetDate)}.`);
+          return;
+        }
+      }
+      if (!e.ctrlKey && !e.metaKey && e.key === "Delete") {
+        const tlEl = active?.closest?.(".tl-item[data-ctx-type='schedule']");
+        if (tlEl) {
+          e.preventDefault();
+          tlEl.querySelector(".tl-btn-del")?.click();
+          return;
+        }
+        const txEl = active?.closest?.(".fin-tx-row[data-tx-id]");
+        if (txEl) {
+          e.preventDefault();
+          await window.deleteFinanceTransaction(Number(txEl.dataset.txId));
+          return;
+        }
+        const noteEl = active?.closest?.(".quick-note-item[data-note-id]");
+        if (noteEl) {
+          e.preventDefault();
+          noteEl.querySelector("button[onclick*='deleteDailyNote']")?.click();
+          return;
+        }
       }
     }
     if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -8472,21 +8667,21 @@ document.addEventListener("DOMContentLoaded", async () => {
         jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), 1));
         return;
       }
-      if (e.key.toLowerCase() === "t") {
+      if (kLow === "t") {
         e.preventDefault();
         switchMainTab("schedule");
         document.getElementById("qt-title")?.focus();
         return;
       }
     }
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (kLow === "y" || (e.shiftKey && kLow === "z"))) {
       if (isTyping && active.value) return;
       if (!state.redoStack.length) return;
       e.preventDefault();
       await redoLastAction();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && kLow === "z") {
       const isEditingText =
         active &&
         (active.tagName === "TEXTAREA" ||
@@ -8592,19 +8787,52 @@ function syncFinanceQuickModalFields() {
   if (stockWrap) stockWrap.classList.toggle("hidden", !showStockQty);
 }
 
+function syncFinanceInlineQuickFields() {
+  const txType = document.getElementById("fin-qe-tx-type")?.value || "expense_consumption";
+  const needTarget = txType === "transfer" || txType === "expense_asset";
+  const needParty = txType === "borrow" || txType === "lend";
+  document.getElementById("fin-qe-target-wrap")?.classList.toggle("hidden", !needTarget);
+  document.getElementById("fin-qe-party-wrap")?.classList.toggle("hidden", !needParty);
+
+  const tgtSel = document.getElementById("fin-qe-target-account");
+  const accounts = state.financeDashboard?.accounts || [];
+  const chosenTgt = accounts.find((a) => Number(a.id) === Number(tgtSel?.value));
+  const showStockQty = txType === "expense_asset" && chosenTgt?.asset_subtype === "stock_vn";
+  document.getElementById("fin-qe-stock-wrap")?.classList.toggle("hidden", !showStockQty);
+}
+
 function populateFinanceAccountSelects(accounts) {
   const list = Array.isArray(accounts) ? accounts : [];
-  const srcSel = document.getElementById("fq-account");
-  const tgtSel = document.getElementById("fq-target-account");
   const optsHtml = list.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
-  if (srcSel) srcSel.innerHTML = optsHtml;
-  if (tgtSel) {
-    const assetFirst = [...list].sort((a, b) => (a.account_group === "other_asset" ? -1 : 1) - (b.account_group === "other_asset" ? -1 : 1));
-    tgtSel.innerHTML = assetFirst.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
-    if (assetFirst.length > 1 && srcSel && tgtSel.value === srcSel.value) {
-      tgtSel.value = String(assetFirst[1].id);
+  const assetFirst = [...list].sort(
+    (a, b) => (a.account_group === "other_asset" ? -1 : 1) - (b.account_group === "other_asset" ? -1 : 1)
+  );
+  const tgtOptsHtml = assetFirst.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+
+  for (const [srcId, tgtId] of [
+    ["fq-account", "fq-target-account"],
+    ["fin-qe-account", "fin-qe-target-account"],
+  ]) {
+    const srcSel = document.getElementById(srcId);
+    const tgtSel = document.getElementById(tgtId);
+    const prevSrc = srcSel?.value;
+    const prevTgt = tgtSel?.value;
+    if (srcSel) {
+      srcSel.innerHTML = optsHtml;
+      if (prevSrc && list.some((a) => String(a.id) === String(prevSrc))) srcSel.value = prevSrc;
+    }
+    if (tgtSel) {
+      tgtSel.innerHTML = tgtOptsHtml;
+      if (prevTgt && assetFirst.some((a) => String(a.id) === String(prevTgt))) {
+        tgtSel.value = prevTgt;
+      } else if (assetFirst.length > 1 && srcSel && tgtSel.value === srcSel.value) {
+        tgtSel.value = String(assetFirst[1].id);
+      }
     }
   }
+  const qeDate = document.getElementById("fin-qe-date");
+  if (qeDate && !qeDate.value) qeDate.value = getLocalDateStr();
+  syncFinanceInlineQuickFields();
 }
 
 function openFinanceQuickModal() {
@@ -8824,7 +9052,7 @@ function renderFinanceTransactions(transactions) {
       const badgeCls = t.tx_type === "income" || t.tx_type === "expense_asset" ? "fin-badge-fin" : (isNeg ? "fin-badge-neg" : "");
       const route = t.target_account_name ? `${t.account_name || ""} → ${t.target_account_name}` : (t.account_name || "");
       return `
-        <div class="fin-tx-row" tabindex="0">
+        <div class="fin-tx-row" tabindex="0" data-tx-id="${t.id}">
           <div class="fin-tx-main">
             <div><span class="fin-tx-badge ${badgeCls}">${esc(lbl)}</span> <strong>${esc(t.description || lbl)}</strong></div>
             <span class="muted-xs">${esc(formatDayMonth(t.tx_date))} • ${esc(route)}${t.counterparty ? ` • ${esc(t.counterparty)}` : ""}</span>
@@ -8839,6 +9067,149 @@ function renderFinanceTransactions(transactions) {
     .join("");
 }
 
+function renderFinanceBalanceSheet(data) {
+  const box = document.getElementById("fin-balance-sheet");
+  const eqBadge = document.getElementById("fin-equity-badge");
+  if (!box) return;
+  const s = data.summary || {};
+  const p = data.period || {};
+  const bs = data.balance_sheet || {};
+  const assets = Array.isArray(bs.assets) ? bs.assets : [];
+  const gross = Number(bs.gross_assets ?? s.gross_assets ?? ((s.total_assets || 0) + (s.total_receivables || 0)));
+  const liab = Number(bs.total_liabilities ?? s.total_liabilities ?? 0);
+  const nav = Number(bs.nav ?? s.nav ?? 0);
+  const eqPct = Number(bs.equity_ratio_pct ?? s.equity_ratio_pct ?? (gross > 0 ? Math.round((nav / gross) * 1000) / 10 : 100));
+  const debtPct = Number(bs.debt_to_asset_pct ?? s.debt_to_asset_pct ?? 0);
+
+  if (eqBadge) eqBadge.textContent = `Vốn chủ: ${eqPct}%`;
+
+  const assetRowsHtml = (assets.length ? assets : [
+    { key: "bank", label: "Tiền tài khoản", amount: s.bank_total || 0 },
+    { key: "cash", label: "Tiền mặt", amount: s.cash_total || 0 },
+    { key: "stock_vn", label: "Cổ phiếu", amount: s.stock_total || 0, pnl_amount: s.stock_pnl_total || 0, pnl_pct: s.stock_pnl_pct || 0 },
+    { key: "bond", label: "Trái phiếu", amount: s.bond_total || 0 },
+    { key: "savings_other", label: "Tiết kiệm & Tài sản khác", amount: (s.savings_total || 0) + (s.other_misc_total || 0) },
+    { key: "receivables", label: "Khoản cho vay (Phải thu)", amount: s.total_receivables || 0 },
+  ])
+    .map((row) => {
+      let pnlHint = "";
+      if (row.key === "stock_vn" && Number(row.amount || 0) > 0 && Number(row.pnl_amount || 0) !== 0) {
+        const pnl = Number(row.pnl_amount || 0);
+        const cls = pnl >= 0 ? "fin-pnl-pos" : "fin-pnl-neg";
+        const sign = pnl >= 0 ? "+" : "";
+        pnlHint = ` <span class="${cls}">(${state.financeHideAmounts ? "***" : `${sign}${formatMoneyVnd(pnl, false)}`})</span>`;
+      }
+      return `
+        <div class="fin-bs-row">
+          <span class="muted-xs">${esc(row.label)}</span>
+          <strong>${formatMoneyVnd(row.amount || 0)}${pnlHint}</strong>
+        </div>
+      `;
+    })
+    .join("");
+
+  const delta = Number(p.nav_delta || 0);
+  const deltaSign = delta > 0 ? "+" : "";
+  const deltaCls = delta >= 0 ? "fin-pnl-pos" : "fin-pnl-neg";
+  const stockPnl = Number(s.stock_pnl_total || 0);
+  const stockSign = stockPnl > 0 ? "+" : "";
+  const stockCls = stockPnl >= 0 ? "fin-pnl-pos" : "fin-pnl-neg";
+
+  box.innerHTML = `
+    <div class="fin-bs-cols">
+      <div class="fin-bs-side">
+        <div class="fin-bs-side-title">Tổng Tài sản (Assets)</div>
+        ${assetRowsHtml}
+        <div class="fin-bs-total">
+          <span>Tổng Tài sản</span>
+          <span>${formatMoneyVnd(gross)}</span>
+        </div>
+      </div>
+      <div class="fin-bs-side">
+        <div class="fin-bs-side-title">Nợ phải trả &amp; Tài sản ròng</div>
+        <div class="fin-bs-row">
+          <span class="muted-xs">Nợ phải trả (Đi vay)</span>
+          <strong style="color:${liab > 0 ? "#fca5a5" : "#e2e8f0"};">${formatMoneyVnd(liab)}</strong>
+        </div>
+        <div class="fin-bs-row">
+          <span class="muted-xs">Tỷ lệ Nợ / Tài sản</span>
+          <span class="muted-xs">${debtPct}%</span>
+        </div>
+        <div class="fin-bs-row">
+          <span class="muted-xs">Lãi/Lỗ cổ phiếu</span>
+          <span class="${stockCls}">${state.financeHideAmounts ? "***" : `${stockSign}${formatMoneyVnd(stockPnl, false)}`}</span>
+        </div>
+        <div class="fin-bs-nav-hero">
+          <div class="section-row">
+            <span class="muted-xs">TÀI SẢN RÒNG (NAV)</span>
+            <span class="${deltaCls}">Kỳ: ${state.financeHideAmounts ? "***" : `${deltaSign}${formatMoneyVnd(delta, false)}`}</span>
+          </div>
+          <strong>${formatMoneyVnd(nav)}</strong>
+          <div class="fin-bs-ratio-bar" title="Tỷ lệ Vốn chủ sở hữu ${eqPct}% • Nợ ${debtPct}%">
+            <div class="fin-bs-ratio-fill" style="width:${Math.max(0, Math.min(100, eqPct))}%;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderFinanceAssetAllocation(data) {
+  const box = document.getElementById("fin-allocation-chart");
+  const totLbl = document.getElementById("fin-allocation-total-lbl");
+  if (!box) return;
+  const s = data.summary || {};
+  const alloc = Array.isArray(data.asset_allocation) ? data.asset_allocation : [];
+  const gross = Number(s.gross_assets ?? ((s.total_assets || 0) + (s.total_receivables || 0)));
+  if (totLbl) totLbl.textContent = formatMoneyVnd(gross);
+
+  if (!alloc.length || gross <= 0) {
+    box.innerHTML = `<div class="muted-xs" style="padding:18px 0;">Chưa có tài sản dương để tính tỷ trọng. Ghi thu nhập hoặc thêm số dư ví trong Cài đặt.</div>`;
+    return;
+  }
+
+  const C = 2 * Math.PI * 42;
+  let offset = 0;
+  const circles = alloc
+    .map((item) => {
+      const dash = (Math.max(0, Number(item.pct || 0)) / 100) * C;
+      const c = `<circle cx="58" cy="58" r="42" fill="transparent" stroke="${esc(item.color)}" stroke-width="15" stroke-dasharray="${dash.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+      offset += dash;
+      return c;
+    })
+    .join("");
+
+  const barHtml = alloc
+    .map((item) => `<div style="width:${Math.max(1, item.pct)}%;background:${esc(item.color)};" title="${esc(item.label)}: ${item.pct}%"></div>`)
+    .join("");
+
+  const legendHtml = alloc
+    .map(
+      (item) => `
+      <div class="fin-alloc-item">
+        <span class="fin-alloc-item-lbl"><span class="fin-dot" style="background:${esc(item.color)};"></span>${esc(item.label)}</span>
+        <span><strong>${item.pct}%</strong> <span class="muted-xs">(${formatMoneyVnd(item.amount)})</span></span>
+      </div>`
+    )
+    .join("");
+
+  box.innerHTML = `
+    <div class="fin-alloc-layout">
+      <div class="fin-alloc-donut">
+        <svg viewBox="0 0 116 116" width="118" height="118" aria-label="Biểu đồ tỷ trọng tài sản">${circles}</svg>
+        <div class="fin-alloc-center">
+          <strong>${alloc.length} nhóm</strong>
+          <span>Tài sản</span>
+        </div>
+      </div>
+      <div>
+        <div class="fin-bucket-bar-wrap" style="margin-bottom:8px;">${barHtml}</div>
+        <div class="fin-alloc-legend">${legendHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
 function renderFinanceDashboard(data) {
   if (!data) return;
   state.financeDashboard = data;
@@ -8846,34 +9217,40 @@ function renderFinanceDashboard(data) {
     state.financeHideAmounts = data.hide_amounts;
   }
   updatePrivacyButtonLabel();
+  populateFinanceAccountSelects(data.accounts || []);
 
   const rangeEl = document.getElementById("fin-period-range");
   if (rangeEl) rangeEl.textContent = `${formatDayMonth(data.start_date)} – ${formatDayMonth(data.end_date)}`;
 
   const s = data.summary || {};
   const p = data.period || {};
+  renderFinanceBalanceSheet(data);
+  renderFinanceAssetAllocation(data);
+
   const kpiEl = document.getElementById("fin-kpi-grid");
   if (kpiEl) {
+    const netCf = Number(p.net_cashflow ?? ((p.income_total || 0) - (p.real_spend_total || 0)));
+    const netSign = netCf > 0 ? "+" : "";
     kpiEl.innerHTML = `
       <div class="fin-kpi-card">
-        <span class="muted-xs">NAV (Tài sản ròng)</span>
-        <strong>${formatMoneyVnd(s.nav || 0)}</strong>
-        <span class="muted-xs">Tiền &amp; TS + Cho vay - Nợ</span>
+        <span class="muted-xs">Thu nhập kỳ này</span>
+        <strong style="color:#6ee7b7;">${formatMoneyVnd(p.income_total || 0)}</strong>
+        <span class="muted-xs">Dòng tiền vào ví</span>
       </div>
       <div class="fin-kpi-card">
-        <span class="muted-xs">Tổng Tiền &amp; Tài sản</span>
-        <strong>${formatMoneyVnd(s.total_assets || 0)}</strong>
-        <span class="muted-xs">NH ${formatMoneyVnd(s.bank_total || 0)} • TM ${formatMoneyVnd(s.cash_total || 0)}</span>
+        <span class="muted-xs">Chi tiêu thực (Tiêu dùng + Tiêu sản)</span>
+        <strong style="color:#fca5a5;">${formatMoneyVnd(p.real_spend_total || 0)}</strong>
+        <span class="muted-xs">Mua tài sản (giữ NAV): ${formatMoneyVnd(p.buckets?.expense_asset?.amount || 0)}</span>
       </div>
       <div class="fin-kpi-card">
-        <span class="muted-xs">Sổ Nợ (Cho vay / Đi vay)</span>
-        <strong>${formatMoneyVnd((s.total_receivables || 0) - (s.total_liabilities || 0))}</strong>
-        <span class="muted-xs">Thu ${formatMoneyVnd(s.total_receivables || 0)} / Nợ ${formatMoneyVnd(s.total_liabilities || 0)}</span>
+        <span class="muted-xs">Dòng tiền ròng (Net Cash Flow)</span>
+        <strong>${state.financeHideAmounts ? "***" : `${netSign}${formatMoneyVnd(netCf, false)}`}</strong>
+        <span class="muted-xs">Thu nhập − Chi tiêu thực</span>
       </div>
       <div class="fin-kpi-card">
-        <span class="muted-xs">Thu / Chi kỳ này</span>
-        <strong>${formatMoneyVnd(p.income_total || 0)} / ${formatMoneyVnd(p.expense_total || 0)}</strong>
-        <span class="muted-xs">Nội bộ (không tính chi): ${formatMoneyVnd(p.transfer_total || 0)}</span>
+        <span class="muted-xs">Chuyển khoản nội bộ</span>
+        <strong>${formatMoneyVnd(p.transfer_total || 0)}</strong>
+        <span class="muted-xs">Không tính vào chi tiêu</span>
       </div>
     `;
   }
@@ -8961,6 +9338,82 @@ function setupFinanceHandlers() {
       state.financeScope = btn.dataset.finScope || "month";
       document.querySelectorAll("#fin-scope-switch [data-fin-scope]").forEach((b) => b.classList.toggle("active", b === btn));
       loadFinanceDashboard();
+    });
+  });
+
+  document.querySelectorAll("#fin-qe-type-pills .fin-qe-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      const txType = pill.dataset.txType || "expense_consumption";
+      const hiddenInp = document.getElementById("fin-qe-tx-type");
+      if (hiddenInp) hiddenInp.value = txType;
+      document.querySelectorAll("#fin-qe-type-pills .fin-qe-pill").forEach((p) => p.classList.toggle("active", p === pill));
+      syncFinanceInlineQuickFields();
+      document.getElementById("fin-qe-amount")?.focus();
+    });
+  });
+  document.getElementById("fin-qe-target-account")?.addEventListener("change", syncFinanceInlineQuickFields);
+  document.getElementById("fin-qe-amount")?.addEventListener("input", () => {
+    state.finQeIdemKey = "";
+  });
+
+  document.getElementById("fin-inline-quick-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.finTxSubmitting) return;
+    const submitBtn = document.getElementById("btn-fin-qe-submit");
+    const tx_type = document.getElementById("fin-qe-tx-type")?.value || "expense_consumption";
+    const amount = parseVnQuickAmount(document.getElementById("fin-qe-amount")?.value || "");
+    if (!amount || amount <= 0) return showBanner("Nhập số tiền hợp lệ (> 0).", true);
+    const account_id = Number(document.getElementById("fin-qe-account")?.value || 0) || null;
+    const needTarget = tx_type === "transfer" || tx_type === "expense_asset";
+    const target_account_id = needTarget ? (Number(document.getElementById("fin-qe-target-account")?.value || 0) || null) : null;
+    const stock_quantity = Number(document.getElementById("fin-qe-stock-qty")?.value || 0) || 0;
+    const counterparty = (document.getElementById("fin-qe-party")?.value || "").trim();
+    const description = (document.getElementById("fin-qe-desc")?.value || "").trim();
+    const tx_date = document.getElementById("fin-qe-date")?.value || getLocalDateStr();
+    if (!state.finQeIdemKey) {
+      state.finQeIdemKey = `fin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+    const idemKey = state.finQeIdemKey;
+
+    state.finTxSubmitting = true;
+    await withButtonBusy(submitBtn, "Đang lưu...", async () => {
+      try {
+        const res = await api("/api/finance/transactions", {
+          method: "POST",
+          body: JSON.stringify({
+            tx_type,
+            amount,
+            account_id,
+            target_account_id,
+            stock_quantity,
+            counterparty,
+            description,
+            tx_date,
+            source: "inline_quick_bar",
+            idempotency_key: idemKey,
+            prevent_duplicate: true,
+          }),
+        });
+        if (!res?.deduplicated && res?.transaction?.id) {
+          pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: description || FIN_TX_LABELS[tx_type] });
+        }
+        state.finQeIdemKey = "";
+        const amtInp = document.getElementById("fin-qe-amount");
+        const descInp = document.getElementById("fin-qe-desc");
+        const qtyInp = document.getElementById("fin-qe-stock-qty");
+        const partyInp = document.getElementById("fin-qe-party");
+        if (amtInp) amtInp.value = "";
+        if (descInp) descInp.value = "";
+        if (qtyInp) qtyInp.value = "";
+        if (partyInp) partyInp.value = "";
+        await loadFinanceDashboard();
+        notifyFinanceBudgetAlerts(res?.budget_alerts);
+        showBanner(res?.deduplicated ? "Giao dịch vừa được lưu (đã chống trùng lặp)." : "Đã lưu giao dịch tài chính (Ctrl+Z hoàn tác).");
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        state.finTxSubmitting = false;
+      }
     });
   });
 
@@ -9097,4 +9550,395 @@ function setupFinanceHandlers() {
       }
     })
   );
+}
+
+/* ==================== OFFICE SHORTCUT HELPERS & 0.5S HOVER TOOLTIP ==================== */
+function triggerContextNewAction() {
+  const activeTab = document.querySelector(".main-nav-tab.active")?.dataset?.mainTab || "schedule";
+  if (activeTab === "schedule") {
+    const inp = document.getElementById("qt-title");
+    inp?.focus();
+    inp?.select?.();
+  } else if (activeTab === "analytics") {
+    const sel = state.rulerSelection;
+    const sMin = sel ? sel.startMin : 540;
+    const eMin = sel ? sel.endMin : 600;
+    window.__openRulerEditor?.(sMin, eMin, null, true);
+  } else if (activeTab === "ai") {
+    document.getElementById("quick-note-input")?.focus();
+  } else if (activeTab === "finance") {
+    document.getElementById("fin-qe-amount")?.focus();
+  }
+}
+
+async function triggerContextSaveAction() {
+  const openModalSave = [
+    "#quick-edit-modal:not(.hidden) button[type='submit']",
+    "#finance-quick-modal:not(.hidden) button[type='submit']",
+    "#goals-modal:not(.hidden) #btn-save-onboarding",
+    "#settings-modal:not(.hidden) .settings-pane.active .btn-primary",
+  ];
+  for (const sel of openModalSave) {
+    const btn = document.querySelector(sel);
+    if (btn) {
+      btn.click();
+      return;
+    }
+  }
+  const activeTab = document.querySelector(".main-nav-tab.active")?.dataset?.mainTab || "schedule";
+  if (activeTab === "schedule") {
+    const qt = (document.getElementById("qt-title")?.value || "").trim();
+    if (qt) {
+      document.getElementById("quick-task-form")?.requestSubmit?.();
+    } else {
+      await generateAndShowDailySummary();
+    }
+  } else if (activeTab === "analytics") {
+    const ed = document.getElementById("ruler-editor-box");
+    if (ed && !ed.classList.contains("hidden")) {
+      document.getElementById("btn-ruler-save-plan")?.click();
+    } else {
+      await loadTimeAnalytics();
+      showBanner("Đã đồng bộ lại Trục 24h & Hiệu suất.");
+    }
+  } else if (activeTab === "ai") {
+    const noteTxt = (document.getElementById("quick-note-input")?.value || "").trim();
+    const krTxt = (document.getElementById("knowledge-review-input")?.value || "").trim();
+    if (noteTxt) document.getElementById("btn-save-quick-note")?.click();
+    else if (krTxt) document.getElementById("btn-generate-knowledge")?.click();
+  } else if (activeTab === "finance") {
+    const amt = (document.getElementById("fin-qe-amount")?.value || "").trim();
+    if (amt) document.getElementById("fin-inline-quick-form")?.requestSubmit?.();
+    else showBanner("Nhập số tiền vào ô Ghi nhanh để lưu (Ctrl+S).");
+  }
+}
+
+async function triggerContextRefreshAction() {
+  const activeTab = document.querySelector(".main-nav-tab.active")?.dataset?.mainTab || "schedule";
+  if (activeTab === "finance") {
+    try {
+      const res = await api("/api/finance/stocks/refresh", { method: "POST" });
+      await loadFinanceDashboard();
+      showBanner(res.message || "Đã làm mới dữ liệu Tài chính & cổ phiếu.", Boolean(res.offline));
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  } else if (activeTab === "analytics") {
+    await Promise.all([loadTimeAnalytics(), loadAnalyticsHistory()]);
+    showBanner("Đã làm mới dữ liệu Hiệu suất & Trục 24h.");
+  } else if (activeTab === "ai") {
+    await Promise.all([loadRecentCaptures(), loadDailyNotes(), loadKnowledgeReview()]);
+    showBanner("Đã làm mới Ghi chú & Review 5W1H.");
+  } else {
+    await reloadCurrentScheduleScope();
+    showBanner("Đã làm mới Lịch trình.");
+  }
+}
+
+function hideOfficeTooltip() {
+  const tipEl = document.getElementById("office-tooltip");
+  if (!tipEl) return;
+  tipEl.classList.remove("is-visible");
+  tipEl.classList.add("hidden");
+}
+
+function setupOfficeTooltips() {
+  const tipEl = document.getElementById("office-tooltip");
+  if (!tipEl) return;
+  let hoverTimer = null;
+  let activeTarget = null;
+  let lastX = 0;
+  let lastY = 0;
+
+  const resolveTipTarget = (node) => {
+    const el = node?.closest?.("[data-tip], [data-shortcut], [title]");
+    if (!el) return null;
+    if (el.hasAttribute("title") && !el.dataset.tip) {
+      const t = el.getAttribute("title") || "";
+      if (t) {
+        el.dataset.tip = t;
+        el.removeAttribute("title");
+      }
+    }
+    return el.dataset.tip || el.dataset.shortcut ? el : null;
+  };
+
+  const showForTarget = (el) => {
+    if (!el || !document.body.contains(el)) return;
+    const text = el.dataset.tip || "";
+    const sc = el.dataset.shortcut || "";
+    if (!text && !sc) return;
+    tipEl.innerHTML = `${text ? `<span>${esc(text)}</span>` : ""}${sc ? `<kbd class="office-tooltip-kbd">${esc(sc)}</kbd>` : ""}`;
+    tipEl.classList.remove("hidden");
+    const pad = 10;
+    const r = tipEl.getBoundingClientRect();
+    let x = lastX + 12;
+    let y = lastY + 18;
+    if (x + r.width + pad > window.innerWidth) x = Math.max(pad, window.innerWidth - r.width - pad);
+    if (y + r.height + pad > window.innerHeight) y = Math.max(pad, lastY - r.height - 10);
+    tipEl.style.left = `${Math.round(x)}px`;
+    tipEl.style.top = `${Math.round(y)}px`;
+    tipEl.classList.add("is-visible");
+  };
+
+  const clearHover = () => {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    activeTarget = null;
+    hideOfficeTooltip();
+  };
+
+  document.addEventListener("mouseover", (e) => {
+    const tgt = resolveTipTarget(e.target);
+    if (tgt === activeTarget) return;
+    clearHover();
+    if (!tgt) return;
+    activeTarget = tgt;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    hoverTimer = setTimeout(() => showForTarget(activeTarget), 500);
+  });
+
+  document.addEventListener("mousemove", (e) => {
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (activeTarget && !hoverTimer && tipEl.classList.contains("hidden")) {
+      hoverTimer = setTimeout(() => showForTarget(activeTarget), 500);
+    }
+  });
+
+  document.addEventListener("mouseout", (e) => {
+    if (!activeTarget) return;
+    if (!e.relatedTarget || !activeTarget.contains(e.relatedTarget)) {
+      clearHover();
+    }
+  });
+  document.addEventListener("pointerdown", clearHover, true);
+  document.addEventListener("keydown", clearHover, true);
+}
+
+/* ==================== SCHOOL PORTAL SYNC (PYWEBVIEW + 100% DEDUP) ==================== */
+function closePortalFallbackModal() {
+  document.getElementById("portal-fallback-modal")?.classList.add("hidden");
+}
+
+function renderPortalApprovalBanner(scan) {
+  const box = document.getElementById("portal-approval-banner");
+  if (!box) return;
+  if (!scan || (!scan.schedule_items?.length && !scan.announcements?.length && !scan.tuition_items?.length)) {
+    state.pendingPortalScan = null;
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  state.pendingPortalScan = {
+    ...scan,
+    schedule_items: (scan.schedule_items || []).map((x, i) => ({ ...x, _keep: true, _idx: i })),
+    announcements: (scan.announcements || []).map((x, i) => ({ ...x, _keep: true, _idx: i })),
+    tuition_items: (scan.tuition_items || []).map((x, i) => ({ ...x, _keep: true, _idx: i })),
+  };
+  paintPortalApprovalBanner();
+}
+
+function paintPortalApprovalBanner() {
+  const box = document.getElementById("portal-approval-banner");
+  const pend = state.pendingPortalScan;
+  if (!box || !pend) {
+    if (box) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+    }
+    return;
+  }
+  const sched = pend.schedule_items || [];
+  const notices = pend.announcements || [];
+  const tuition = pend.tuition_items || [];
+  const totalNew = sched.length + notices.length + tuition.length;
+  if (!totalNew) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+
+  const schedHtml = sched.length
+    ? `<div class="portal-section-label">Lịch học &amp; Lịch thi (${sched.length})</div>` +
+      sched
+        .map((it, idx) => {
+          const isEl = Boolean(it.is_elearning) || it.item_type === "elearning";
+          const isExam = Boolean(it.is_exam) || it.item_type === "exam";
+          const chip = isExam
+            ? `<span class="portal-chip portal-chip-exam">Deadline • Thi</span>`
+            : isEl
+              ? `<span class="portal-chip portal-chip-el">E-learning (Lộ trình)</span>`
+              : `<span class="portal-chip portal-chip-room">${esc(it.location || "Phòng học")} (Trục 24h)</span>`;
+          const timeStr = isEl ? "Linh hoạt" : `${it.start_time || "--:--"}${it.end_time ? `–${it.end_time}` : ""}`;
+          return `
+            <div class="voice-approval-row">
+              <span class="voice-approval-time">${esc(formatDayMonth(it.target_date))} • ${esc(timeStr)}</span>
+              <span style="flex:1;min-width:0;font-weight:600;">${esc(it.title)}</span>
+              ${chip}
+              <button type="button" class="btn btn-ghost btn-xs" onclick="removePortalDraftItem('schedule_items', ${idx})">Vứt</button>
+            </div>`;
+        })
+        .join("")
+    : "";
+
+  const noticeHtml = notices.length
+    ? `<div class="portal-section-label">Thông báo mới (${notices.length} → Ghi chú)</div>` +
+      notices
+        .map(
+          (n, idx) => `
+          <div class="voice-approval-row">
+            <span class="voice-approval-time">${esc(formatDayMonth(n.date || getLocalDateStr()))}</span>
+            <span style="flex:1;min-width:0;">${esc(n.content || n.title)}</span>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="removePortalDraftItem('announcements', ${idx})">Vứt</button>
+          </div>`
+        )
+        .join("")
+    : "";
+
+  const tuitionHtml = tuition.length
+    ? `<div class="portal-section-label">Học phí (${tuition.length} → Tài chính)</div>` +
+      tuition
+        .map(
+          (t, idx) => `
+          <div class="voice-approval-row">
+            <span class="fin-tx-badge fin-badge-neg">${formatMoneyVnd(t.amount, false)}</span>
+            <span style="flex:1;min-width:0;">${esc(t.description)}</span>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="removePortalDraftItem('tuition_items', ${idx})">Vứt</button>
+          </div>`
+        )
+        .join("")
+    : "";
+
+  const dupInfo = pend.duplicate_count > 0 ? ` • Đã lọc ${pend.duplicate_count} trùng 100%` : "";
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="voice-date-bar">
+      <span class="voice-date-pill"><strong>Đồng bộ Portal trường</strong> • ${totalNew} mục mới${dupInfo}</span>
+      <span class="muted-xs">${esc(pend.page_title || pend.page_url || "")}</span>
+    </div>
+    <div class="voice-approval-list">${schedHtml}${noticeHtml}${tuitionHtml}</div>
+    <div class="voice-approval-footer">
+      <div class="voice-approval-prompt">Duyệt lưu các mục mới từ Portal vào Thư ký?</div>
+      <div class="row-actions" style="margin:0;">
+        <button type="button" class="btn btn-success btn-sm" data-kbd-confirm="true" onclick="approvePortalScan()">Ôkê (${totalNew})</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="dismissPortalScan()">Vứt</button>
+      </div>
+    </div>
+  `;
+}
+
+window.removePortalDraftItem = (bucket, idx) => {
+  const pend = state.pendingPortalScan;
+  if (!pend || !Array.isArray(pend[bucket])) return;
+  pend[bucket].splice(idx, 1);
+  if (!(pend.schedule_items?.length || pend.announcements?.length || pend.tuition_items?.length)) {
+    window.dismissPortalScan();
+  } else {
+    paintPortalApprovalBanner();
+  }
+};
+
+window.approvePortalScan = async () => {
+  const pend = state.pendingPortalScan;
+  if (!pend) return;
+  try {
+    const res = await api("/api/portal/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        schedule_items: pend.schedule_items || [],
+        announcements: pend.announcements || [],
+        tuition_items: pend.tuition_items || [],
+      }),
+    });
+    renderPortalApprovalBanner(null);
+    await Promise.all([reloadCurrentScheduleScope(), loadDailyNotes(), loadFinanceDashboard()]);
+    showBanner(
+      `Đã lưu từ Portal: ${res.saved_schedule_count || 0} lịch, ${res.saved_notes_count || 0} thông báo, ${res.saved_tuition_count || 0} học phí.`
+    );
+  } catch (err) {
+    showBanner(err.message, true);
+  }
+};
+
+window.dismissPortalScan = async () => {
+  renderPortalApprovalBanner(null);
+  await api("/api/portal/dismiss", { method: "POST" }).catch(() => {});
+};
+
+window.onPortalScanReady = (scan) => {
+  if (!scan || typeof scan !== "object") return;
+  const seq = Number(scan.scan_seq || 0);
+  if (seq && seq <= (state.lastPortalScanSeq || 0)) return;
+  if (seq) state.lastPortalScanSeq = seq;
+  renderPortalApprovalBanner(scan);
+  if (scan.message) showBanner(scan.message);
+};
+
+async function pollPendingPortalScan() {
+  try {
+    const res = await api("/api/portal/pending");
+    if (res?.scan_seq && res.scan_seq > (state.lastPortalScanSeq || 0) && res.pending) {
+      window.onPortalScanReady(res.pending);
+    }
+  } catch (_) {}
+}
+
+function setupPortalSyncHandlers() {
+  document.getElementById("btn-portal-sync")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang mở...", async () => {
+      try {
+        const res = await api("/api/portal/open", { method: "POST", body: JSON.stringify({}) });
+        if (res.opened_native) {
+          showBanner("Đã mở cửa sổ Portal. Hãy đăng nhập tay qua CAPTCHA rồi bấm 'Quét về Thư ký' trên thanh đỉnh cửa sổ đó.");
+        } else {
+          const urlEl = document.getElementById("portal-fallback-url");
+          const lnk = document.getElementById("portal-open-tab-link");
+          if (urlEl) urlEl.value = res.portal_url || "https://portal.edu.ut.edu.vn";
+          if (lnk) lnk.href = res.portal_url || "https://portal.edu.ut.edu.vn";
+          document.getElementById("portal-fallback-modal")?.classList.remove("hidden");
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
+
+  document.getElementById("close-portal-fallback-modal")?.addEventListener("click", closePortalFallbackModal);
+  document.getElementById("portal-fallback-modal")?.addEventListener("click", (e) => {
+    if (e.target?.id === "portal-fallback-modal") closePortalFallbackModal();
+  });
+
+  document.getElementById("btn-portal-fallback-scan")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang quét...", async () => {
+      const raw = (document.getElementById("portal-fallback-html")?.value || "").trim();
+      if (!raw) return showBanner("Dán HTML hoặc nội dung trang Portal trước khi quét.", true);
+      const isHtml = /<[a-z][\s\S]*>/i.test(raw);
+      const urlVal = document.getElementById("portal-fallback-url")?.value || "https://portal.edu.ut.edu.vn";
+      try {
+        const res = await api("/api/portal/scan-dom", {
+          method: "POST",
+          body: JSON.stringify({
+            page_url: urlVal,
+            page_title: "Portal trường (Quét thủ công)",
+            html: isHtml ? raw : "",
+            text: isHtml ? "" : raw,
+          }),
+        });
+        closePortalFallbackModal();
+        if (res?.new_count > 0) {
+          window.onPortalScanReady(res);
+        } else {
+          showBanner(res?.message || "Không có mục mới hoặc toàn bộ đã trùng 100%.");
+        }
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
+
+  window.addEventListener("focus", pollPendingPortalScan);
 }

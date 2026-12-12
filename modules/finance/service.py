@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
@@ -64,6 +65,7 @@ class FinanceService:
     def __init__(self, ctx: AppContext) -> None:
         self.ctx = ctx
         self.prefs = PreferencesManager(ctx.db)
+        self._idempotency_cache: dict[str, tuple[float, int]] = {}
         self.ensure_default_accounts()
 
     def ensure_default_accounts(self) -> None:
@@ -128,29 +130,132 @@ class FinanceService:
         ).fetchall()
         accounts = [self.compute_account_valuation(dict(r)) for r in acc_rows]
 
-        bank_total = sum(a["market_value"] for a in accounts if a["account_group"] == "bank")
-        cash_total = sum(a["market_value"] for a in accounts if a["account_group"] == "cash")
-        other_total = sum(a["market_value"] for a in accounts if a["account_group"] == "other_asset")
+        bank_total = round(sum(a["market_value"] for a in accounts if a["account_group"] == "bank"), 2)
+        cash_total = round(sum(a["market_value"] for a in accounts if a["account_group"] == "cash"), 2)
+        other_accs = [a for a in accounts if a["account_group"] == "other_asset"]
+        stock_accs = [a for a in other_accs if a.get("asset_subtype") == "stock_vn"]
+        stock_total = round(sum(a["market_value"] for a in stock_accs), 2)
+        stock_cost_total = round(sum(a["cost_basis"] for a in stock_accs), 2)
+        stock_pnl_total = round(sum(a["pnl_amount"] for a in stock_accs), 2)
+        stock_pnl_pct = round((stock_pnl_total / stock_cost_total) * 100.0, 2) if stock_cost_total > 0 else 0.0
+        bond_total = round(sum(a["market_value"] for a in other_accs if a.get("asset_subtype") == "bond"), 2)
+        savings_total = round(sum(a["market_value"] for a in other_accs if a.get("asset_subtype") == "savings"), 2)
+        other_misc_total = round(
+            sum(a["market_value"] for a in other_accs if a.get("asset_subtype") not in ("stock_vn", "bond", "savings")),
+            2,
+        )
+        other_total = round(sum(a["market_value"] for a in other_accs), 2)
         total_assets = round(bank_total + cash_total + other_total, 2)
 
         rec_row = conn.execute(
-            "SELECT COALESCE(SUM(remaining), 0) AS s FROM finance_debts WHERE debt_type = 'lend' AND status = 'open'"
+            "SELECT COALESCE(SUM(remaining), 0) AS s, COUNT(*) AS cnt FROM finance_debts WHERE debt_type = 'lend' AND status = 'open'"
         ).fetchone()
         liab_row = conn.execute(
-            "SELECT COALESCE(SUM(remaining), 0) AS s FROM finance_debts WHERE debt_type = 'borrow' AND status = 'open'"
+            "SELECT COALESCE(SUM(remaining), 0) AS s, COUNT(*) AS cnt FROM finance_debts WHERE debt_type = 'borrow' AND status = 'open'"
         ).fetchone()
         total_receivables = round(float(rec_row["s"] or 0.0), 2)
         total_liabilities = round(float(liab_row["s"] or 0.0), 2)
-        nav = round(total_assets + total_receivables - total_liabilities, 2)
+        open_lend_count = int(rec_row["cnt"] or 0)
+        open_borrow_count = int(liab_row["cnt"] or 0)
+        gross_assets = round(total_assets + total_receivables, 2)
+        nav = round(gross_assets - total_liabilities, 2)
+        debt_to_asset_pct = round((total_liabilities / gross_assets) * 100.0, 1) if gross_assets > 0 else 0.0
+        equity_ratio_pct = round((nav / gross_assets) * 100.0, 1) if gross_assets > 0 else 0.0
 
         return {
             "nav": nav,
             "total_assets": total_assets,
-            "bank_total": round(bank_total, 2),
-            "cash_total": round(cash_total, 2),
-            "other_asset_total": round(other_total, 2),
+            "gross_assets": gross_assets,
+            "bank_total": bank_total,
+            "cash_total": cash_total,
+            "other_asset_total": other_total,
+            "stock_total": stock_total,
+            "stock_cost_total": stock_cost_total,
+            "stock_pnl_total": stock_pnl_total,
+            "stock_pnl_pct": stock_pnl_pct,
+            "bond_total": bond_total,
+            "savings_total": savings_total,
+            "other_misc_total": other_misc_total,
             "total_receivables": total_receivables,
             "total_liabilities": total_liabilities,
+            "open_lend_count": open_lend_count,
+            "open_borrow_count": open_borrow_count,
+            "debt_to_asset_pct": debt_to_asset_pct,
+            "equity_ratio_pct": equity_ratio_pct,
+        }
+
+    @staticmethod
+    def build_asset_allocation(summary: dict[str, Any]) -> list[dict[str, Any]]:
+        """Build percentage + value breakdown across all positive asset groups."""
+        gross = float(summary.get("gross_assets") or 0.0)
+        if gross <= 0:
+            return []
+        specs = [
+            ("bank", "Tiền tài khoản", float(summary.get("bank_total") or 0.0), "#38bdf8"),
+            ("cash", "Tiền mặt", float(summary.get("cash_total") or 0.0), "#34d399"),
+            ("stock_vn", "Cổ phiếu", float(summary.get("stock_total") or 0.0), "#a78bfa"),
+            ("bond", "Trái phiếu", float(summary.get("bond_total") or 0.0), "#fbbf24"),
+            ("savings", "Tiết kiệm", float(summary.get("savings_total") or 0.0), "#2dd4bf"),
+            ("other", "Tài sản khác", float(summary.get("other_misc_total") or 0.0), "#94a3b8"),
+            ("receivables", "Khoản cho vay", float(summary.get("total_receivables") or 0.0), "#fb7185"),
+        ]
+        items: list[dict[str, Any]] = []
+        for key, label, amt, color in specs:
+            if amt > 0:
+                items.append(
+                    {
+                        "key": key,
+                        "label": label,
+                        "amount": round(amt, 2),
+                        "pct": round((amt / gross) * 100.0, 1),
+                        "color": color,
+                    }
+                )
+        items.sort(key=lambda x: -x["amount"])
+        return items
+
+    @staticmethod
+    def build_balance_sheet(summary: dict[str, Any]) -> dict[str, Any]:
+        """Build 2-sided Balance Sheet structure (Total Assets vs Liabilities + Net Worth)."""
+        assets_rows = [
+            {"key": "bank", "label": "Tiền tài khoản", "amount": float(summary.get("bank_total") or 0.0)},
+            {"key": "cash", "label": "Tiền mặt", "amount": float(summary.get("cash_total") or 0.0)},
+            {
+                "key": "stock_vn",
+                "label": "Cổ phiếu",
+                "amount": float(summary.get("stock_total") or 0.0),
+                "pnl_amount": float(summary.get("stock_pnl_total") or 0.0),
+                "pnl_pct": float(summary.get("stock_pnl_pct") or 0.0),
+            },
+            {"key": "bond", "label": "Trái phiếu", "amount": float(summary.get("bond_total") or 0.0)},
+            {
+                "key": "savings_other",
+                "label": "Tiết kiệm & Tài sản khác",
+                "amount": round(float(summary.get("savings_total") or 0.0) + float(summary.get("other_misc_total") or 0.0), 2),
+            },
+            {
+                "key": "receivables",
+                "label": "Khoản cho vay (Phải thu)",
+                "amount": float(summary.get("total_receivables") or 0.0),
+                "count": int(summary.get("open_lend_count") or 0),
+            },
+        ]
+        liabilities_rows = [
+            {
+                "key": "borrow",
+                "label": "Nợ phải trả (Đi vay)",
+                "amount": float(summary.get("total_liabilities") or 0.0),
+                "count": int(summary.get("open_borrow_count") or 0),
+            }
+        ]
+        return {
+            "assets": assets_rows,
+            "gross_assets": float(summary.get("gross_assets") or 0.0),
+            "liabilities": liabilities_rows,
+            "total_liabilities": float(summary.get("total_liabilities") or 0.0),
+            "nav": float(summary.get("nav") or 0.0),
+            "equity_ratio_pct": float(summary.get("equity_ratio_pct") or 0.0),
+            "debt_to_asset_pct": float(summary.get("debt_to_asset_pct") or 0.0),
         }
 
     def _record_nav_snapshot(self, conn: Any, snapshot_date: str) -> dict[str, Any]:
@@ -339,6 +444,8 @@ class FinanceService:
         description: str = "",
         tx_date: str | None = None,
         source: str = "manual",
+        idempotency_key: str = "",
+        prevent_duplicate: bool = False,
     ) -> dict[str, Any]:
         if tx_type not in TX_TYPES:
             raise ValueError(f"Loại giao dịch không hợp lệ: {tx_type}")
@@ -348,9 +455,28 @@ class FinanceService:
         resolved_date = _parse_iso_date(tx_date).isoformat()
         clean_desc = str(description or "").strip()[:300]
         clean_party = str(counterparty or "").strip()[:120]
+        clean_idem = str(idempotency_key or "").strip()[:64]
         now = utc_now_iso()
+        now_mono = time.monotonic()
+
+        # Prune stale idempotency keys (> 120s)
+        for k_old, (ts_old, _) in list(self._idempotency_cache.items()):
+            if now_mono - ts_old > 120.0:
+                self._idempotency_cache.pop(k_old, None)
 
         with self.ctx.db.session() as conn:
+            if clean_idem and clean_idem in self._idempotency_cache:
+                _, prev_tx_id = self._idempotency_cache[clean_idem]
+                existing_tx = conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (prev_tx_id,)).fetchone()
+                if existing_tx:
+                    return {
+                        "transaction": dict(existing_tx),
+                        "nav_summary": self.compute_nav_summary(conn),
+                        "budgets": self.get_budget_status(resolved_date[:7]),
+                        "budget_alerts": [],
+                        "deduplicated": True,
+                    }
+
             if account_id is None:
                 default_row = conn.execute(
                     "SELECT id FROM finance_accounts WHERE is_active = 1 ORDER BY id ASC LIMIT 1"
@@ -358,6 +484,34 @@ class FinanceService:
                 if not default_row:
                     raise ValueError("Chưa có ví / tài sản nào.")
                 account_id = int(default_row["id"])
+
+            if prevent_duplicate:
+                eff_desc = clean_desc or TX_LABELS.get(tx_type, tx_type)
+                recent_rows = conn.execute(
+                    """
+                    SELECT * FROM finance_transactions
+                    WHERE tx_date = ? AND tx_type = ? AND ABS(amount - ?) < 0.01
+                      AND COALESCE(account_id, 0) = COALESCE(?, 0)
+                      AND COALESCE(target_account_id, 0) = COALESCE(?, 0)
+                      AND LOWER(description) = LOWER(?)
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (resolved_date, tx_type, amt, account_id, target_account_id, eff_desc),
+                ).fetchall()
+                if recent_rows:
+                    cand = dict(recent_rows[0])
+                    try:
+                        age_s = abs((datetime.fromisoformat(now) - datetime.fromisoformat(str(cand["created_at"]))).total_seconds())
+                    except Exception:
+                        age_s = 999.0
+                    if age_s <= 5.0:
+                        return {
+                            "transaction": cand,
+                            "nav_summary": self.compute_nav_summary(conn),
+                            "budgets": self.get_budget_status(resolved_date[:7]),
+                            "budget_alerts": [],
+                            "deduplicated": True,
+                        }
 
             src_row = conn.execute(
                 "SELECT * FROM finance_accounts WHERE id = ? AND is_active = 1",
@@ -531,6 +685,8 @@ class FinanceService:
                 ),
             )
             tx_id = int(cur_tx.lastrowid)
+            if clean_idem:
+                self._idempotency_cache[clean_idem] = (now_mono, tx_id)
             nav_summary = self._record_nav_snapshot(conn, resolved_date)
             tx_row = conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (tx_id,)).fetchone()
 
@@ -844,6 +1000,8 @@ class FinanceService:
             "end_date": end_iso,
             "hide_amounts": hide_amounts,
             "summary": summary,
+            "balance_sheet": self.build_balance_sheet(summary),
+            "asset_allocation": self.build_asset_allocation(summary),
             "period": {
                 "income_total": income_total,
                 "transfer_total": transfer_total,

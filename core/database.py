@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SCHEMA_SQL = """
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 
@@ -72,6 +73,8 @@ CREATE TABLE IF NOT EXISTS schedule_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_schedule_date_status ON schedule_items(target_date, status);
+CREATE INDEX IF NOT EXISTS idx_schedule_date_start ON schedule_items(target_date, start_time);
+CREATE INDEX IF NOT EXISTS idx_schedule_goal ON schedule_items(goal_id);
 
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +87,8 @@ CREATE TABLE IF NOT EXISTS notes (
     created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS captures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     input_type TEXT NOT NULL,
@@ -95,6 +100,8 @@ CREATE TABLE IF NOT EXISTS captures (
     status TEXT NOT NULL DEFAULT 'pending_review',
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_captures_created ON captures(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS notification_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,6 +205,7 @@ CREATE TABLE IF NOT EXISTS daily_routine_overrides (
 );
 
 CREATE INDEX IF NOT EXISTS idx_routine_overrides_date ON daily_routine_overrides(override_date);
+CREATE INDEX IF NOT EXISTS idx_routine_overrides_date_key ON daily_routine_overrides(override_date, routine_key);
 
 CREATE TABLE IF NOT EXISTS user_preferences (
     pref_key TEXT PRIMARY KEY,
@@ -230,6 +238,7 @@ CREATE TABLE IF NOT EXISTS actual_time_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_actual_time_logs_date ON actual_time_logs(log_date, start_min);
+CREATE INDEX IF NOT EXISTS idx_actual_time_logs_date_cat ON actual_time_logs(log_date, category, start_min);
 
 CREATE TABLE IF NOT EXISTS discipline_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -311,6 +320,8 @@ CREATE TABLE IF NOT EXISTS finance_debts (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_finance_debts_type_status ON finance_debts(debt_type, status);
+
 CREATE TABLE IF NOT EXISTS finance_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tx_date TEXT NOT NULL,
@@ -329,6 +340,7 @@ CREATE TABLE IF NOT EXISTS finance_transactions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_finance_tx_date ON finance_transactions(tx_date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_finance_tx_type_date ON finance_transactions(tx_type, tx_date);
 
 CREATE TABLE IF NOT EXISTS finance_nav_snapshots (
     snapshot_date TEXT PRIMARY KEY,
@@ -376,6 +388,8 @@ class DatabaseManager:
     def init_db(self) -> None:
         """Create database tables and apply non-destructive schema migrations."""
         with self.session() as conn:
+            if int(conn.execute("PRAGMA page_count;").fetchone()[0]) == 0:
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL;")
             conn.executescript(SCHEMA_SQL)
             # Safe additive migration for existing DBs
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(qa_items)").fetchall()}
@@ -426,3 +440,95 @@ class DatabaseManager:
     def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         """Convert SQLite rows into plain dictionaries."""
         return [dict(r) for r in rows]
+
+    def _measure_db_disk_bytes(self) -> dict[str, int]:
+        """Measure actual disk bytes of the SQLite file and its WAL/SHM sidecars."""
+        db_b = self.db_path.stat().st_size if self.db_path.exists() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_b = wal_path.stat().st_size if wal_path.exists() else 0
+        shm_b = shm_path.stat().st_size if shm_path.exists() else 0
+        return {
+            "db_bytes": int(db_b),
+            "wal_bytes": int(wal_b),
+            "shm_bytes": int(shm_b),
+            "total_bytes": int(db_b + wal_b + shm_b),
+        }
+
+    def get_storage_stats(self) -> dict[str, Any]:
+        """Return SQLite storage size, auto_vacuum mode, page count, and freelist stats."""
+        disk = self._measure_db_disk_bytes()
+        with self.session() as conn:
+            av = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+            pc = int(conn.execute("PRAGMA page_count;").fetchone()[0])
+            fc = int(conn.execute("PRAGMA freelist_count;").fetchone()[0])
+        mode_map = {0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
+        return {
+            **disk,
+            "auto_vacuum_mode": mode_map.get(av, str(av)),
+            "page_count": pc,
+            "freelist_count": fc,
+        }
+
+    def optimize_storage(
+        self,
+        captures_dir: Path | None = None,
+        log_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Safely reclaim unused SQLite space (VACUUM + INCREMENTAL) and trim runtime logs/temp files without deleting any user data."""
+        before_disk = self._measure_db_disk_bytes()
+        db_bytes_before = before_disk["total_bytes"]
+
+        conn = sqlite3.connect(str(self.db_path), timeout=20.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL;")
+            conn.execute("PRAGMA optimize;")
+            conn.execute("VACUUM;")
+            conn.execute("PRAGMA incremental_vacuum;")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            qc_row = conn.execute("PRAGMA quick_check;").fetchone()
+            integrity_ok = bool(qc_row and str(qc_row[0]).lower() == "ok")
+            av = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        finally:
+            conn.close()
+
+        temp_files_removed = 0
+        if captures_dir is not None and Path(captures_dir).exists():
+            for fp in Path(captures_dir).iterdir():
+                if fp.is_file():
+                    try:
+                        fp.unlink()
+                        temp_files_removed += 1
+                    except OSError:
+                        pass
+
+        log_trimmed_bytes = 0
+        if log_path is not None and Path(log_path).exists() and Path(log_path).is_file():
+            try:
+                raw_log = Path(log_path).read_bytes()
+                if len(raw_log) > 64 * 1024:
+                    tail = raw_log[-(32 * 1024) :]
+                    # Align to first newline to avoid cutting mid-UTF8 line
+                    nl = tail.find(b"\n")
+                    if nl != -1 and nl + 1 < len(tail):
+                        tail = tail[nl + 1 :]
+                    log_trimmed_bytes = max(0, len(raw_log) - len(tail))
+                    Path(log_path).write_bytes(tail)
+            except OSError:
+                pass
+
+        after_disk = self._measure_db_disk_bytes()
+        db_bytes_after = after_disk["total_bytes"]
+        mode_map = {0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
+        return {
+            "ok": integrity_ok,
+            "db_bytes_before": db_bytes_before,
+            "db_bytes_after": db_bytes_after,
+            "saved_bytes": max(0, db_bytes_before - db_bytes_after),
+            "log_trimmed_bytes": log_trimmed_bytes,
+            "temp_files_removed": temp_files_removed,
+            "auto_vacuum_mode": mode_map.get(av, str(av)),
+            "integrity_ok": integrity_ok,
+            "details": after_disk,
+        }
