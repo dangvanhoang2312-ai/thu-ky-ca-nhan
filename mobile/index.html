@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Thư ký" />
+  <title>Thư ký của Hoàng</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="m-toast" class="m-toast hidden" role="status" aria-live="polite"></div>
+
+  <div class="mobile-shell">
+    <!-- Top Header with Andromeda Logo -->
+    <header class="m-topbar">
+      <div class="m-brand">
+        <img src="./icons/icon-192.png" class="m-logo" alt="Thiên hà Andromeda" />
+        <span id="m-app-title" class="m-title">Thư ký của Hoàng</span>
+      </div>
+      <div class="m-top-actions">
+        <button type="button" id="btn-m-undo" class="m-btn m-icon-btn" title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác">↶</button>
+        <button type="button" id="btn-m-sync" class="m-btn m-btn-xs" title="Đồng bộ JSON Laptop ↔ Điện thoại">⇄ JSON</button>
+        <button type="button" id="btn-m-settings" class="m-btn m-icon-btn" title="Cài đặt & Gemini Key" aria-label="Cài đặt">⚙️</button>
+      </div>
+    </header>
+
+    <!-- Unified Smart Command Bar (Schedule + Expense + Gemini AI) -->
+    <form id="m-smart-form" class="m-ai-bar">
+      <input
+        type="text"
+        id="m-smart-input"
+        placeholder="Nhập lịch, chi tiêu (vd: ăn trưa 45k) hoặc hỏi AI..."
+        autocomplete="off"
+      />
+      <button type="submit" class="m-btn m-btn-primary">Gửi</button>
+    </form>
+
+    <!-- Main 4-Tab Portrait Workspace -->
+    <main class="m-main">
+      <!-- TAB 1: LỊCH TRÌNH -->
+      <section id="tab-schedule" class="m-stack">
+        <div class="m-card m-date-nav">
+          <button type="button" id="btn-prev-day" class="m-btn m-btn-xs">‹ Hôm trước</button>
+          <span id="m-date-display" class="m-date-label">Hôm nay</span>
+          <button type="button" id="btn-next-day" class="m-btn m-btn-xs">Hôm sau ›</button>
+        </div>
+
+        <div class="m-card" id="m-next-action-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">⚡ Việc cần làm ngay</h3>
+            <button type="button" id="btn-today-jump" class="m-btn m-btn-xs">Về hôm nay</button>
+          </div>
+          <div id="m-next-action-body" class="m-muted">Chưa có việc sắp tới trong ngày.</div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">🎯 Mục tiêu trong tuần</h3>
+            <button type="button" id="btn-toggle-goal-form" class="m-btn m-btn-xs">+ Mục tiêu</button>
+          </div>
+          <form id="m-goal-form" class="m-stack hidden" style="margin-bottom:8px;">
+            <input type="text" id="m-goal-title" placeholder="Tên mục tiêu tuần..." required />
+            <button type="submit" class="m-btn m-btn-primary m-btn-xs">Lưu mục tiêu</button>
+          </form>
+          <div id="m-goals-list" class="m-list"></div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">📅 Lịch trình trong ngày</h3>
+          </div>
+          <form id="m-task-form" class="m-stack" style="margin-bottom:10px;">
+            <input type="text" id="m-task-title" placeholder="Tên công việc / môn học / lịch thi..." required />
+            <div class="m-form-row">
+              <input type="time" id="m-task-start" title="Giờ bắt đầu (bỏ trống nếu E-learning)" />
+              <input type="time" id="m-task-end" title="Giờ kết thúc" />
+            </div>
+            <div class="m-form-row">
+              <select id="m-task-type">
+                <option value="task">Công việc thường</option>
+                <option value="fixed_class">Hàng ngày / Phòng số</option>
+                <option value="elearning">E-learning (Lộ trình)</option>
+                <option value="deadline">Deadline</option>
+              </select>
+              <select id="m-task-goal">
+                <option value="">-- Gắn mục tiêu --</option>
+              </select>
+            </div>
+            <button type="submit" class="m-btn m-btn-primary">+ Thêm vào lịch</button>
+          </form>
+          <div id="m-schedule-list" class="m-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: HIỆU SUẤT -->
+      <section id="tab-performance" class="m-stack hidden">
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">📈 Hiệu suất Thực làm (Actual)</h3>
+          </div>
+          <div class="m-seg" id="m-perf-scope">
+            <button type="button" data-scope="day" class="is-active">Ngày</button>
+            <button type="button" data-scope="week">Tuần</button>
+            <button type="button" data-scope="month">Tháng</button>
+          </div>
+          <div class="m-kpi-grid" style="margin-top:10px;">
+            <div class="m-kpi-box">
+              <div class="m-muted">Hiệu suất</div>
+              <div id="m-perf-pct" class="m-kpi-val" style="color:var(--accent);">0%</div>
+            </div>
+            <div class="m-kpi-box">
+              <div class="m-muted">Giờ thực làm</div>
+              <div id="m-perf-hours" class="m-kpi-val" style="color:var(--emerald);">0h</div>
+            </div>
+            <div class="m-kpi-box">
+              <div class="m-muted">Việc đã xong</div>
+              <div id="m-perf-done" class="m-kpi-val">0</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">🕒 Phân bổ 24h &amp; Ghi nhận nhanh</h3>
+            <span class="m-muted">Tổng = 24.0h</span>
+          </div>
+          <div id="m-bar-24h" class="m-bar-24h"></div>
+          <div id="m-24h-legend" class="m-chips" style="justify-content:space-between;"></div>
+          <div class="m-form-row" style="grid-template-columns:repeat(3,1fr);margin-top:9px;">
+            <button type="button" class="m-btn m-btn-xs" data-actual-cat="sleep">+30p Ngủ</button>
+            <button type="button" class="m-btn m-btn-xs m-btn-success" data-actual-cat="work">+30p Học/Làm</button>
+            <button type="button" class="m-btn m-btn-xs" data-actual-cat="free">+30p Rảnh</button>
+          </div>
+        </div>
+
+        <div class="m-card">
+          <h3 class="m-card-title" style="margin-bottom:8px;">🗺️ Trục 00:00 – 24:00 &amp; Sơ đồ lộ trình</h3>
+          <div id="m-roadmap-list" class="m-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: GHI CHÚ -->
+      <section id="tab-notes" class="m-stack hidden">
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">📝 Ghi chú theo ngày</h3>
+          </div>
+          <input type="search" id="m-note-search" placeholder="Tìm nhanh ghi chú (không dấu)..." style="margin-bottom:8px;" />
+          <form id="m-note-form" class="m-stack" style="margin-bottom:10px;">
+            <textarea id="m-note-content" rows="2" placeholder="Ghi nhanh ý tưởng, thông báo trường..." required></textarea>
+            <button type="submit" class="m-btn m-btn-primary">Lưu ghi chú</button>
+          </form>
+          <div id="m-notes-list" class="m-list"></div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">🧠 Review kiến thức 5W1H</h3>
+            <span class="m-muted">Gemini chắt lọc 3 ý</span>
+          </div>
+          <form id="m-kr-form" class="m-stack" style="margin-bottom:10px;">
+            <textarea id="m-kr-input" rows="3" placeholder="Hôm nay học được gì? Nhập để chắt lọc Cốt lõi / Ứng dụng / Xem lại..." required></textarea>
+            <button type="submit" class="m-btn m-btn-primary">Chắt lọc &amp; Lưu 5W1H</button>
+          </form>
+          <div id="m-kr-list" class="m-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: TÀI CHÍNH -->
+      <section id="tab-finance" class="m-stack hidden">
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">💎 Bảng Cân đối Tài sản &amp; NAV</h3>
+            <button type="button" id="btn-m-hide-money" class="m-btn m-btn-xs">👁️ Ẩn/Hiện</button>
+          </div>
+          <div class="m-kpi-grid">
+            <div class="m-kpi-box">
+              <div class="m-muted">Tổng Tài sản</div>
+              <div id="m-fin-assets" class="m-kpi-val" style="color:var(--emerald);">0đ</div>
+            </div>
+            <div class="m-kpi-box">
+              <div class="m-muted">Nợ đi vay</div>
+              <div id="m-fin-liab" class="m-kpi-val" style="color:#fca5a5;">0đ</div>
+            </div>
+            <div class="m-kpi-box">
+              <div class="m-muted">NAV ròng</div>
+              <div id="m-fin-nav" class="m-kpi-val" style="color:var(--accent);">0đ</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="m-card">
+          <h3 class="m-card-title" style="margin-bottom:8px;">⚡ Ghi nhanh Giao dịch (3 Giỏ chi / Thu)</h3>
+          <form id="m-fin-form" class="m-stack">
+            <div class="m-form-row">
+              <select id="m-fin-type">
+                <option value="expense_consumption">Chi tiêu dùng</option>
+                <option value="expense_liability">Chi tiêu sản</option>
+                <option value="expense_asset">Chi mua tài sản</option>
+                <option value="income">Thu nhập</option>
+                <option value="borrow">Đi vay</option>
+                <option value="lend">Cho vay</option>
+              </select>
+              <input type="number" id="m-fin-amount" min="1" step="any" placeholder="Số tiền (VNĐ)" required />
+            </div>
+            <div class="m-form-row">
+              <select id="m-fin-account"></select>
+              <input type="text" id="m-fin-desc" placeholder="Mô tả (VD: Ăn trưa, Gửi xe...)" />
+            </div>
+            <button type="submit" class="m-btn m-btn-primary">Lưu giao dịch</button>
+          </form>
+        </div>
+
+        <div class="m-card">
+          <h3 class="m-card-title" style="margin-bottom:8px;">📊 Dòng tiền 3 Giỏ chi trong tháng</h3>
+          <div id="m-fin-buckets" class="m-kpi-grid"></div>
+        </div>
+
+        <div class="m-card">
+          <div class="m-card-head">
+            <h3 class="m-card-title">👛 Ví &amp; Tài sản</h3>
+            <button type="button" id="btn-toggle-wallet-form" class="m-btn m-btn-xs">+ Thêm ví</button>
+          </div>
+          <form id="m-wallet-form" class="m-stack hidden" style="margin-bottom:8px;">
+            <div class="m-form-row">
+              <input type="text" id="m-wallet-name" placeholder="Tên ví / Mã CP..." required />
+              <select id="m-wallet-group">
+                <option value="bank">Tiền tài khoản</option>
+                <option value="cash">Tiền mặt</option>
+                <option value="other_asset">Tài sản tích lũy</option>
+              </select>
+            </div>
+            <input type="number" id="m-wallet-balance" step="any" value="0" placeholder="Số dư ban đầu (VNĐ)" />
+            <button type="submit" class="m-btn m-btn-primary m-btn-xs">Tạo ví</button>
+          </form>
+          <div id="m-wallets-list" class="m-list"></div>
+        </div>
+
+        <div class="m-card">
+          <h3 class="m-card-title" style="margin-bottom:8px;">🧾 Giao dịch gần đây</h3>
+          <div id="m-tx-list" class="m-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom 4-Tab Navigation -->
+    <nav class="m-tabbar" aria-label="Điều hướng chính">
+      <button type="button" class="m-tab-btn is-active" data-tab="schedule">
+        <span class="m-tab-ico">📅</span>
+        <span>Lịch trình</span>
+      </button>
+      <button type="button" class="m-tab-btn" data-tab="performance">
+        <span class="m-tab-ico">📈</span>
+        <span>Hiệu suất</span>
+      </button>
+      <button type="button" class="m-tab-btn" data-tab="notes">
+        <span class="m-tab-ico">📝</span>
+        <span>Ghi chú</span>
+      </button>
+      <button type="button" class="m-tab-btn" data-tab="finance">
+        <span class="m-tab-ico">💎</span>
+        <span>Tài chính</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Settings & 2-Way JSON Sync Bottom Sheet -->
+  <div id="m-settings-modal" class="m-modal-overlay hidden" role="dialog" aria-label="Cài đặt & Đồng bộ">
+    <div class="m-modal-sheet m-stack">
+      <div class="m-card-head">
+        <h3 class="m-card-title" style="font-size:16px;">⚙️ Cài đặt &amp; Đồng bộ Laptop ↔ Mobile</h3>
+        <button type="button" id="btn-close-settings" class="m-btn m-btn-xs">Đóng</button>
+      </div>
+
+      <div class="m-card m-stack">
+        <h4 class="m-card-title">⇄ Đồng bộ JSON 2 chiều với Laptop</h4>
+        <div class="m-muted">Tương thích 100% với tệp Sao lưu JSON trên bản Laptop Windows (gộp thông minh, không bao giờ xóa dữ liệu cũ).</div>
+        <div class="m-form-row">
+          <button type="button" id="btn-export-json" class="m-btn m-btn-primary">⬇ Xuất JSON</button>
+          <label class="m-btn m-btn-success" style="cursor:pointer;">
+            <span>⬆ Nhập JSON</span>
+            <input type="file" id="input-import-json" accept=".json,application/json" class="hidden" />
+          </label>
+        </div>
+      </div>
+
+      <div class="m-card m-stack">
+        <h4 class="m-card-title">🤖 Gemini API Key (Lưu cục bộ trên máy này)</h4>
+        <input type="password" id="m-gemini-key" placeholder="Dán Gemini API Key (AIza...)..." autocomplete="off" />
+        <div class="m-form-row">
+          <select id="m-gemini-model">
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+            <option value="gemini-3.7-flash">gemini-3.7-flash</option>
+          </select>
+          <button type="button" id="btn-test-gemini" class="m-btn">Lưu &amp; Thử kết nối</button>
+        </div>
+        <div id="m-gemini-status" class="m-muted">Chưa cấu hình khóa API (vẫn chạy offline 100% bằng bộ phân tích nội bộ).</div>
+      </div>
+
+      <div class="m-card m-stack">
+        <h4 class="m-card-title">👤 Hồ sơ cá nhân</h4>
+        <div class="m-form-row">
+          <input type="text" id="m-user-name" placeholder="Tên của bạn" maxlength="40" />
+          <select id="m-user-gender">
+            <option value="male">Xưng Anh</option>
+            <option value="female">Xưng Chị</option>
+          </select>
+        </div>
+        <button type="button" id="btn-save-profile" class="m-btn m-btn-primary">Lưu hồ sơ</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./db.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

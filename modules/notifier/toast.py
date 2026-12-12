@@ -1,7 +1,8 @@
-"""In-process Windows Toast Notification sender using WinRT (`windows-toasts`) with zero browser launch."""
+"""In-process Windows Toast Notification sender using WinRT (`windows-toasts`) with zero browser launch and native text input."""
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import sys
@@ -22,17 +23,17 @@ _MAX_ACTIVE_TOASTS = 64
 _TOAST_LOCK = threading.Lock()
 _TOASTER_CACHE: dict[tuple[str, str], Any] = {}
 _ACTIVE_TOASTS: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
-_DEFAULT_ACTIVATION_HANDLER: Callable[[str], Any] | None = None
+_DEFAULT_ACTIVATION_HANDLER: Callable[..., Any] | None = None
 
 
-def set_default_toast_activation_handler(handler: Callable[[str], Any] | None) -> None:
-    """Register the process-wide in-memory callback for Windows Toast button activations."""
+def set_default_toast_activation_handler(handler: Callable[..., Any] | None) -> None:
+    """Register the process-wide in-memory callback for Windows Toast button & text-input activations."""
     global _DEFAULT_ACTIVATION_HANDLER
     with _TOAST_LOCK:
         _DEFAULT_ACTIVATION_HANDLER = handler
 
 
-def get_default_toast_activation_handler() -> Callable[[str], Any] | None:
+def get_default_toast_activation_handler() -> Callable[..., Any] | None:
     """Return the currently registered default Windows Toast activation callback."""
     with _TOAST_LOCK:
         return _DEFAULT_ACTIVATION_HANDLER
@@ -48,7 +49,7 @@ def sanitize_toast_arguments(raw: str | None) -> str:
         return ""
     if "http://" in text.lower() or "https://" in text.lower():
         return ""
-    return text[:512]
+    return text[:2048]
 
 
 def parse_toast_arguments(arguments: str | None) -> dict[str, str]:
@@ -170,14 +171,62 @@ def build_confirm_toast_payload(
     }
 
 
+def build_expense_toast_payload(
+    title: str,
+    message: str,
+    target_date: str,
+    slot: str = "21:00",
+    input_id: str = "expense_text",
+    placeholder: str = "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+) -> dict[str, Any]:
+    """Build an interactive Windows Toast payload with native `<input type="text">` + Gửi ghi nhận / Hôm nay không chi."""
+    base_params: dict[str, str] = {
+        "action": "expense_checkin",
+        "channel": "toast",
+        "target_date": str(target_date or "")[:10],
+        "slot": str(slot or "21:00"),
+    }
+    submit_params = {**base_params, "decision": "submit"}
+    no_spend_params = {**base_params, "decision": "no_spend"}
+    inputs = [
+        {
+            "id": input_id,
+            "type": "text",
+            "caption": "",
+            "placeholder": placeholder[:120],
+        }
+    ]
+    buttons = [
+        {
+            "decision": "submit",
+            "label": "Gửi ghi nhận",
+            "arguments": urlencode(submit_params),
+            "related_input_id": input_id,
+        },
+        {
+            "decision": "no_spend",
+            "label": "Hôm nay không chi",
+            "arguments": urlencode(no_spend_params),
+        },
+    ]
+    return {
+        "title": title[:120],
+        "message": message[:240],
+        "inputs": inputs,
+        "buttons": buttons,
+        "xml_preview": _build_toast_xml(title=title, message=message, actions=buttons, inputs=inputs),
+    }
+
+
 def _build_toast_xml(
     title: str,
     message: str,
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
+    inputs: list[dict[str, str]] | None = None,
 ) -> str:
-    """Build strictly XML-escaped ToastGeneric payload for diagnostics (never protocol/browser URLs)."""
+    """Build strictly XML-escaped ToastGeneric payload with optional `<input type="text">` (never protocol URLs)."""
     _ = on_click_url  # Never emit launch="http://..." or activationType="protocol"
     t_xml = xml_escape((title or "Thư ký của Hoàng")[:120])
     m_xml = xml_escape((message or "")[:240])
@@ -189,20 +238,27 @@ def _build_toast_xml(
             uri = xml_escape(p.resolve().as_uri())
             logo_xml = f'<image placement="appLogoOverride" src="{uri}" />'
 
-    actions_xml = ""
-    if actions:
-        act_tags: list[str] = []
-        for act in actions[:3]:
-            lbl = xml_escape(str(act.get("label") or "").strip()[:48])
-            raw_args = str(act.get("arguments") or "")
-            safe_args = sanitize_toast_arguments(raw_args)
-            if lbl and safe_args:
-                act_type = "background" if act.get("background") else "foreground"
-                act_tags.append(
-                    f'<action content="{lbl}" arguments="{xml_escape(safe_args)}" activationType="{act_type}" />'
-                )
-        if act_tags:
-            actions_xml = f"<actions>{''.join(act_tags)}</actions>"
+    input_tags: list[str] = []
+    for inp in (inputs or [])[:2]:
+        inp_id = xml_escape(str(inp.get("id") or "text_input").strip()[:48])
+        ph = xml_escape(str(inp.get("placeholder") or "").strip()[:120])
+        title_attr = f' title="{xml_escape(str(inp.get("caption") or "").strip()[:60])}"' if inp.get("caption") else ""
+        input_tags.append(f'<input id="{inp_id}" type="text" placeHolderContent="{ph}"{title_attr} />')
+
+    act_tags: list[str] = []
+    for act in (actions or [])[:3]:
+        lbl = xml_escape(str(act.get("label") or "").strip()[:48])
+        raw_args = str(act.get("arguments") or "")
+        safe_args = sanitize_toast_arguments(raw_args)
+        if lbl and safe_args:
+            act_type = "background" if act.get("background") else "foreground"
+            rel_inp = str(act.get("related_input_id") or "").strip()
+            hint_attr = f' hint-inputId="{xml_escape(rel_inp[:48])}"' if rel_inp else ""
+            act_tags.append(
+                f'<action content="{lbl}" arguments="{xml_escape(safe_args)}" activationType="{act_type}"{hint_attr} />'
+            )
+
+    actions_xml = f"<actions>{''.join(input_tags)}{''.join(act_tags)}</actions>" if (input_tags or act_tags) else ""
 
     return (
         '<toast duration="short">'
@@ -212,6 +268,13 @@ def _build_toast_xml(
         f"{actions_xml}"
         "</toast>"
     )
+
+
+def _extract_event_inputs(event_args: Any) -> dict[str, str]:
+    raw_inputs = getattr(event_args, "inputs", None)
+    if not isinstance(raw_inputs, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw_inputs.items() if v is not None}
 
 
 def _get_or_create_toaster(app_id: str, display_name: str) -> Any:
@@ -227,11 +290,12 @@ def _get_or_create_toaster(app_id: str, display_name: str) -> Any:
         if toaster._activator_clsid() is not None:
             def _toaster_fallback_activated(event_args: Any) -> None:
                 args_str = str(getattr(event_args, "arguments", "") or "")
+                inputs_dict = _extract_event_inputs(event_args)
                 cb = get_default_toast_activation_handler()
                 if cb is not None:
                     threading.Thread(
                         target=_invoke_activation_safely,
-                        args=(cb, args_str),
+                        args=(cb, args_str, inputs_dict),
                         daemon=True,
                         name="ToastFallbackCallback",
                     ).start()
@@ -244,9 +308,31 @@ def _get_or_create_toaster(app_id: str, display_name: str) -> Any:
         return toaster
 
 
-def _invoke_activation_safely(cb: Callable[[str], Any], args_str: str) -> None:
+def _invoke_activation_safely(
+    cb: Callable[..., Any],
+    args_str: str,
+    inputs_dict: dict[str, str] | None = None,
+) -> None:
     try:
-        cb(args_str)
+        clean_inputs = dict(inputs_dict or {})
+        try:
+            sig = inspect.signature(cb)
+            accepts_inputs = (
+                "inputs" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except Exception:
+            accepts_inputs = False
+
+        if accepts_inputs:
+            cb(args_str, inputs=clean_inputs)
+        else:
+            if clean_inputs:
+                extra_qs = urlencode({k: v for k, v in clean_inputs.items() if k and v})
+                merged = f"{args_str}&{extra_qs}".strip("&") if extra_qs else args_str
+                cb(merged)
+            else:
+                cb(args_str)
     except Exception as exc:
         logger.warning("In-process Windows Toast activation handler error: %s", exc)
 
@@ -268,13 +354,20 @@ def _dispatch_inprocess_winrt_toast(
     message: str,
     app_id: str,
     actions: list[dict[str, str]] | None = None,
+    inputs: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
     display_name: str = "Thư ký của Hoàng",
-    on_activated: Callable[[str], Any] | None = None,
+    on_activated: Callable[..., Any] | None = None,
 ) -> tuple[bool, str]:
-    """Dispatch a native WinRT Toast strictly in-process with RAM `on_activated` callbacks."""
+    """Dispatch a native WinRT Toast strictly in-process with RAM `on_activated` callbacks & optional `<input type='text'>`."""
     try:
-        from windows_toasts import Toast, ToastButton, ToastDisplayImage, ToastImagePosition
+        from windows_toasts import (
+            Toast,
+            ToastButton,
+            ToastDisplayImage,
+            ToastImagePosition,
+            ToastInputTextBox,
+        )
     except Exception as exc:
         return False, f"windows-toasts import failed: {exc}"[:300]
 
@@ -301,20 +394,42 @@ def _dispatch_inprocess_winrt_toast(
                 except Exception as img_exc:
                     logger.debug("Toast image attach skipped: %s", img_exc)
 
+        input_boxes: dict[str, Any] = {}
+        for inp in (inputs or [])[:2]:
+            inp_id = str(inp.get("id") or "text_input").strip()[:48]
+            tb = ToastInputTextBox(
+                input_id=inp_id,
+                caption=str(inp.get("caption") or "")[:60],
+                placeholder=str(inp.get("placeholder") or "")[:120],
+                default_input=(str(inp["default_input"]) if inp.get("default_input") is not None else None),
+            )
+            toast_obj.AddInput(tb)
+            input_boxes[inp_id] = tb
+
         for act in (actions or [])[:3]:
             lbl = str(act.get("label") or "").strip()[:48]
             safe_args = sanitize_toast_arguments(str(act.get("arguments") or ""))
             if lbl and safe_args:
-                toast_obj.AddAction(ToastButton(content=lbl, arguments=safe_args, background=has_activator))
+                rel_id = str(act.get("related_input_id") or "").strip()
+                rel_box = input_boxes.get(rel_id) if rel_id else None
+                toast_obj.AddAction(
+                    ToastButton(
+                        content=lbl,
+                        arguments=safe_args,
+                        relatedInput=rel_box,
+                        background=has_activator,
+                    )
+                )
 
         def _handle_activated(event_args: Any) -> None:
             _pop_active_toast(toast_key)
             args_str = str(getattr(event_args, "arguments", "") or "")
+            inputs_dict = _extract_event_inputs(event_args)
             cb = on_activated or get_default_toast_activation_handler()
             if cb is not None:
                 threading.Thread(
                     target=_invoke_activation_safely,
-                    args=(cb, args_str),
+                    args=(cb, args_str, inputs_dict),
                     daemon=True,
                     name="ToastActivationCallback",
                 ).start()
@@ -339,9 +454,10 @@ def send_windows_toast_detailed(
     app_id: str = "hoang.local.assistant.v2",
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
+    inputs: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
     display_name: str | None = None,
-    on_activated: Callable[[str], Any] | None = None,
+    on_activated: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Display an in-process Windows 10/11 Toast Notification and return diagnostic status."""
     _ = on_click_url  # Deprecated: never launch a URL/browser from Windows Toast.
@@ -363,6 +479,7 @@ def send_windows_toast_detailed(
         message=message,
         app_id=app_id,
         actions=actions,
+        inputs=inputs,
         icon_path=resolved_icon,
         display_name=resolved_name,
         on_activated=on_activated,
@@ -376,6 +493,7 @@ def send_windows_toast_detailed(
             message=message,
             app_id=POWERSHELL_FALLBACK_APP_ID,
             actions=actions,
+            inputs=inputs,
             icon_path=resolved_icon,
             display_name=resolved_name,
             on_activated=on_activated,
@@ -404,9 +522,10 @@ def send_windows_toast(
     app_id: str = "hoang.local.assistant.v2",
     on_click_url: str | None = None,
     actions: list[dict[str, str]] | None = None,
+    inputs: list[dict[str, str]] | None = None,
     icon_path: str | Path | None = None,
     display_name: str | None = None,
-    on_activated: Callable[[str], Any] | None = None,
+    on_activated: Callable[..., Any] | None = None,
 ) -> bool:
     """Display an in-process Windows 10/11 Toast Notification (zero browser flash)."""
     res = send_windows_toast_detailed(
@@ -415,6 +534,7 @@ def send_windows_toast(
         app_id=app_id,
         on_click_url=on_click_url,
         actions=actions,
+        inputs=inputs,
         icon_path=icon_path,
         display_name=display_name,
         on_activated=on_activated,

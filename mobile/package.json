@@ -1,0 +1,19 @@
+{
+  "name": "thuky-cua-hoang-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bản PWA & Capacitor Android (.apk) cho Thư ký của Hoàng (IndexedDB + Gemini API + Đồng bộ JSON 2 chiều)",
+  "scripts": {
+    "build": "node scripts/prepare-www.mjs",
+    "cap:add:android": "npm run build && npx cap add android",
+    "cap:sync": "npm run build && npx cap sync android",
+    "apk:debug": "npm run cap:sync && cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

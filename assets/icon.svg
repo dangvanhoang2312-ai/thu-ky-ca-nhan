@@ -1,33 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1120"/>
-      <stop offset="100%" stop-color="#131c31"/>
+    <radialGradient id="bgSpace" cx="50%" cy="48%" r="72%">
+      <stop offset="0%" stop-color="#131b42"/>
+      <stop offset="55%" stop-color="#090d24"/>
+      <stop offset="100%" stop-color="#040611"/>
+    </radialGradient>
+    <radialGradient id="nebulaHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.55"/>
+      <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.32"/>
+      <stop offset="80%" stop-color="#4338ca" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#040611" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="galacticCore" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="28%" stop-color="#fef08a"/>
+      <stop offset="62%" stop-color="#f472b6" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="armCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#c084fc" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.2"/>
     </linearGradient>
-    <linearGradient id="cyanIndigo" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="55%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#6366f1"/>
-    </linearGradient>
-    <linearGradient id="prismGrad" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#4f46e5" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.85"/>
+    <linearGradient id="borderGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#8b5cf6" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.55"/>
     </linearGradient>
   </defs>
-  <!-- Obsidian Squircle -->
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="4"/>
-  <!-- Outer Subtle Orbital Ring -->
-  <circle cx="128" cy="128" r="82" fill="none" stroke="url(#cyanIndigo)" stroke-width="5" stroke-opacity="0.45"/>
-  <!-- Tilted Elliptical Orbit -->
-  <ellipse cx="128" cy="128" rx="92" ry="38" transform="rotate(-32 128 128)" fill="none" stroke="#22d3ee" stroke-width="4" stroke-opacity="0.75"/>
-  <!-- Geometric Hexagon Prism -->
-  <polygon points="128,66 182,97 182,159 128,190 74,159 74,97" fill="url(#prismGrad)" stroke="url(#cyanIndigo)" stroke-width="5" stroke-linejoin="round"/>
-  <!-- Inner Abstract Facet Lines -->
-  <polyline points="74,97 128,128 182,97" fill="none" stroke="#a5f3fc" stroke-width="3.5" stroke-opacity="0.85" stroke-linecap="round"/>
-  <line x1="128" y1="128" x2="128" y2="190" stroke="#a5f3fc" stroke-width="3.5" stroke-opacity="0.85" stroke-linecap="round"/>
-  <!-- Core Photon Node -->
-  <circle cx="128" cy="128" r="10" fill="#e0f2fe"/>
-  <circle cx="128" cy="128" r="5" fill="#22d3ee"/>
-  <!-- Orbital Accent Node -->
-  <circle cx="195" cy="86" r="6.5" fill="#22d3ee"/>
+  <rect x="12" y="12" width="488" height="488" rx="108" fill="url(#bgSpace)" stroke="url(#borderGlow)" stroke-width="6"/>
+  <g transform="translate(256 256) rotate(-32)">
+    <ellipse cx="0" cy="0" rx="220" ry="92" fill="url(#nebulaHalo)"/>
+    <ellipse cx="0" cy="0" rx="184" ry="70" fill="none" stroke="url(#armCyan)" stroke-width="16" stroke-dasharray="290 90" opacity="0.78"/>
+    <ellipse cx="0" cy="0" rx="142" ry="52" fill="none" stroke="#60a5fa" stroke-width="12" stroke-dasharray="220 70" opacity="0.86"/>
+    <ellipse cx="0" cy="0" rx="102" ry="37" fill="none" stroke="#e879f9" stroke-width="10" opacity="0.82"/>
+    <ellipse cx="0" cy="0" rx="88" ry="38" fill="url(#galacticCore)"/>
+    <ellipse cx="0" cy="0" rx="34" ry="18" fill="#ffffff" opacity="0.96"/>
+  </g>
+  <circle cx="118" cy="116" r="14" fill="url(#galacticCore)" opacity="0.75"/>
+  <circle cx="392" cy="112" r="3" fill="#e0f2fe" opacity="0.9"/>
+  <circle cx="96" cy="368" r="2.6" fill="#fae8ff" opacity="0.85"/>
+  <circle cx="408" cy="382" r="3.4" fill="#bae6fd" opacity="0.9"/>
+  <circle cx="152" cy="418" r="2" fill="#ffffff" opacity="0.75"/>
+  <circle cx="348" cy="88" r="2.2" fill="#fde68a" opacity="0.8"/>
 </svg>

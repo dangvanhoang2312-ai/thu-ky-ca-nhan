@@ -24,3 +24,8 @@ logs/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Mobile Capacitor build artifacts
+mobile/node_modules/
+mobile/www/
+mobile/android/

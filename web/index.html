@@ -4,8 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Thư ký của Hoàng</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg" />
-  <link rel="alternate icon" type="image/png" href="/assets/icon.png" />
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg?v=andromeda" />
+  <link rel="alternate icon" type="image/png" href="/assets/icon.png?v=andromeda" />
+  <link rel="apple-touch-icon" href="/assets/icon-192.png?v=andromeda" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -343,10 +344,15 @@
         <div class="settings-section">
           <h4>Đồng bộ Portal trường</h4>
           <div class="inline-adder">
-            <input type="url" id="pref-portal-url" value="https://portal.edu.ut.edu.vn" placeholder="https://portal.edu.ut.edu.vn" maxlength="300" />
+            <input type="url" id="pref-portal-url" value="https://portal.ut.edu.vn" placeholder="https://portal.ut.edu.vn" maxlength="300" />
             <button type="button" id="btn-save-portal-url" class="btn btn-secondary btn-sm">Lưu link Portal</button>
           </div>
-          <div class="muted-xs" style="margin-top:4px;">Khi bấm "Đồng bộ Portal", cửa sổ sẽ mở đúng địa chỉ này để đăng nhập tay qua CAPTCHA (không lưu mật khẩu).</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;">
+            <span class="muted-xs">Chọn nhanh:</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-portal-preset="https://portal.ut.edu.vn">https://portal.ut.edu.vn</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-portal-preset="https://sv.ut.edu.vn">https://sv.ut.edu.vn</button>
+          </div>
+          <div class="muted-xs" style="margin-top:4px;">Khi bấm "Đồng bộ Portal", cửa sổ sẽ mở đúng địa chỉ này để đăng nhập tay qua CAPTCHA (tự lưu link hay dùng, không lưu mật khẩu).</div>
         </div>
 
         <div class="divider"></div>
@@ -584,7 +590,7 @@
     <!-- 1. Compact Header -->
     <header class="topbar">
       <div class="brand">
-        <img src="/assets/icon.png" class="brand-logo" alt="Logo" />
+        <img src="/assets/icon.png?v=andromeda" class="brand-logo" alt="Thiên hà Andromeda" />
         <span class="brand-title">Thư ký của Hoàng</span>
       </div>
       <div class="top-actions">
@@ -1223,8 +1229,8 @@
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <h3>Đồng bộ trực tiếp Portal trường</h3>
-          <p class="muted" id="portal-fallback-desc">Mở Portal để đăng nhập tay qua CAPTCHA, hoặc dán nội dung/HTML trang Lịch học, Lịch thi, Thông báo, Học phí vào đây để quét về Thư ký.</p>
+          <h3>Đồng bộ trực tiếp Portal trường (2 tầng: DOM + Vision RAM)</h3>
+          <p class="muted" id="portal-fallback-desc">Nhập địa chỉ Portal, mở đăng nhập tay qua CAPTCHA, rồi dán HTML/chữ hoặc dán ảnh chụp màn hình (Ctrl+V trên RAM) để quét về Thư ký.</p>
         </div>
         <button type="button" class="btn-icon" id="close-portal-fallback-modal" aria-label="Đóng">
           <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -1232,12 +1238,19 @@
       </div>
       <div class="stack-form">
         <div class="inline-adder">
-          <input type="url" id="portal-fallback-url" value="https://portal.edu.ut.edu.vn" readonly />
-          <a id="portal-open-tab-link" href="https://portal.edu.ut.edu.vn" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">Mở Portal ở tab mới</a>
+          <input type="url" id="portal-fallback-url" value="https://portal.ut.edu.vn" placeholder="https://portal.ut.edu.vn" />
+          <button type="button" id="btn-portal-fallback-reload" class="btn btn-secondary btn-sm">↻ Tải lại / Mở</button>
+          <a id="portal-open-tab-link" href="https://portal.ut.edu.vn" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">Tab mới</a>
         </div>
-        <textarea id="portal-fallback-html" rows="7" placeholder="Dán HTML hoặc nội dung trang Lịch học / Lịch thi / Thông báo / Học phí từ Portal vào đây rồi bấm Quét về Thư ký..."></textarea>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="muted-xs">Chọn nhanh:</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-portal-preset="https://portal.ut.edu.vn">https://portal.ut.edu.vn</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-portal-preset="https://sv.ut.edu.vn">https://sv.ut.edu.vn</button>
+        </div>
+        <textarea id="portal-fallback-html" rows="6" placeholder="Tầng 1: Dán HTML/chữ trang Thời khóa biểu, Lịch thi, Thông báo, Học phí...&#10;Tầng 2 (RAM Vision): Hoặc bấm Ctrl+V dán thẳng ảnh chụp màn hình Portal vào ô này (xử lý 100% trên RAM, không lưu file)!"></textarea>
+        <div id="portal-fallback-status" class="muted-xs">Sẵn sàng quét 2 tầng (DOM → Gemini Vision RAM).</div>
         <div class="modal-footer">
-          <span class="muted-xs">Chống trùng lặp 100% • Tuyệt đối không lưu mật khẩu sinh viên</span>
+          <span class="muted-xs">Chống trùng lặp 100% • Tuyệt đối không lưu mật khẩu hay ảnh gốc</span>
           <button type="button" id="btn-portal-fallback-scan" class="btn btn-primary" data-kbd-confirm="true">Quét về Thư ký</button>
         </div>
       </div>

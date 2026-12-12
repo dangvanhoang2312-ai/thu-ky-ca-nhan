@@ -1,7 +1,8 @@
-"""School Portal sync service with 100% SQLite deduplication and manual approval workflow."""
+"""School Portal sync service with 2-Tier scanner (DOM+iframes -> RAM Gemini Vision), 100% SQLite dedup, and Ôkê/Vứt approval."""
 
 from __future__ import annotations
 
+import base64
 import re
 from datetime import date
 from typing import Any, Callable
@@ -10,6 +11,11 @@ from core.database import utc_now_iso
 from core.plugin_manager import AppContext
 from core.preferences import PreferencesManager
 from core.search import fold_vn
+from modules.capture.gemini_client import (
+    GeminiConfigStore,
+    _extract_json_block,
+    post_generate_content_with_fallback,
+)
 from modules.portal.parser import parse_portal_dom
 from modules.scheduler.engine import is_elearning_event, make_fingerprint, strip_stale_time_range
 
@@ -21,29 +27,109 @@ def _normalize_subject_key(title: str) -> str:
     return s
 
 
-class PortalService:
-    """Handles manual-login Portal window launch, DOM scan, 100% dedup, and Ôkê/Vứt approval."""
+def _build_portal_vision_prompt(today_iso: str, page_url: str = "", page_title: str = "") -> str:
+    return f"""Bạn là công cụ đọc màn hình Portal đại học Việt Nam chính xác tuyệt đối. Hôm nay là {today_iso}.
+Trang hiện tại: {page_title or '(không rõ)'} ({page_url or 'Portal trường'}).
 
-    DEFAULT_URL = "https://portal.edu.ut.edu.vn"
+Hãy đọc kỹ ảnh chụp màn hình Portal trên RAM và bóc tách đầy đủ:
+1. Kiểm tra nếu ảnh đang ở màn hình Đăng nhập / nhập mật khẩu / CAPTCHA mà chưa có dữ liệu học tập: đặt `"is_login_screen": true`.
+2. `schedule_items`: Mọi môn trong Thời khóa biểu / Lịch học / Lịch thi nhìn thấy trên ảnh.
+   - PHÂN BIỆT RÕ PHÒNG HỌC:
+     * Nếu có mã phòng số/tòa nhà thực tế (vd `B101`, `A204`, `C302`, `Phòng 405`): đặt `"is_elearning": false`, giữ đúng `"start_time": "HH:MM"`, `"end_time": "HH:MM"`, `"location": "<mã phòng>"`. (Nếu chỉ ghi Tiết: Tiết 1=06:45, T2=07:35, T3=08:25..09:15, T4=09:25, T5=10:15, T6=11:05..11:55, T7=12:30, T8=13:20, T9=14:10..15:00, T10=15:10, T11=16:00, T12=16:50..17:40, T13=18:00..20:30).
+     * Nếu ghi `E-learning`, `LMS`, `Online`, `Trực tuyến` (tự học không cố định phòng): đặt `"is_elearning": true`, `"location": "E-learning"`, `"start_time": null`, `"end_time": null`.
+     * Nếu là **Lịch thi** (thi cuối kỳ/giữa kỳ, phòng thi, ca thi): đặt `"is_exam": true`, giữ rõ ngày giờ thi và phòng thi.
+3. `announcements`: Các thông báo học vụ mới (nếu có trên màn hình).
+4. `tuition_items`: Các khoản Học phí / Công nợ phải đóng (số tiền VNĐ dạng số nguyên > 0, nếu có).
+
+Trả về DUY NHẤT một JSON hợp lệ theo mẫu:
+{{
+  "is_login_screen": false,
+  "page_summary": "Mô tả 1 câu nội dung trang",
+  "schedule_items": [
+    {{
+      "title": "Tên học phần",
+      "target_date": "YYYY-MM-DD",
+      "start_time": "HH:MM hoặc null",
+      "end_time": "HH:MM hoặc null",
+      "location": "B204 hoặc E-learning",
+      "is_elearning": false,
+      "is_exam": false,
+      "notes": "GV / Nhóm / Ca thi (nếu có)"
+    }}
+  ],
+  "announcements": [
+    {{
+      "title": "Tiêu đề thông báo",
+      "content": "Nội dung thông báo",
+      "date": "YYYY-MM-DD"
+    }}
+  ],
+  "tuition_items": [
+    {{
+      "description": "Học phí học kỳ...",
+      "amount": 5500000
+    }}
+  ]
+}}"""
+
+
+class PortalService:
+    """Handles manual-login Portal window launch, 2-Tier scan (DOM + RAM Vision), 100% dedup, and Ôkê/Vứt approval."""
+
+    DEFAULT_URL = "https://portal.ut.edu.vn"
+    PRESET_URLS: tuple[str, ...] = (
+        "https://portal.ut.edu.vn",
+        "https://sv.ut.edu.vn",
+    )
 
     def __init__(
         self,
         ctx: AppContext,
         on_open_portal_window: Callable[[str], bool] | None = None,
+        gemini_transport: Any = None,
     ) -> None:
         self.ctx = ctx
         self.prefs = PreferencesManager(ctx.db)
         self.on_open_portal_window = on_open_portal_window
+        self.gemini_transport = gemini_transport
         self._pending_scan: dict[str, Any] | None = None
         self._scan_seq: int = 0
+
+    @classmethod
+    def normalize_portal_url(cls, raw_url: str | None) -> str:
+        s = str(raw_url or "").strip()
+        if not s:
+            return cls.DEFAULT_URL
+        if not re.match(r"^https?://", s, re.IGNORECASE):
+            s = "https://" + s.lstrip("/")
+        if s.rstrip("/").lower() == "https://portal.edu.ut.edu.vn":
+            return cls.DEFAULT_URL
+        if not re.match(r"^https?://[^\s]+$", s, re.IGNORECASE):
+            return cls.DEFAULT_URL
+        return s[:300]
 
     def get_portal_url(self) -> str:
         prefs = self.prefs.get_all()
         url = str((prefs.get("portal") or {}).get("url") or self.DEFAULT_URL).strip()
-        return url or self.DEFAULT_URL
+        return self.normalize_portal_url(url)
 
-    def open_portal_window(self, override_url: str | None = None) -> dict[str, Any]:
-        url = (override_url or "").strip() or self.get_portal_url()
+    def save_portal_url(self, portal_url: str) -> str:
+        """Persist the user's preferred Portal URL in Settings (`user_preferences`)."""
+        clean_url = self.normalize_portal_url(portal_url)
+        self.prefs.update({"portal": {"url": clean_url}})
+        return clean_url
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "portal_url": self.get_portal_url(),
+            "preset_urls": list(self.PRESET_URLS),
+        }
+
+    def open_portal_window(self, override_url: str | None = None, persist_url: bool = True) -> dict[str, Any]:
+        if override_url and override_url.strip():
+            url = self.save_portal_url(override_url) if persist_url else self.normalize_portal_url(override_url)
+        else:
+            url = self.get_portal_url()
         opened_native = False
         if self.on_open_portal_window is not None:
             try:
@@ -53,6 +139,7 @@ class PortalService:
         return {
             "ok": True,
             "portal_url": url,
+            "preset_urls": list(self.PRESET_URLS),
             "opened_native": opened_native,
             "fallback_mode": not opened_native,
         }
@@ -143,29 +230,23 @@ class PortalService:
             "total_detected": total_new + total_dups,
         }
 
-    def scan_dom(
+    def _finalize_scan_result(
         self,
+        deduped: dict[str, Any],
         *,
-        page_url: str,
-        page_title: str = "",
-        html: str = "",
-        text: str = "",
-        tables: list[list[list[str]]] | None = None,
-        reference_date: date | None = None,
+        tier_used: str,
+        fallback_triggered: bool = False,
+        is_login_screen: bool = False,
+        extra_note: str = "",
     ) -> dict[str, Any]:
-        """Parse current Portal DOM, remove 100% duplicates against SQLite, and stage Ôkê/Vứt card."""
-        parsed = parse_portal_dom(
-            page_url=page_url,
-            page_title=page_title,
-            html=html,
-            text=text,
-            tables=tables,
-            reference_date=reference_date,
-        )
-        deduped = self._deduplicate_scan(parsed)
         self._scan_seq += 1
         deduped["scan_seq"] = self._scan_seq
         deduped["scanned_at"] = utc_now_iso()
+        deduped["tier_used"] = tier_used
+        deduped["fallback_triggered"] = fallback_triggered
+        deduped["is_login_screen"] = is_login_screen
+
+        tier_badge = "Tầng 2 (Gemini Vision RAM)" if tier_used == "vision_ram" else "Tầng 1 (DOM + iframe)"
 
         if deduped["new_count"] > 0:
             self._pending_scan = deduped
@@ -174,18 +255,388 @@ class PortalService:
             self._pending_scan = None
 
         if deduped["new_count"] == 0 and deduped["duplicate_count"] > 0:
-            msg = f"Đã quét Portal: toàn bộ {deduped['duplicate_count']} mục đều đã có sẵn trong Thư ký (chống trùng 100%)."
+            msg = (
+                f"Đã quét Portal [{tier_badge}]: toàn bộ {deduped['duplicate_count']} mục đều đã có sẵn trong Thư ký "
+                "(chống trùng 100%)."
+            )
+            ok = True
         elif deduped["new_count"] == 0:
-            msg = "Chưa tìm thấy Lịch học, Lịch thi, Thông báo hoặc Học phí trên trang Portal hiện tại."
+            if is_login_screen:
+                msg = (
+                    "Trang Portal đang ở màn hình Đăng nhập / CAPTCHA. "
+                    "Hãy đăng nhập tay rồi mở trang Thời khóa biểu, Lịch thi hoặc Học phí để quét."
+                )
+            elif extra_note:
+                msg = extra_note
+            else:
+                msg = (
+                    f"Chưa tìm thấy Lịch học, Lịch thi, Thông báo hoặc Học phí trên màn hình hiện tại [{tier_badge}]. "
+                    "Hãy mở đúng mục Thời khóa biểu / Lịch thi / Công nợ rồi bấm Quét lại."
+                )
+            ok = not bool(is_login_screen)
         else:
             msg = (
-                f"Đã quét Portal: {len(deduped['schedule_items'])} lịch, "
+                f"Đã quét Portal [{tier_badge}]: {len(deduped['schedule_items'])} lịch, "
                 f"{len(deduped['announcements'])} thông báo, {len(deduped['tuition_items'])} học phí mới"
                 + (f" (đã lọc {deduped['duplicate_count']} trùng)." if deduped["duplicate_count"] else ".")
             )
-        deduped["ok"] = True
+            ok = True
+
+        deduped["ok"] = ok
         deduped["message"] = msg
         return deduped
+
+    def scan_dom(
+        self,
+        *,
+        page_url: str,
+        page_title: str = "",
+        html: str = "",
+        text: str = "",
+        tables: list[list[list[str]]] | None = None,
+        iframes: list[dict[str, Any]] | None = None,
+        cross_origin_iframes: int = 0,
+        reference_date: date | None = None,
+    ) -> dict[str, Any]:
+        """Tier 1: Parse Portal main document + all same-origin iframes, deduplicate against SQLite."""
+        parsed = parse_portal_dom(
+            page_url=page_url,
+            page_title=page_title,
+            html=html,
+            text=text,
+            tables=tables,
+            iframes=iframes,
+            reference_date=reference_date,
+        )
+        deduped = self._deduplicate_scan(parsed)
+        deduped["same_origin_iframes"] = len(iframes or [])
+        deduped["cross_origin_iframes"] = int(cross_origin_iframes or 0)
+        extra_note = ""
+        if deduped["total_detected"] == 0 and cross_origin_iframes > 0:
+            extra_note = (
+                f"Tầng 1 (DOM) phát hiện {cross_origin_iframes} iframe khác nguồn chặn đọc chữ trực tiếp."
+            )
+        return self._finalize_scan_result(
+            deduped,
+            tier_used="dom",
+            fallback_triggered=False,
+            is_login_screen=bool(parsed.get("is_login_screen")),
+            extra_note=extra_note,
+        )
+
+    def _normalize_vision_items(self, raw_json: dict[str, Any], ref: date, page_url: str, page_title: str) -> dict[str, Any]:
+        sched_out: list[dict[str, Any]] = []
+        seen_fps: set[str] = set()
+        for ev in raw_json.get("schedule_items") or []:
+            if not isinstance(ev, dict):
+                continue
+            title = re.sub(r"\s+", " ", str(ev.get("title") or "")).strip(" -|•:,.;")
+            if len(title) < 2:
+                continue
+            t_date = str(ev.get("target_date") or ref.isoformat()).strip()[:10]
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", t_date):
+                t_date = ref.isoformat()
+            start_t = str(ev.get("start_time") or "").strip() or None
+            if start_t and not re.match(r"^\d{2}:\d{2}$", start_t):
+                start_t = None
+            end_t = str(ev.get("end_time") or "").strip() or None
+            if end_t and not re.match(r"^(?:\d{2}:\d{2}|24:00)$", end_t):
+                end_t = None
+            loc = str(ev.get("location") or "").strip()
+            is_exam = bool(ev.get("is_exam")) or ev.get("item_type") == "exam"
+            is_el = bool(ev.get("is_elearning")) or is_elearning_event(title=title, location=loc)
+            if is_exam:
+                item_type = "exam"
+                priority = 5
+            elif is_el:
+                item_type = "elearning"
+                priority = 4
+                loc = "E-learning"
+                start_t = None
+                end_t = None
+            else:
+                item_type = "fixed_class"
+                priority = 4
+
+            fp = make_fingerprint(title, t_date, start_t)
+            if fp in seen_fps:
+                continue
+            seen_fps.add(fp)
+
+            dur = 60
+            if start_t and end_t:
+                sh, sm = map(int, start_t.split(":"))
+                eh, em = (24, 0) if end_t == "24:00" else map(int, end_t.split(":"))
+                dur = max(15, (eh * 60 + em) - (sh * 60 + sm))
+
+            notes = str(ev.get("notes") or "").strip()
+            if loc and not is_el and not is_exam and f"phòng {loc.lower()}" not in notes.lower():
+                notes = f"Phòng {loc}" + (f" • {notes}" if notes else "")
+            elif loc and is_exam and f"phòng thi {loc.lower()}" not in notes.lower():
+                notes = f"Phòng thi {loc}" + (f" • {notes}" if notes else "")
+
+            sched_out.append(
+                {
+                    "title": title[:180],
+                    "target_date": t_date,
+                    "start_time": start_t,
+                    "end_time": end_t,
+                    "duration_minutes": dur,
+                    "item_type": item_type,
+                    "priority": priority,
+                    "location": loc[:40],
+                    "is_elearning": is_el and not is_exam,
+                    "is_exam": is_exam,
+                    "notes": notes[:240],
+                    "fingerprint": fp,
+                }
+            )
+
+        notices_out: list[dict[str, Any]] = []
+        for n in raw_json.get("announcements") or []:
+            if not isinstance(n, dict):
+                continue
+            content = re.sub(r"\s+", " ", str(n.get("content") or n.get("title") or "")).strip()
+            if len(content) < 6:
+                continue
+            n_date = str(n.get("date") or ref.isoformat()).strip()[:10]
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", n_date):
+                n_date = ref.isoformat()
+            notices_out.append({"title": content[:120], "content": content[:360], "date": n_date})
+
+        tuition_out: list[dict[str, Any]] = []
+        for t in raw_json.get("tuition_items") or []:
+            if not isinstance(t, dict):
+                continue
+            raw_amt = t.get("amount", 0)
+            try:
+                amt = float(re.sub(r"[^\d.]", "", str(raw_amt))) if isinstance(raw_amt, str) else float(raw_amt or 0)
+            except ValueError:
+                amt = 0.0
+            if amt < 50_000:
+                continue
+            desc = re.sub(r"\s+", " ", str(t.get("description") or "Đóng học phí Portal")).strip()
+            if "học phí" not in desc.lower() and "hoc phi" not in fold_vn(desc):
+                desc = f"Học phí: {desc}"
+            tuition_out.append(
+                {
+                    "description": desc[:200],
+                    "amount": amt,
+                    "tx_type": "expense_consumption",
+                    "tx_date": ref.isoformat(),
+                }
+            )
+
+        return {
+            "page_url": page_url,
+            "page_title": page_title,
+            "schedule_items": sched_out,
+            "announcements": notices_out[:15],
+            "tuition_items": tuition_out[:10],
+            "is_login_screen": bool(raw_json.get("is_login_screen")),
+        }
+
+    def scan_vision_ram(
+        self,
+        *,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+        page_url: str = "",
+        page_title: str = "",
+        reference_date: date | None = None,
+        fallback_reason: str = "",
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Tier 2: Read Portal screenshot strictly in RAM (zero disk writes) via Gemini Vision and deduplicate."""
+        if not image_bytes:
+            return {
+                "ok": False,
+                "tier_used": "vision_ram",
+                "fallback_triggered": True,
+                "error_code": "empty_ram_image",
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "schedule_items": [],
+                "announcements": [],
+                "tuition_items": [],
+                "message": "Không chụp được khung hình cửa sổ Portal trên RAM. Hãy đảm bảo cửa sổ Portal đang hiển thị trên màn hình.",
+            }
+
+        cfg_store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
+        if not cfg_store.is_active():
+            reason_prefix = f"{fallback_reason} " if fallback_reason else "Tầng 1 (DOM) không trích được chữ từ trang Portal (iframe khác nguồn hoặc SPA). "
+            return {
+                "ok": False,
+                "tier_used": "vision_ram",
+                "fallback_triggered": True,
+                "error_code": "gemini_not_configured",
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "schedule_items": [],
+                "announcements": [],
+                "tuition_items": [],
+                "message": (
+                    f"{reason_prefix}Đã chuyển sang Tầng 2 (Gemini Vision RAM) nhưng chưa bật Gemini API Key trong Cài đặt. "
+                    "Hãy nhập Gemini API Key để đọc tự động mọi trang Portal."
+                ),
+            }
+
+        ref = reference_date or date.today()
+        b64_ram = base64.b64encode(image_bytes).decode("ascii")
+        try:
+            body = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": mime_type or "image/png", "data": b64_ram}},
+                            {"text": _build_portal_vision_prompt(ref.isoformat(), page_url=page_url, page_title=page_title)},
+                        ],
+                    }
+                ],
+                "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
+            }
+            data, used_model = post_generate_content_with_fallback(
+                cfg_store,
+                body=body,
+                transport=transport or self.gemini_transport,
+                timeout_seconds=30.0,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "tier_used": "vision_ram",
+                "fallback_triggered": True,
+                "error_code": "gemini_vision_error",
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "schedule_items": [],
+                "announcements": [],
+                "tuition_items": [],
+                "message": f"Lỗi Tầng 2 (Gemini Vision RAM): {exc}",
+            }
+        finally:
+            # Release RAM base64 buffer immediately
+            b64_ram = ""
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return {
+                "ok": False,
+                "tier_used": "vision_ram",
+                "fallback_triggered": True,
+                "error_code": "gemini_empty_response",
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "schedule_items": [],
+                "announcements": [],
+                "tuition_items": [],
+                "message": "Gemini Vision không trả về kết quả cho khung hình Portal hiện tại.",
+            }
+
+        try:
+            text_parts = [
+                p.get("text", "")
+                for p in candidates[0].get("content", {}).get("parts", [])
+                if p.get("text")
+            ]
+            parsed_json = _extract_json_block("\n".join(text_parts))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "tier_used": "vision_ram",
+                "fallback_triggered": True,
+                "error_code": "gemini_invalid_json",
+                "new_count": 0,
+                "duplicate_count": 0,
+                "total_detected": 0,
+                "schedule_items": [],
+                "announcements": [],
+                "tuition_items": [],
+                "message": f"Không phân tích được dữ liệu từ Gemini Vision: {exc}",
+            }
+
+        normalized = self._normalize_vision_items(parsed_json, ref=ref, page_url=page_url, page_title=page_title)
+        deduped = self._deduplicate_scan(normalized)
+        deduped["model_used"] = used_model
+        res = self._finalize_scan_result(
+            deduped,
+            tier_used="vision_ram",
+            fallback_triggered=True,
+            is_login_screen=bool(normalized.get("is_login_screen")),
+        )
+        return res
+
+    def scan_portal(
+        self,
+        *,
+        page_url: str,
+        page_title: str = "",
+        html: str = "",
+        text: str = "",
+        tables: list[list[list[str]]] | None = None,
+        iframes: list[dict[str, Any]] | None = None,
+        cross_origin_iframes: int = 0,
+        image_bytes: bytes | None = None,
+        capture_ram_fn: Callable[[], bytes | None] | None = None,
+        mime_type: str = "image/png",
+        reference_date: date | None = None,
+    ) -> dict[str, Any]:
+        """2-Tier Portal Scanner:
+        - Tier 1 (DOM): Main document + all same-origin iframes.
+        - Tier 2 (Fallback Vision on RAM): If Tier 1 extracts 0 items (cross-origin iframe / SPA / Canvas),
+          automatically captures or reads RAM screenshot bytes and invokes Gemini Vision with 0 disk writes.
+        """
+        dom_res = self.scan_dom(
+            page_url=page_url,
+            page_title=page_title,
+            html=html,
+            text=text,
+            tables=tables,
+            iframes=iframes,
+            cross_origin_iframes=cross_origin_iframes,
+            reference_date=reference_date,
+        )
+        if dom_res["total_detected"] > 0:
+            return dom_res
+
+        # If clearly stuck on Login / CAPTCHA screen and there are no cross-origin iframes hiding content, report immediately
+        if dom_res.get("is_login_screen") and int(cross_origin_iframes or 0) == 0:
+            return dom_res
+
+        ram_img = image_bytes
+        if ram_img is None and capture_ram_fn is not None:
+            try:
+                ram_img = capture_ram_fn()
+            except Exception as exc:
+                return {
+                    **dom_res,
+                    "ok": False,
+                    "fallback_triggered": True,
+                    "error_code": "ram_capture_failed",
+                    "message": f"Tầng 1 (DOM) không tìm thấy bảng và không chụp được khung hình RAM cho Tầng 2: {exc}",
+                }
+
+        if ram_img:
+            fb_reason = (
+                f"Trang chứa {cross_origin_iframes} iframe khác nguồn không cho đọc DOM."
+                if cross_origin_iframes > 0
+                else "Trang SPA/khung nhìn không có bảng DOM truyền thống."
+            )
+            return self.scan_vision_ram(
+                image_bytes=ram_img,
+                mime_type=mime_type,
+                page_url=page_url,
+                page_title=page_title,
+                reference_date=reference_date,
+                fallback_reason=fb_reason,
+            )
+
+        return dom_res
 
     def get_pending_scan(self) -> dict[str, Any]:
         return {

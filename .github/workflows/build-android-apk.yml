@@ -1,0 +1,66 @@
+name: Build Android APK (Thư ký của Hoàng)
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/build-android-apk.yml"
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cài đặt Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cài đặt Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cài đặt Capacitor & đóng gói PWA sang www/
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Đồng bộ Icon Thiên hà Andromeda vào Android Launcher
+        run: |
+          for dir in android/app/src/main/res/mipmap-*; do
+            if [ -d "$dir" ]; then
+              cp -f icons/icon-512.png "$dir/ic_launcher.png" || true
+              cp -f icons/icon-512.png "$dir/ic_launcher_round.png" || true
+              cp -f icons/icon-512.png "$dir/ic_launcher_foreground.png" || true
+            fi
+          done
+
+      - name: Biên dịch file APK (assembleDebug)
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Xuất file ThuKyCuaHoang.apk lên GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThuKyCuaHoang-Android-APK
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

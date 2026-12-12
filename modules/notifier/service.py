@@ -14,6 +14,7 @@ from core.plugin_manager import AppContext
 from core.preferences import get_user_addressing
 from modules.notifier.toast import (
     build_confirm_toast_payload,
+    build_expense_toast_payload,
     build_proactive_toast_payload,
     parse_toast_arguments,
     send_windows_toast,
@@ -89,8 +90,13 @@ class NotifierService:
         self.ctx.emit_event("toast_action_handled", dict(ev))
         return ev
 
-    def handle_toast_activation(self, arguments: str, now_dt: datetime | None = None) -> dict[str, Any]:
-        """Handle Windows Toast button click strictly in RAM, update SQLite, and notify open UI."""
+    def handle_toast_activation(
+        self,
+        arguments: str,
+        now_dt: datetime | None = None,
+        inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Handle Windows Toast button & text-input callback strictly in RAM, update SQLite, and notify open UI."""
         params = parse_toast_arguments(arguments)
         action = (params.get("action") or "").strip().lower()
         if not action or action == "ack":
@@ -229,6 +235,32 @@ class NotifierService:
                 )
                 return {"handled": True, "action": "summary_reminder", "result": {"ok": True, "open_summary": want_open}, "ui_event": ev}
 
+            if action == "expense_checkin":
+                decision = (params.get("decision") or "submit").strip().lower()
+                target_date = (params.get("target_date") or now.strftime("%Y-%m-%d")).strip()[:10]
+                in_map = inputs if isinstance(inputs, dict) else {}
+                typed_text = str(
+                    in_map.get("expense_text")
+                    or params.get("expense_text")
+                    or params.get("text")
+                    or ""
+                ).strip()
+                res = proactive_svc.respond_expense_checkin(
+                    decision="no_spend" if decision == "no_spend" else "submit",
+                    text=typed_text,
+                    target_date=target_date,
+                    channel="toast",
+                    now_dt=now,
+                )
+                ev = self._record_ui_event(
+                    action="expense_checkin",
+                    category="finance",
+                    decision=str(res.get("decision") or decision),
+                    status_message=str(res.get("status_message") or "Đã cập nhật chi tiêu cuối ngày."),
+                    target_date=target_date,
+                )
+                return {"handled": True, "action": "expense_checkin", "result": res, "ui_event": ev}
+
             return {"handled": False, "action": action, "error": f"unsupported action: {action}"}
         except Exception as exc:
             logger.warning("Failed handling Windows Toast action %s: %s", action, exc)
@@ -240,6 +272,7 @@ class NotifierService:
         message: str,
         dedup_key: str | None = None,
         actions: list[dict[str, str]] | None = None,
+        inputs: list[dict[str, str]] | None = None,
     ) -> bool:
         """Send an in-process Windows Toast notification without launching a browser."""
         if dedup_key and self._already_sent(dedup_key):
@@ -252,6 +285,7 @@ class NotifierService:
                 message=message,
                 app_id=self.ctx.config.app_id,
                 actions=actions,
+                inputs=inputs,
                 display_name=self._addr()["app_title"],
                 on_activated=self.handle_toast_activation,
             )
@@ -339,6 +373,35 @@ class NotifierService:
                             st["last_summary_toast_key"] = cur_slot_key
                             proactive_svc._save_state(st)
                             dispatched.append({"type": "summary_reminder", "title": "Nhắc tổng kết ngày", "message": rem["message"]})
+            except Exception:
+                pass
+            try:
+                exp_rem = proactive_svc.check_evening_expense_reminder(now_dt=now, consume=False, channel="toast")
+                if exp_rem:
+                    dedup_key = f"expchk:{exp_rem['target_date']}:{exp_rem['slot']}"
+                    exp_payload = build_expense_toast_payload(
+                        title=exp_rem["title"],
+                        message=exp_rem["message"],
+                        target_date=exp_rem["target_date"],
+                        slot=exp_rem["slot"],
+                        placeholder=exp_rem.get("placeholder") or "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+                    )
+                    if self.notify(
+                        exp_payload["title"],
+                        exp_payload["message"],
+                        dedup_key=dedup_key,
+                        actions=exp_payload["buttons"],
+                        inputs=exp_payload["inputs"],
+                    ):
+                        proactive_svc.check_evening_expense_reminder(now_dt=now, consume=True, channel="toast")
+                        dispatched.append(
+                            {
+                                "type": "expense_checkin",
+                                "slot": exp_rem["slot"],
+                                "title": exp_payload["title"],
+                                "message": exp_payload["message"],
+                            }
+                        )
             except Exception:
                 pass
             try:

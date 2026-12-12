@@ -1337,3 +1337,421 @@ def test_v219_ui_financial_statement_office_shortcuts_and_no_quick_cmd(isolated_
     for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
         assert raw_emoji not in index_html
         assert raw_emoji not in app_js
+
+
+def test_portal_two_tier_dom_iframes_weekly_matrix_and_vision_ram_fallback(isolated_app) -> None:
+    import base64
+    import io
+    import json
+    import httpx
+    from PIL import Image
+    from modules.capture.gemini_client import GeminiConfigStore
+
+    client, ctx, tmp = isolated_app
+    portal_svc = ctx.get_service("portal")
+    today_d = date.today()
+    d_iso = today_d.isoformat()
+    d_vn = today_d.strftime("%d/%m/%Y")
+
+    # 1. Config & preset URL persistence (https://portal.ut.edu.vn & https://sv.ut.edu.vn)
+    cfg0 = client.get("/api/portal/config").json()
+    assert cfg0["portal_url"] == "https://portal.ut.edu.vn"
+    assert "https://portal.ut.edu.vn" in cfg0["preset_urls"]
+    assert "https://sv.ut.edu.vn" in cfg0["preset_urls"]
+
+    saved_cfg = client.post("/api/portal/config", json={"portal_url": "https://sv.ut.edu.vn"}).json()
+    assert saved_cfg["ok"] is True and saved_cfg["portal_url"] == "https://sv.ut.edu.vn"
+    assert client.get("/api/preferences").json()["portal"]["url"] == "https://sv.ut.edu.vn"
+
+    # 2. Tier 1 (DOM + same-origin iframe containing a 2D Weekly Timetable Matrix: Thứ 2 .. Chủ nhật)
+    iframe_matrix_html = f"""
+    <table>
+      <tr><th>Ca học</th><th>Thứ 2 ({d_vn})</th><th>Thứ 3</th><th>Thứ 4</th></tr>
+      <tr>
+        <td>Sáng</td>
+        <td>
+          <div class="lich-item">Hệ điều hành<br/>Tiết: 1 - 3<br/>Phòng: B204<br/>GV: TS. Minh</div>
+          <div class="lich-item">Triết học Mác-Lênin<br/>Tiết: 4 - 6<br/>Phòng: E-learning</div>
+        </td>
+        <td>-</td>
+        <td>-</td>
+      </tr>
+    </table>
+    """
+    t1_res = client.post(
+        "/api/portal/scan-dom",
+        json={
+            "page_url": "https://sv.ut.edu.vn/lich-theo-tuan.html",
+            "page_title": "Lịch học theo tuần",
+            "html": "<html><body><div id='spa-shell'></div></body></html>",
+            "iframes": [{"url": "https://sv.ut.edu.vn/frame-tkb", "html": iframe_matrix_html}],
+        },
+    ).json()
+    assert t1_res["ok"] is True
+    assert t1_res["tier_used"] == "dom"
+    assert t1_res["fallback_triggered"] is False
+    assert len(t1_res["schedule_items"]) == 2
+    os_cls = next(x for x in t1_res["schedule_items"] if "Hệ điều hành" in x["title"])
+    el_cls = next(x for x in t1_res["schedule_items"] if "Triết học" in x["title"])
+    assert os_cls["location"] == "B204" and os_cls["is_elearning"] is False and os_cls["start_time"] == "06:45"
+    assert el_cls["location"] == "E-learning" and el_cls["is_elearning"] is True and el_cls["start_time"] is None
+
+    # 3. Tier 2 escalation without Gemini Key -> clear explicit error (never silent)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (15, 23, 42)).save(buf, format="PNG")
+    ram_png_bytes = buf.getvalue()
+    ram_b64 = base64.b64encode(ram_png_bytes).decode("ascii")
+
+    no_key_res = client.post(
+        "/api/portal/scan-dom",
+        json={
+            "page_url": "https://portal.ut.edu.vn/tkb-spa",
+            "page_title": "Cổng sinh viên SPA",
+            "html": "<html><body><iframe src='https://other.ut.edu.vn/tkb'></iframe></body></html>",
+            "cross_origin_iframes": 1,
+            "image_base64": ram_b64,
+        },
+    ).json()
+    assert no_key_res["ok"] is False
+    assert no_key_res["tier_used"] == "vision_ram"
+    assert no_key_res["fallback_triggered"] is True
+    assert "Gemini API Key" in no_key_res["message"]
+
+    # 4. Tier 2 (RAM Gemini Vision fallback with MockTransport — 0 files written to disk)
+    GeminiConfigStore(ctx.config.gemini_secret_path).save(api_key="AIzaSyTestPortalVisionKey12345", enabled=True)
+    vision_payload = {
+        "is_login_screen": False,
+        "page_summary": "Thời khóa biểu & Công nợ học phí",
+        "schedule_items": [
+            {
+                "title": "Mạng máy tính",
+                "target_date": d_iso,
+                "start_time": "12:30",
+                "end_time": "15:00",
+                "location": "C305",
+                "is_elearning": False,
+                "is_exam": False,
+                "notes": "GV: ThS. Tuấn",
+            },
+            {
+                "title": "Tiếng Anh chuyên ngành",
+                "target_date": d_iso,
+                "start_time": "18:00",
+                "end_time": "20:00",
+                "location": "E-learning",
+                "is_elearning": True,
+                "is_exam": False,
+            },
+            {
+                "title": "Thi cuối kỳ Cơ sở dữ liệu",
+                "target_date": d_iso,
+                "start_time": "15:10",
+                "end_time": "16:40",
+                "location": "A102",
+                "is_elearning": False,
+                "is_exam": True,
+            },
+        ],
+        "announcements": [{"title": "Thông báo mở lớp học phần HK2", "content": "Thông báo mở lớp học phần HK2 năm học mới", "date": d_iso}],
+        "tuition_items": [{"description": "Học phí HK2 2026-2027", "amount": 5800000}],
+    }
+
+    def _mock_gemini_handler(request: httpx.Request) -> httpx.Response:
+        req_json = json.loads(request.content.decode("utf-8"))
+        # Verify screenshot was sent purely via inlineData in RAM
+        parts = req_json["contents"][0]["parts"]
+        assert any("inlineData" in p and p["inlineData"]["data"] == ram_b64 for p in parts)
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(vision_payload, ensure_ascii=False)}]}}]},
+        )
+
+    portal_svc.gemini_transport = httpx.MockTransport(_mock_gemini_handler)
+    captures_before = list(ctx.config.captures_dir.glob("*"))
+
+    t2_res = client.post(
+        "/api/portal/scan-dom",
+        json={
+            "page_url": "https://portal.ut.edu.vn/tkb-spa",
+            "page_title": "Cổng sinh viên SPA",
+            "html": "<html><body><div id='canvas-only'></div></body></html>",
+            "cross_origin_iframes": 1,
+            "image_base64": ram_b64,
+        },
+    ).json()
+    captures_after = list(ctx.config.captures_dir.glob("*"))
+    assert captures_after == captures_before  # Strictly 0 image files written to disk!
+    assert t2_res["ok"] is True
+    assert t2_res["tier_used"] == "vision_ram"
+    assert t2_res["fallback_triggered"] is True
+    assert len(t2_res["schedule_items"]) == 3
+    assert len(t2_res["tuition_items"]) == 1
+
+    apply_t2 = client.post("/api/portal/apply").json()
+    assert apply_t2["saved_schedule_count"] == 3
+    assert apply_t2["saved_tuition_count"] == 1
+
+    # Re-scanning identical screen via Tier 2 Vision -> 100% deduplicated
+    t2_dup = client.post(
+        "/api/portal/scan-dom",
+        json={
+            "page_url": "https://portal.ut.edu.vn/tkb-spa",
+            "page_title": "Cổng sinh viên SPA",
+            "html": "<html><body></body></html>",
+            "cross_origin_iframes": 1,
+            "image_base64": ram_b64,
+        },
+    ).json()
+    assert t2_dup["new_count"] == 0
+    assert t2_dup["duplicate_count"] >= 5
+
+
+def test_evening_expense_reminder_21h_22h_and_windows_toast_text_input(isolated_app) -> None:
+    from modules.notifier.toast import build_expense_toast_payload
+
+    client, ctx, _tmp = isolated_app
+    proactive = ctx.get_service("proactive")
+    notifier = ctx.get_service("notifier")
+    today_d = date.today()
+    d_iso = today_d.isoformat()
+
+    # 1. Verify schedule gates: <21:00 -> None; 21:00 -> #1; 21:35 -> None; 22:00 -> #2; 22:45 & 23:10 -> None
+    assert proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 20, 45), consume=True) is None
+
+    r1 = proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 21, 0), consume=True)
+    assert r1 is not None
+    assert r1["slot"] == "21:00" and r1["reminder_number"] == 1
+    assert r1["message"] == "Anh Hoàng hôm nay đã chi tiêu những gì rồi?"
+
+    # Does not repeat inside the 21:xx hour
+    assert proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 21, 35), consume=True) is None
+
+    # Unanswered -> asks 2nd (and final) time at 22:00
+    r2 = proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 22, 0), consume=True)
+    assert r2 is not None
+    assert r2["slot"] == "22:00" and r2["reminder_number"] == 2
+
+    # Max 2 reached -> never asks a 3rd time
+    assert proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 22, 40), consume=True) is None
+    assert proactive.check_evening_expense_reminder(now_dt=datetime(today_d.year, today_d.month, today_d.day, 23, 5), consume=True) is None
+
+    # 2. Verify native WinRT Toast XML has <input type="text"> + Gửi ghi nhận + Hôm nay không chi & 0 URLs
+    toast_payload = build_expense_toast_payload(
+        title=r1["title"],
+        message=r1["message"],
+        target_date=d_iso,
+        slot="21:00",
+    )
+    xml_str = toast_payload["xml_preview"]
+    assert '<input id="expense_text" type="text"' in xml_str
+    assert 'content="Gửi ghi nhận"' in xml_str
+    assert 'hint-inputId="expense_text"' in xml_str
+    assert 'content="Hôm nay không chi"' in xml_str
+    assert "http://" not in xml_str and "https://" not in xml_str
+
+    # 3. Simulate next day: user replies directly on 21:00 Windows Toast with "ăn trưa 45k tiền mặt, gửi xe 5k"
+    next_d = today_d + timedelta(days=1)
+    next_iso = next_d.isoformat()
+    client.patch("/api/preferences", json={"profile": {"user_name": "Lan", "gender": "female"}})
+
+    r_next_21 = proactive.check_evening_expense_reminder(
+        now_dt=datetime(next_d.year, next_d.month, next_d.day, 21, 2),
+        consume=True,
+    )
+    assert r_next_21 is not None
+    assert r_next_21["message"] == "Chị Lan hôm nay đã chi tiêu những gì rồi?"
+
+    cb_res = notifier.handle_toast_activation(
+        f"action=expense_checkin&decision=submit&channel=toast&target_date={next_iso}&slot=21:00",
+        now_dt=datetime(next_d.year, next_d.month, next_d.day, 21, 3),
+        inputs={"expense_text": "ăn trưa 45k tiền mặt, gửi xe 5k"},
+    )
+    assert cb_res["handled"] is True
+    assert cb_res["result"]["ok"] is True
+    assert cb_res["result"]["saved_count"] == 2
+    assert cb_res["result"]["total_amount"] == 50_000.0
+
+    # Immediately stopped: 22:00 reminder on BOTH toast and in-app channels returns None!
+    assert proactive.check_evening_expense_reminder(
+        now_dt=datetime(next_d.year, next_d.month, next_d.day, 22, 0),
+        consume=True,
+        channel="toast",
+    ) is None
+    assert proactive.check_evening_expense_reminder(
+        now_dt=datetime(next_d.year, next_d.month, next_d.day, 22, 0),
+        consume=True,
+        channel="in_app",
+    ) is None
+
+    # Verify transactions landed in Tab Tài chính (3 buckets) with Tiền mặt matched for 45k
+    dash = client.get(f"/api/finance/dashboard?scope=day&date={next_iso}").json()
+    txs = dash["transactions"]
+    assert len(txs) == 2
+    lunch_tx = next(t for t in txs if round(t["amount"]) == 45_000)
+    park_tx = next(t for t in txs if round(t["amount"]) == 5_000)
+    assert lunch_tx["tx_type"] == "expense_consumption"
+    assert "Tiền mặt" in lunch_tx["account_name"]
+    assert park_tx["tx_type"] == "expense_consumption"
+
+
+def test_andromeda_icon_sync_and_custom_root_png_override(tmp_path) -> None:
+    from PIL import Image
+    from core.andromeda_icon import sync_andromeda_icons
+
+    # 1. Fallback generation when root andromeda_icon.png is absent
+    res_fb = sync_andromeda_icons(tmp_path)
+    assert res_fb["ok"] is True
+    assert res_fb["source"] == "andromeda_fallback"
+    assert (tmp_path / "assets" / "icon.ico").exists()
+    assert (tmp_path / "assets" / "icon.png").exists()
+    assert (tmp_path / "mobile" / "icons" / "icon-192.png").exists()
+    assert (tmp_path / "mobile" / "icons" / "icon-512.png").exists()
+    with Image.open(tmp_path / "mobile" / "icons" / "icon-192.png") as im192:
+        assert im192.size == (192, 192)
+    with Image.open(tmp_path / "mobile" / "icons" / "icon-512.png") as im512:
+        assert im512.size == (512, 512)
+
+    # 2. Custom andromeda_icon.png placed at project root overrides and syncs all outputs
+    custom_src = tmp_path / "andromeda_icon.png"
+    Image.new("RGBA", (600, 600), (88, 28, 135, 255)).save(custom_src, format="PNG")
+    res_custom = sync_andromeda_icons(tmp_path)
+    assert res_custom["ok"] is True
+    assert res_custom["source"] == "andromeda_icon.png"
+    with Image.open(tmp_path / "assets" / "icon.png") as out_im:
+        assert out_im.size == (512, 512)
+        assert out_im.getpixel((256, 256))[:3] == (88, 28, 135)
+
+
+def test_laptop_mobile_two_way_json_sync_and_pwa_capacitor_bundle(isolated_app) -> None:
+    import json
+    import shutil
+    import subprocess
+
+    client, _ctx, tmp = isolated_app
+    root_dir = Path(__file__).resolve().parent.parent
+    today_iso = date.today().isoformat()
+
+    # 1. Verify Mobile PWA, Capacitor & GitHub Actions APK files + MOBILE_GUIDE.md (< 30 lines)
+    assert (root_dir / "mobile" / "manifest.json").exists()
+    assert (root_dir / "mobile" / "service-worker.js").exists()
+    assert (root_dir / "mobile" / "db.js").exists()
+    assert (root_dir / "mobile" / "capacitor.config.json").exists()
+    assert (root_dir / "mobile" / "package.json").exists()
+    assert (root_dir / ".github" / "workflows" / "build-android-apk.yml").exists()
+    guide_lines = (root_dir / "MOBILE_GUIDE.md").read_text(encoding="utf-8").strip().splitlines()
+    assert 3 <= len(guide_lines) < 30
+
+    manifest = json.loads((root_dir / "mobile" / "manifest.json").read_text(encoding="utf-8"))
+    icon_sizes = {ic["sizes"] for ic in manifest["icons"]}
+    assert "192x192" in icon_sizes and "512x512" in icon_sizes
+
+    # 2. Seed Laptop SQLite data across Schedule, Goals, Notes, and Finance
+    g_res = client.post("/api/goals/items", json={"title": "Đạt GPA 3.8", "scope": "week", "priority": 5}).json()
+    gid = g_res["id"]
+    client.post(
+        "/api/scheduler/items",
+        json={
+            "title": "Ôn Giải tích trên Laptop",
+            "target_date": today_iso,
+            "start_time": "08:30",
+            "end_time": "10:00",
+            "goal_id": gid,
+        },
+    )
+    client.post("/api/journal/daily-notes", json={"note_date": today_iso, "content": "Ghi chú từ Laptop"})
+    client.post(
+        "/api/finance/transactions",
+        json={"tx_type": "expense_consumption", "amount": 55000, "description": "Ăn sáng Laptop", "tx_date": today_iso},
+    )
+
+    laptop_export = client.get("/api/backup/export").json()
+    laptop_json_file = tmp / "laptop_export.json"
+    mobile_json_file = tmp / "mobile_export.json"
+    laptop_json_file.write_text(json.dumps(laptop_export, ensure_ascii=False), encoding="utf-8")
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_script = f"""
+        const fs = require('fs');
+        const db = require({json.dumps(str(root_dir / 'mobile' / 'db.js'))});
+        const laptopData = JSON.parse(fs.readFileSync({json.dumps(str(laptop_json_file))}, 'utf8'));
+        const empty = db.createEmptySnapshot();
+        const merged = db.mergeBackupIntoSnapshot(empty, laptopData);
+        if (merged.snapshot.tables.schedule_items.length < 1) throw new Error('Missing laptop schedule');
+        if (merged.snapshot.tables.finance_transactions.length < 1) throw new Error('Missing laptop tx');
+
+        // Add new items created on Mobile phone
+        const now = db.utcNowIso();
+        merged.snapshot.tables.schedule_items.push({{
+          id: db.nextId(merged.snapshot.tables.schedule_items),
+          title: 'Đọc tài liệu trên Điện thoại',
+          item_type: 'elearning',
+          target_date: {json.dumps(today_iso)},
+          start_time: null,
+          end_time: null,
+          duration_minutes: 45,
+          priority: 4,
+          status: 'pending',
+          source: 'mobile_pwa',
+          goal_id: merged.snapshot.tables.goals[0].id,
+          location: 'E-learning',
+          notes: '',
+          fingerprint: db.makeFingerprint('Đọc tài liệu trên Điện thoại', {json.dumps(today_iso)}, null),
+          created_at: now,
+          updated_at: now
+        }});
+        merged.snapshot.tables.daily_notes.push({{
+          id: db.nextId(merged.snapshot.tables.daily_notes),
+          note_date: {json.dumps(today_iso)},
+          content: 'Ghi chú nhanh trên iPhone PWA',
+          created_at: now,
+          updated_at: now
+        }});
+        merged.snapshot.tables.finance_transactions.push({{
+          id: db.nextId(merged.snapshot.tables.finance_transactions),
+          tx_date: {json.dumps(today_iso)},
+          tx_type: 'expense_consumption',
+          amount: 35000,
+          account_id: merged.snapshot.tables.finance_accounts[0].id,
+          target_account_id: null,
+          debt_id: null,
+          description: 'Cà phê Mobile PWA',
+          source: 'mobile_pwa',
+          undo_meta_json: '',
+          created_at: now
+        }});
+
+        const mobileOut = db.buildExportPayloadFromSnapshot(merged.snapshot);
+        fs.writeFileSync({json.dumps(str(mobile_json_file))}, JSON.stringify(mobileOut), 'utf8');
+        """
+        proc = subprocess.run([node_bin, "-e", js_script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Mobile JS sync failed: {proc.stderr}"
+        mobile_payload = json.loads(mobile_json_file.read_text(encoding="utf-8"))
+    else:
+        # Fallback if Node is absent on CI machine: construct Mobile-schema export directly
+        mobile_payload = json.loads(json.dumps(laptop_export))
+        mobile_payload["tables"]["daily_notes"].append(
+            {"id": 99, "note_date": today_iso, "content": "Ghi chú nhanh trên iPhone PWA", "created_at": "2026-12-12T10:00:00+00:00", "updated_at": "2026-12-12T10:00:00+00:00"}
+        )
+
+    # 3. Import Mobile JSON back into Laptop -> lossless merge + 100% idempotent on repeat import
+    restore1 = client.post("/api/backup/restore", json=mobile_payload).json()
+    assert restore1["ok"] is True
+    assert restore1["total_restored"] >= 1
+
+    notes_after = client.get("/api/journal/daily-notes").json()["items"]
+    assert any(n["content"] == "Ghi chú từ Laptop" for n in notes_after)
+    assert any(n["content"] == "Ghi chú nhanh trên iPhone PWA" for n in notes_after)
+
+    if node_bin:
+        tl_after = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+        assert any(b["title"] == "Ôn Giải tích trên Laptop" for b in tl_after["timeline"])
+        assert any(u["title"] == "Đọc tài liệu trên Điện thoại" for u in tl_after["untimed_tasks"])
+        dash_after = client.get(f"/api/finance/dashboard?scope=day&date={today_iso}").json()
+        descs = {t["description"] for t in dash_after["transactions"]}
+        assert "Ăn sáng Laptop" in descs and "Cà phê Mobile PWA" in descs
+
+    restore2 = client.post("/api/backup/restore", json=mobile_payload).json()
+    assert restore2["ok"] is True
+    for data_tbl in ("goals", "schedule_items", "daily_notes", "finance_accounts", "finance_transactions", "finance_debts"):
+        assert restore2["restored_counts"][data_tbl] == 0

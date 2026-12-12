@@ -1951,6 +1951,195 @@ class ProactiveService:
             }
         return None
 
+    # ==================== 5B. END-OF-DAY EXPENSE REMINDER (21:00 & 22:00, MAX 2X, AUTO-STOP ON REPLY) ====================
+    def is_expense_checkin_confirmed(self, target_date: str | None = None, now_dt: datetime | None = None) -> bool:
+        now = now_dt or datetime.now()
+        d_str = (target_date or now.strftime("%Y-%m-%d"))[:10]
+        st = self._load_state()
+        answered = dict(st.get("expense_checkin_answered") or {})
+        return bool(answered.get(d_str))
+
+    def check_evening_expense_reminder(
+        self,
+        now_dt: datetime | None = None,
+        consume: bool = True,
+        channel: str = "toast",
+    ) -> dict[str, Any] | None:
+        """Ask at most 2 times (at 21:00 and 22:00) if today's expenses have not been confirmed; stop immediately once answered."""
+        now = now_dt or datetime.now()
+        if now.hour not in (21, 22):
+            return None
+
+        today_str = now.strftime("%Y-%m-%d")
+        st = self._load_state()
+        answered = dict(st.get("expense_checkin_answered") or {})
+        if answered.get(today_str):
+            return None
+
+        slot = "21:00" if now.hour == 21 else "22:00"
+        state_key = "expense_inapp_slots" if channel == "in_app" else "expense_toast_slots"
+        slots_by_day = dict(st.get(state_key) or {})
+        sent_slots = list(slots_by_day.get(today_str) or [])
+        if slot in sent_slots or len(sent_slots) >= 2:
+            return None
+
+        rem_num = len(sent_slots) + 1
+        if consume:
+            sent_slots.append(slot)
+            slots_by_day[today_str] = sent_slots[:2]
+            # Keep only recent 14 days of slot tracking metadata
+            if len(slots_by_day) > 14:
+                for k in sorted(slots_by_day.keys())[:-14]:
+                    slots_by_day.pop(k, None)
+            st[state_key] = slots_by_day
+            self._save_state(st)
+
+        addr = self._addr()
+        return {
+            "type": "expense_checkin",
+            "slot": slot,
+            "target_date": today_str,
+            "reminder_number": rem_num,
+            "max_reminders": 2,
+            "title": "Ghi nhận chi tiêu cuối ngày",
+            "message": f"{addr['full_address_cap']} hôm nay đã chi tiêu những gì rồi?",
+            "placeholder": "VD: ăn trưa 45k tiền mặt, gửi xe 5k",
+        }
+
+    def respond_expense_checkin(
+        self,
+        *,
+        decision: str = "submit",
+        text: str = "",
+        target_date: str | None = None,
+        channel: str = "in_app",
+        now_dt: datetime | None = None,
+        gemini_transport: Any = None,
+    ) -> dict[str, Any]:
+        """Process direct text reply or 'no_spend' from Windows Toast / In-App card, split into 3 buckets, and stop reminders."""
+        from modules.capture.gemini_client import GeminiConfigStore
+        from modules.finance.parser import parse_finance_with_ai_or_rules
+
+        now = now_dt or datetime.now()
+        d_str = (target_date or now.strftime("%Y-%m-%d"))[:10]
+        dec = (decision or "submit").strip().lower()
+        clean_text = (text or "").strip()
+
+        no_spend_phrases = {"0", "0k", "0đ", "0d", "khong", "không", "không chi", "khong chi", "hôm nay không chi", "chưa chi", "ko", "ko chi"}
+        if dec in ("no_spend", "none", "zero") or clean_text.lower() in no_spend_phrases:
+            st = self._load_state()
+            answered = dict(st.get("expense_checkin_answered") or {})
+            answered[d_str] = {
+                "decision": "no_spend",
+                "channel": channel,
+                "saved_count": 0,
+                "answered_at": now.isoformat(timespec="seconds"),
+            }
+            if len(answered) > 30:
+                for k in sorted(answered.keys())[:-30]:
+                    answered.pop(k, None)
+            st["expense_checkin_answered"] = answered
+            self._save_state(st)
+            return {
+                "ok": True,
+                "confirmed": True,
+                "decision": "no_spend",
+                "target_date": d_str,
+                "saved_count": 0,
+                "total_amount": 0.0,
+                "transactions": [],
+                "status_message": "Đã ghi nhận hôm nay không phát sinh chi tiêu.",
+            }
+
+        if not clean_text:
+            return {
+                "ok": False,
+                "confirmed": False,
+                "decision": "submit",
+                "target_date": d_str,
+                "saved_count": 0,
+                "total_amount": 0.0,
+                "transactions": [],
+                "status_message": "Chưa có nội dung chi tiêu. Hãy nhập ví dụ «ăn trưa 45k tiền mặt, gửi xe 5k» hoặc chọn «Hôm nay không chi».",
+            }
+
+        finance_svc = self.ctx.get_service("finance")
+        if finance_svc is None:
+            raise RuntimeError("Module Tài chính chưa sẵn sàng.")
+
+        accounts = finance_svc.list_accounts()
+        cfg_store = GeminiConfigStore(self.ctx.config.gemini_secret_path)
+        parsed = parse_finance_with_ai_or_rules(
+            clean_text,
+            accounts=accounts,
+            default_date=d_str,
+            gemini_config_store=cfg_store,
+            transport=gemini_transport,
+        )
+        items = parsed.get("finance_items") or []
+        if not items:
+            return {
+                "ok": False,
+                "confirmed": False,
+                "decision": "submit",
+                "target_date": d_str,
+                "saved_count": 0,
+                "total_amount": 0.0,
+                "transactions": [],
+                "status_message": f"Chưa nhận diện được số tiền từ «{clean_text[:80]}». Hãy ghi kèm số tiền (vd: ăn trưa 45k, gửi xe 5k).",
+            }
+
+        saved_txs: list[dict[str, Any]] = []
+        total_amt = 0.0
+        src_tag = "toast_expense" if channel == "toast" else "proactive_expense"
+        for it in items:
+            amt = float(it.get("amount") or 0.0)
+            if amt <= 0:
+                continue
+            res_tx = finance_svc.create_transaction(
+                tx_type=str(it.get("tx_type") or "expense_consumption"),
+                amount=amt,
+                account_id=it.get("account_id"),
+                target_account_id=it.get("target_account_id"),
+                counterparty=str(it.get("counterparty") or ""),
+                description=str(it.get("description") or clean_text)[:240],
+                tx_date=str(it.get("tx_date") or d_str)[:10],
+                source=src_tag,
+                prevent_duplicate=True,
+            )
+            tx_obj = res_tx.get("transaction")
+            if tx_obj:
+                saved_txs.append(tx_obj)
+                total_amt += amt
+
+        st = self._load_state()
+        answered = dict(st.get("expense_checkin_answered") or {})
+        answered[d_str] = {
+            "decision": "submit",
+            "channel": channel,
+            "saved_count": len(saved_txs),
+            "total_amount": round(total_amt, 2),
+            "answered_at": now.isoformat(timespec="seconds"),
+        }
+        if len(answered) > 30:
+            for k in sorted(answered.keys())[:-30]:
+                answered.pop(k, None)
+        st["expense_checkin_answered"] = answered
+        self._save_state(st)
+
+        fmt_total = f"{int(round(total_amt)):,}".replace(",", ".") + "đ"
+        return {
+            "ok": True,
+            "confirmed": True,
+            "decision": "submit",
+            "target_date": d_str,
+            "engine": parsed.get("engine", "local_rules"),
+            "saved_count": len(saved_txs),
+            "total_amount": round(total_amt, 2),
+            "transactions": saved_txs,
+            "status_message": f"Đã lưu {len(saved_txs)} giao dịch ({fmt_total}) vào Tab Tài chính.",
+        }
+
     # ==================== 6. COMPACT MOOD / EMOTION TRACKING ====================
     def get_mood_catalog(self) -> dict[str, Any]:
         """Return the 5 mood groups (29 Vietnamese nuanced words) and 4 intensities."""
@@ -2703,6 +2892,16 @@ class ProactiveService:
                     **base_resp,
                     "should_prompt": True,
                     "prompt": nap_sug,
+                }
+
+        # Priority 1D: End-of-Day Expense Check-in (21:00 & 22:00, max 2x/day, synced with Windows Toast)
+        if not force_status:
+            exp_rem = self.check_evening_expense_reminder(now_dt=now, consume=True, channel="in_app")
+            if exp_rem:
+                return {
+                    **base_resp,
+                    "should_prompt": True,
+                    "prompt": exp_rem,
                 }
 
         # HARD COOLDOWN GATE: before next_prompt_at, strictly FORBID popping up another prompt unless forced!

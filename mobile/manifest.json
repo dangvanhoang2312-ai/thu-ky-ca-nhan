@@ -1,0 +1,26 @@
+{
+  "name": "Thư ký của Hoàng",
+  "short_name": "Thư ký",
+  "description": "Trợ lý cá nhân cục bộ (Lịch trình, Hiệu suất, Ghi chú, Tài chính) — Offline IndexedDB & đồng bộ JSON 2 chiều với Laptop.",
+  "lang": "vi",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

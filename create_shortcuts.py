@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from core.andromeda_icon import sync_andromeda_icons
 from core.win_icon import APP_USER_MODEL_ID, refresh_shell_icon_cache
 
 
@@ -26,17 +27,27 @@ def get_shortcut_targets(project_dir: Path | None = None, include_desktop_and_st
         # Resolve standard Desktop & Start Menu Programs directories reliably
         desktop = Path(os.path.expandvars(r"%USERPROFILE%\Desktop"))
         start_programs = Path(os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"))
-        if not desktop.exists():
-            desktop = Path.home() / "Desktop"
-        if not start_programs.exists():
-            start_programs = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        try:
+            if not desktop.exists():
+                desktop = Path.home() / "Desktop"
+        except OSError:
+            pass
+        try:
+            if not start_programs.exists():
+                start_programs = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        except OSError:
+            pass
         targets.extend([desktop / VN_SHORTCUT_NAME, start_programs / VN_SHORTCUT_NAME])
     return targets
 
 
 def create_windows_shortcuts(project_dir: Path | None = None, include_desktop_and_start_menu: bool = True) -> list[Path]:
-    """Generate silent pythonw.exe shortcuts pointing to the current project directory."""
+    """Generate silent pythonw.exe shortcuts pointing to the current project directory with Andromeda icon."""
     proj = (project_dir or Path(__file__).resolve().parent).resolve()
+    try:
+        sync_andromeda_icons(proj, only_if_needed=False)
+    except Exception:
+        pass
     pythonw = proj / ".venv" / "Scripts" / "pythonw.exe"
     vbs = proj / "launch_silent.vbs"
     icon_path = proj / "assets" / "icon.ico"
@@ -112,9 +123,12 @@ def create_windows_shortcuts(project_dir: Path | None = None, include_desktop_an
 
         created: list[Path] = []
         for dest in get_shortcut_targets(proj, include_desktop_and_start_menu=include_desktop_and_start_menu):
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ascii_tmp_lnk, dest)
-            created.append(dest)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ascii_tmp_lnk, dest)
+                created.append(dest)
+            except OSError:
+                continue
         refresh_shell_icon_cache()
         return created
 

@@ -14,17 +14,27 @@ def _create_tray_image():
     from pathlib import Path
     from PIL import Image, ImageDraw
 
-    icon_png = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.png"
-    if icon_png.exists():
-        try:
-            return Image.open(icon_png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
-        except Exception:
-            pass
+    proj_root = Path(__file__).resolve().parent.parent.parent
+    for candidate in (proj_root / "andromeda_icon.png", proj_root / "assets" / "icon.png"):
+        if candidate.exists():
+            try:
+                return Image.open(candidate).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            except Exception:
+                pass
 
-    img = Image.new("RGBA", (64, 64), (11, 17, 32, 255))
+    try:
+        from core.andromeda_icon import render_fallback_andromeda_png
+
+        return render_fallback_andromeda_png(size=64)
+    except Exception:
+        pass
+
+    img = Image.new("RGBA", (64, 64), (7, 11, 28, 255))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(14, 165, 233, 255))
-    draw.polygon([(32, 14), (48, 23), (48, 41), (32, 50), (16, 41), (16, 23)], outline=(255, 255, 255, 255), width=3)
+    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(15, 23, 56, 255), outline=(99, 179, 237, 220), width=2)
+    draw.ellipse((10, 22, 54, 42), outline=(168, 85, 247, 230), width=3)
+    draw.ellipse((16, 25, 48, 39), outline=(56, 189, 248, 240), width=2)
+    draw.ellipse((26, 27, 38, 37), fill=(254, 240, 138, 255))
     return img
 
 

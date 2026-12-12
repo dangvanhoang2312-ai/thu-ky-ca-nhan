@@ -78,7 +78,7 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         },
     },
     "portal": {
-        "url": "https://portal.edu.ut.edu.vn",
+        "url": "https://portal.ut.edu.vn",
     },
 }
 
@@ -277,11 +277,13 @@ def sanitize_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         },
     }
 
-    # 12. School Portal URL
+    # 12. School Portal URL (auto-migrate legacy broken default subdomain to https://portal.ut.edu.vn)
     portal_cfg = merged.get("portal") if isinstance(merged.get("portal"), dict) else {}
-    raw_portal_url = str(portal_cfg.get("url") or "https://portal.edu.ut.edu.vn").strip()[:300]
+    raw_portal_url = str(portal_cfg.get("url") or "https://portal.ut.edu.vn").strip()[:300]
+    if raw_portal_url.rstrip("/").lower() == "https://portal.edu.ut.edu.vn":
+        raw_portal_url = "https://portal.ut.edu.vn"
     if not re.match(r"^https?://[^\s]+$", raw_portal_url, re.IGNORECASE):
-        raw_portal_url = "https://portal.edu.ut.edu.vn"
+        raw_portal_url = "https://portal.ut.edu.vn"
     merged["portal"] = {
         "url": raw_portal_url,
     }

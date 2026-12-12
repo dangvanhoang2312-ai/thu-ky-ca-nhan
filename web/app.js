@@ -6387,7 +6387,7 @@ function populatePreferencesForm(prefs) {
   setVal("pref-budget-liability", Number(mb.expense_liability || 0));
   updatePrivacyButtonLabel();
 
-  const portalUrl = (prefs.portal || {}).url || "https://portal.edu.ut.edu.vn";
+  const portalUrl = (prefs.portal || {}).url || "https://portal.ut.edu.vn";
   setVal("pref-portal-url", portalUrl);
   const pfUrl = document.getElementById("portal-fallback-url");
   if (pfUrl) pfUrl.value = portalUrl;
@@ -6450,7 +6450,7 @@ function collectPreferencesFromUI() {
       },
     },
     portal: {
-      url: String(val("pref-portal-url", "https://portal.edu.ut.edu.vn")).trim() || "https://portal.edu.ut.edu.vn",
+      url: String(val("pref-portal-url", "https://portal.ut.edu.vn")).trim() || "https://portal.ut.edu.vn",
     },
   };
 }
@@ -6710,7 +6710,7 @@ function setupPreferencesHandlers() {
 
   document.getElementById("btn-save-portal-url")?.addEventListener("click", (e) =>
     withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
-      const urlVal = (document.getElementById("pref-portal-url")?.value || "").trim() || "https://portal.edu.ut.edu.vn";
+      const urlVal = (document.getElementById("pref-portal-url")?.value || "").trim() || "https://portal.ut.edu.vn";
       try {
         const updated = await api("/api/preferences", {
           method: "PATCH",
@@ -6724,6 +6724,29 @@ function setupPreferencesHandlers() {
       }
     })
   );
+
+  document.querySelectorAll("[data-portal-preset]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const presetUrl = btn.getAttribute("data-portal-preset") || "https://portal.ut.edu.vn";
+      setVal("pref-portal-url", presetUrl);
+      const pfUrl = document.getElementById("portal-fallback-url");
+      if (pfUrl) pfUrl.value = presetUrl;
+      const pfLink = document.getElementById("portal-open-tab-link");
+      if (pfLink) pfLink.href = presetUrl;
+      try {
+        const res = await api("/api/portal/config", {
+          method: "POST",
+          body: JSON.stringify({ portal_url: presetUrl }),
+        });
+        if (state.prefs) {
+          state.prefs.portal = { url: res.portal_url || presetUrl };
+        }
+        showBanner(`Đã chọn & lưu link Portal: ${res.portal_url || presetUrl}`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+  });
 }
 
 async function loadStorageStats() {
@@ -7464,6 +7487,23 @@ function renderProactiveCornerCard() {
         <button type="button" class="btn btn-ghost btn-xs" onclick="dismissProactiveCard()">Để lát nữa</button>
       </div>
     `;
+  } else if (prompt.type === "expense_checkin") {
+    bodyHtml = `
+      <div class="proactive-corner-msg">${esc(prompt.message)}</div>
+      <div style="margin:6px 0;">
+        <input
+          type="text"
+          id="proactive-expense-input"
+          placeholder="${esc(prompt.placeholder || "VD: ăn trưa 45k tiền mặt, gửi xe 5k")}"
+          style="width:100%;font-size:12.5px;padding:6px 9px;border-radius:7px;border:1px solid var(--border);background:var(--bg-elevated, #0f172a);color:var(--text);"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();submitProactiveExpenseCheckin('submit');}"
+        />
+      </div>
+      <div class="proactive-btn-grid">
+        <button type="button" class="btn btn-primary btn-xs" data-kbd-confirm="true" onclick="submitProactiveExpenseCheckin('submit')">Gửi ghi nhận</button>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="submitProactiveExpenseCheckin('no_spend')">Hôm nay không chi</button>
+      </div>
+    `;
   } else if (prompt.type === "mood_check") {
     const picked = Array.isArray(state.proactiveMoodSelectedWords) ? state.proactiveMoodSelectedWords : [];
     const expKey = state.proactiveMoodExpandedGroup || "";
@@ -7840,6 +7880,41 @@ window.openDailySummaryFromProactive = async (targetDate) => {
     await window.selectAnalyticsHistoryDate(targetDate);
   }
   await generateAndShowDailySummary();
+};
+
+window.submitProactiveExpenseCheckin = async (decision = "submit") => {
+  const p = state.proactivePrompt;
+  const inputEl = document.getElementById("proactive-expense-input");
+  const textVal = (inputEl?.value || "").trim();
+  if (decision === "submit" && !textVal) {
+    showBanner("Hãy nhập khoản chi (vd: ăn trưa 45k tiền mặt, gửi xe 5k) hoặc bấm «Hôm nay không chi».", true);
+    inputEl?.focus();
+    return;
+  }
+  try {
+    const res = await api("/api/proactive/expense-checkin", {
+      method: "POST",
+      body: JSON.stringify({
+        decision,
+        text: textVal,
+        target_date: p?.target_date || state.selectedDate || getLocalDateStr(),
+        channel: "in_app",
+      }),
+    });
+    if (res?.ok === false) {
+      showBanner(res.status_message || "Chưa nhận diện được khoản chi.", true);
+      return;
+    }
+    state.proactivePrompt = null;
+    state.proactiveStatusNote = res?.status_message || "Đã ghi nhận chi tiêu hôm nay.";
+    renderProactiveCornerCard();
+    if (typeof loadFinanceDashboard === "function") {
+      await loadFinanceDashboard().catch(() => {});
+    }
+    if (res?.status_message) showBanner(res.status_message);
+  } catch (err) {
+    showBanner(err.message, true);
+  }
 };
 
 window.openManualMoodCheckin = () => {
@@ -8273,6 +8348,9 @@ window.onNativeToastAction = async (ev) => {
       loadTimeline(),
       loadPeriodPerformance(state.perfScope || "day"),
       (state.perfScope || "day") === "day" ? loadAnalyticsHistory() : Promise.resolve(),
+      ev.action === "expense_checkin" && typeof loadFinanceDashboard === "function"
+        ? loadFinanceDashboard()
+        : Promise.resolve(),
     ]);
   } catch (_) {}
   if (ev.status_message) showBanner(ev.status_message);
@@ -9888,17 +9966,30 @@ async function pollPendingPortalScan() {
 }
 
 function setupPortalSyncHandlers() {
+  let portalRamImageBase64 = "";
+  let portalRamImageMime = "image/png";
+
+  const setFallbackStatus = (msg, isErr = false) => {
+    const stEl = document.getElementById("portal-fallback-status");
+    if (!stEl) return;
+    stEl.textContent = msg;
+    stEl.style.color = isErr ? "#fca5a5" : "#5eead4";
+  };
+
   document.getElementById("btn-portal-sync")?.addEventListener("click", (e) =>
     withButtonBusy(e.currentTarget, "Đang mở...", async () => {
       try {
         const res = await api("/api/portal/open", { method: "POST", body: JSON.stringify({}) });
         if (res.opened_native) {
-          showBanner("Đã mở cửa sổ Portal. Hãy đăng nhập tay qua CAPTCHA rồi bấm 'Quét về Thư ký' trên thanh đỉnh cửa sổ đó.");
+          showBanner("Đã mở cửa sổ Portal (kèm thanh URL, chọn nhanh portal.ut.edu.vn / sv.ut.edu.vn & Quét 2 tầng DOM + Vision RAM).");
         } else {
           const urlEl = document.getElementById("portal-fallback-url");
           const lnk = document.getElementById("portal-open-tab-link");
-          if (urlEl) urlEl.value = res.portal_url || "https://portal.edu.ut.edu.vn";
-          if (lnk) lnk.href = res.portal_url || "https://portal.edu.ut.edu.vn";
+          const activeUrl = res.portal_url || "https://portal.ut.edu.vn";
+          if (urlEl) urlEl.value = activeUrl;
+          if (lnk) lnk.href = activeUrl;
+          portalRamImageBase64 = "";
+          setFallbackStatus("Sẵn sàng quét 2 tầng (DOM → Gemini Vision RAM).");
           document.getElementById("portal-fallback-modal")?.classList.remove("hidden");
         }
       } catch (err) {
@@ -9906,6 +9997,48 @@ function setupPortalSyncHandlers() {
       }
     })
   );
+
+  document.getElementById("portal-fallback-url")?.addEventListener("input", (e) => {
+    const v = (e.target.value || "").trim() || "https://portal.ut.edu.vn";
+    const lnk = document.getElementById("portal-open-tab-link");
+    if (lnk) lnk.href = v;
+  });
+
+  document.getElementById("btn-portal-fallback-reload")?.addEventListener("click", async () => {
+    const rawUrl = (document.getElementById("portal-fallback-url")?.value || "").trim() || "https://portal.ut.edu.vn";
+    try {
+      const saved = await api("/api/portal/config", {
+        method: "POST",
+        body: JSON.stringify({ portal_url: rawUrl }),
+      });
+      const finalUrl = saved.portal_url || rawUrl;
+      setVal("pref-portal-url", finalUrl);
+      const urlEl = document.getElementById("portal-fallback-url");
+      if (urlEl) urlEl.value = finalUrl;
+      const lnk = document.getElementById("portal-open-tab-link");
+      if (lnk) lnk.href = finalUrl;
+      window.open(finalUrl, "_blank", "noopener,noreferrer");
+      setFallbackStatus(`Đã lưu & mở ${finalUrl}. Sau khi đăng nhập CAPTCHA, dán HTML hoặc ảnh chụp (Ctrl+V) vào dưới để quét.`);
+    } catch (err) {
+      setFallbackStatus(`Lỗi lưu link Portal: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("portal-fallback-html")?.addEventListener("paste", (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type && it.type.startsWith("image/"));
+    if (!imgItem) return;
+    const blob = imgItem.getAsFile();
+    if (!blob) return;
+    e.preventDefault();
+    const reader = new FileReader();
+    reader.onload = () => {
+      portalRamImageBase64 = String(reader.result || "");
+      portalRamImageMime = blob.type || "image/png";
+      setFallbackStatus("Đã nạp ảnh chụp Portal lên RAM (0 ghi đĩa). Bấm «Quét về Thư ký» để chạy Tầng 2 Gemini Vision.");
+    };
+    reader.readAsDataURL(blob);
+  });
 
   document.getElementById("close-portal-fallback-modal")?.addEventListener("click", closePortalFallbackModal);
   document.getElementById("portal-fallback-modal")?.addEventListener("click", (e) => {
@@ -9915,19 +10048,36 @@ function setupPortalSyncHandlers() {
   document.getElementById("btn-portal-fallback-scan")?.addEventListener("click", (e) =>
     withButtonBusy(e.currentTarget, "Đang quét...", async () => {
       const raw = (document.getElementById("portal-fallback-html")?.value || "").trim();
-      if (!raw) return showBanner("Dán HTML hoặc nội dung trang Portal trước khi quét.", true);
+      if (!raw && !portalRamImageBase64) {
+        setFallbackStatus("Hãy dán HTML/chữ hoặc bấm Ctrl+V dán ảnh chụp màn hình Portal trước khi quét.", true);
+        return showBanner("Dán HTML/nội dung hoặc ảnh chụp Portal (Ctrl+V) trước khi quét.", true);
+      }
       const isHtml = /<[a-z][\s\S]*>/i.test(raw);
-      const urlVal = document.getElementById("portal-fallback-url")?.value || "https://portal.edu.ut.edu.vn";
+      const urlVal = (document.getElementById("portal-fallback-url")?.value || "").trim() || "https://portal.ut.edu.vn";
+      setFallbackStatus(
+        portalRamImageBase64 && !raw
+          ? "Đang quét Tầng 2 (Gemini Vision trên RAM)..."
+          : "Đang quét Tầng 1 (DOM) + dự phòng Tầng 2 (Gemini Vision RAM)..."
+      );
       try {
+        await api("/api/portal/config", { method: "POST", body: JSON.stringify({ portal_url: urlVal }) }).catch(() => {});
         const res = await api("/api/portal/scan-dom", {
           method: "POST",
           body: JSON.stringify({
             page_url: urlVal,
-            page_title: "Portal trường (Quét thủ công)",
+            page_title: "Portal trường",
             html: isHtml ? raw : "",
             text: isHtml ? "" : raw,
+            image_base64: portalRamImageBase64 || null,
+            mime_type: portalRamImageMime,
           }),
         });
+        portalRamImageBase64 = "";
+        if (res?.ok === false) {
+          setFallbackStatus(res.message || "Không quét được dữ liệu Portal.", true);
+          showBanner(res.message || "Không quét được dữ liệu Portal.", true);
+          return;
+        }
         closePortalFallbackModal();
         if (res?.new_count > 0) {
           window.onPortalScanReady(res);
@@ -9935,6 +10085,7 @@ function setupPortalSyncHandlers() {
           showBanner(res?.message || "Không có mục mới hoặc toàn bộ đã trùng 100%.");
         }
       } catch (err) {
+        setFallbackStatus(`Lỗi quét Portal: ${err.message}`, true);
         showBanner(err.message, true);
       }
     })

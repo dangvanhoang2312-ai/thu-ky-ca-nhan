@@ -27,7 +27,8 @@ _TIME_ONLY_RE = re.compile(r"\b\d{1,2}\s*(?:h|giờ|gio|:)\s*(?:\d{1,2}|rưỡi)
 
 _FINANCE_ACTION_RE = re.compile(
     r"\b("
-    r"chi|tiêu|mua|ăn|uống|cà phê|cafe|trà sữa|đổ xăng|grab|taxi|tiền nhà|tiền điện|tiền nước|"
+    r"chi|tiêu|mua|ăn|uống|cơm|phở|bún|bánh|cà phê|cafe|trà sữa|gửi xe|bãi xe|đổ xăng|xăng|grab|taxi|"
+    r"tiền nhà|tiền điện|tiền nước|siêu thị|tạp hóa|học phí|sách|thuốc|"
     r"nạp|đầu tư|cổ phiếu|trái phiếu|tiết kiệm|gửi tiết kiệm|chuyển khoản|ck|rút|"
     r"thu|lương|thưởng|nhận tiền|bán|"
     r"đi vay|vay|mượn|cho vay|cho mượn|trả nợ|thu nợ|"
@@ -308,3 +309,131 @@ def parse_finance_transcript(
         "finance_items": finance_items,
         "remaining_schedule_text": ", ".join(schedule_clauses).strip(),
     }
+
+
+def parse_finance_with_ai_or_rules(
+    transcript: str,
+    accounts: list[dict[str, Any]],
+    default_date: str | None = None,
+    gemini_config_store: Any = None,
+    transport: Any = None,
+) -> dict[str, Any]:
+    """Parse Vietnamese expense/finance text into the 3 buckets using Gemini AI when enabled, with deterministic fallback."""
+    base_date = default_date or date.today().isoformat()
+    cleaned_text = (transcript or "").strip()
+    if not cleaned_text:
+        return {"finance_items": [], "remaining_schedule_text": "", "engine": "empty"}
+
+    if gemini_config_store is not None and getattr(gemini_config_store, "is_active", lambda: False)():
+        try:
+            from modules.capture.gemini_client import _extract_json_block, post_generate_content_with_fallback
+
+            active_accs = [a for a in accounts if a.get("is_active", 1)]
+            wallets_desc = ", ".join(
+                f"{a['name']} (group={a.get('account_group')}, id={a['id']})" for a in active_accs
+            ) or "Tiền tài khoản, Tiền mặt"
+            prompt = f"""Tách toàn bộ giao dịch tài chính từ câu tiếng Việt sau (ngày mặc định {base_date}):
+Câu người dùng nhập: "{cleaned_text}"
+Danh sách ví hiện có: {wallets_desc}
+
+Phân loại chính xác mỗi khoản vào đúng `tx_type`:
+- "expense_consumption": Chi tiêu dùng hàng ngày (ăn uống, gửi xe, đổ xăng, cafe, hóa đơn, học phí, thuốc, siêu thị...).
+- "expense_liability": Chi tiêu sản / mua sắm tiêu hao lớn (điện thoại, đồ chơi, game, du lịch xa xỉ, xe máy...).
+- "expense_asset": Chi mua tài sản tích lũy / đầu tư (cổ phiếu, trái phiếu, gửi tiết kiệm, vàng...).
+- "income": Thu nhập (lương, thưởng, bán hàng...).
+- "transfer": Chuyển khoản nội bộ giữa các ví.
+
+Trả về DUY NHẤT JSON hợp lệ:
+{{
+  "items": [
+    {{
+      "tx_type": "expense_consumption" | "expense_liability" | "expense_asset" | "income" | "transfer",
+      "amount": 45000,
+      "wallet_hint": "tiền mặt hoặc tên ví trong câu (chuỗi rỗng nếu không nêu)",
+      "target_wallet_hint": "ví đích nếu transfer/expense_asset",
+      "description": "Mô tả ngắn gọn khoản chi",
+      "tx_date": "{base_date}"
+    }}
+  ]
+}}"""
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+            }
+            data, used_model = post_generate_content_with_fallback(
+                gemini_config_store,
+                body=body,
+                transport=transport,
+                timeout_seconds=10.0,
+            )
+            cands = data.get("candidates") or []
+            if cands:
+                parts_txt = "\n".join(
+                    p.get("text", "") for p in cands[0].get("content", {}).get("parts", []) if p.get("text")
+                )
+                parsed_ai = _extract_json_block(parts_txt)
+                ai_items: list[dict[str, Any]] = []
+                valid_types = {
+                    "expense_consumption",
+                    "expense_liability",
+                    "expense_asset",
+                    "income",
+                    "transfer",
+                    "borrow",
+                    "lend",
+                }
+                for raw_it in parsed_ai.get("items") or []:
+                    if not isinstance(raw_it, dict):
+                        continue
+                    amt = float(raw_it.get("amount") or 0.0)
+                    if amt <= 0:
+                        continue
+                    t_type = str(raw_it.get("tx_type") or "expense_consumption").strip()
+                    if t_type not in valid_types:
+                        t_type = "expense_consumption"
+                    w_hint = str(raw_it.get("wallet_hint") or raw_it.get("description") or "")
+                    src_acc = _match_account(
+                        w_hint,
+                        accounts,
+                        prefer_group="bank" if t_type in ("expense_asset", "transfer") else None,
+                    )
+                    tgt_acc = None
+                    if t_type in ("expense_asset", "transfer"):
+                        tw_hint = str(raw_it.get("target_wallet_hint") or raw_it.get("description") or "")
+                        tgt_acc = _match_account(
+                            tw_hint,
+                            accounts,
+                            prefer_group="other_asset" if t_type == "expense_asset" else "cash",
+                            exclude_id=src_acc["id"] if src_acc else None,
+                        )
+                    desc = str(raw_it.get("description") or cleaned_text).strip()[:200]
+                    t_date = str(raw_it.get("tx_date") or base_date).strip()[:10]
+                    if not re.match(r"^\d{4}-\d{2}-\d{2}$", t_date):
+                        t_date = base_date
+                    ai_items.append(
+                        {
+                            "tx_type": t_type,
+                            "tx_label": TX_LABELS.get(t_type, t_type),
+                            "amount": round(amt, 2),
+                            "account_id": src_acc["id"] if src_acc else None,
+                            "account_name": src_acc["name"] if src_acc else "Tiền tài khoản",
+                            "target_account_id": tgt_acc["id"] if tgt_acc else None,
+                            "target_account_name": tgt_acc["name"] if tgt_acc else "",
+                            "stock_symbol": str(tgt_acc.get("stock_symbol") or "") if tgt_acc else "",
+                            "counterparty": "",
+                            "description": desc,
+                            "tx_date": t_date,
+                        }
+                    )
+                if ai_items:
+                    return {
+                        "finance_items": ai_items,
+                        "remaining_schedule_text": "",
+                        "engine": f"gemini:{used_model}",
+                    }
+        except Exception:
+            pass
+
+    rule_res = parse_finance_transcript(cleaned_text, accounts=accounts, default_date=base_date)
+    rule_res["engine"] = "local_rules"
+    return rule_res

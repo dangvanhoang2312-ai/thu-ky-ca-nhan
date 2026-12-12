@@ -95,6 +95,13 @@ class ShutdownSleepRespondPayload(BaseModel):
     target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
+class ExpenseCheckinRespondPayload(BaseModel):
+    decision: str = Field(default="submit", pattern=r"^(submit|no_spend)$")
+    text: str = Field(default="", max_length=2000)
+    target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    channel: str = Field(default="in_app", pattern=r"^(in_app|toast)$")
+
+
 def create_proactive_router(service: ProactiveService) -> APIRouter:
     router = APIRouter(prefix="/api/proactive", tags=["proactive"])
 
@@ -196,6 +203,20 @@ def create_proactive_router(service: ProactiveService) -> APIRouter:
     def get_summary_reminder(consume: bool = Query(default=False)) -> dict[str, Any]:
         rem = service.check_summary_reminder(consume=consume)
         return {"reminder": rem}
+
+    @router.get("/expense-reminder")
+    def get_expense_reminder(consume: bool = Query(default=False)) -> dict[str, Any]:
+        rem = service.check_evening_expense_reminder(consume=consume, channel="in_app")
+        return {"reminder": rem}
+
+    @router.post("/expense-checkin")
+    def respond_expense_checkin(payload: ExpenseCheckinRespondPayload) -> dict[str, Any]:
+        return service.respond_expense_checkin(
+            decision=payload.decision,
+            text=payload.text,
+            target_date=payload.target_date,
+            channel=payload.channel,
+        )
 
     @router.get("/mood-catalog")
     def get_mood_catalog() -> dict[str, Any]:
