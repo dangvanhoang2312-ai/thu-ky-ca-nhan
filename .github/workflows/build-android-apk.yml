@@ -67,6 +67,9 @@ jobs:
       - name: Đồng bộ Icon Thiên hà Andromeda vào Android Launcher
         run: |
           for dir in android/app/src/main/res/mipmap-*; do
+            case "$dir" in
+              *anydpi*) continue ;;
+            esac
             if [ -d "$dir" ]; then
               cp -f icons/icon-512.png "$dir/ic_launcher.png" || true
               cp -f icons/icon-512.png "$dir/ic_launcher_round.png" || true
