@@ -932,3 +932,199 @@ def test_minimalist_daily_notes_and_preserved_tab3_data(isolated_app) -> None:
     assert 'id="pref-profile-name"' in html
     assert 'id="pref-profile-gender"' in html
     assert 'data-kbd-confirm="true"' in html
+
+
+def test_global_search_accent_insensitive_across_all_4_tabs(isolated_app) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_iso = date.today().isoformat()
+
+    # Tab 1: Schedule item
+    s_res = client.post(
+        "/api/scheduler/items",
+        json={"title": "Ôn Giải tích chương 2", "target_date": today_iso, "start_time": "19:00", "end_time": "20:00"},
+    )
+    assert s_res.status_code == 200
+
+    # Tab 3: Daily note, 5W1H knowledge review & Q&A
+    dn_res = client.post(
+        "/api/journal/daily-notes",
+        json={"content": "Ghi chú ôn thi giải tích nâng cao", "note_date": today_iso},
+    )
+    assert dn_res.status_code == 200
+
+    kr_res = client.post(
+        "/api/journal/knowledge-review",
+        json={"content": "Tích phân giải tích 5W1H; Áp dụng tính diện tích; Xem lại từng phần.", "target_date": today_iso, "use_gemini": False},
+    )
+    assert kr_res.status_code == 200
+
+    qa_res = client.post(
+        "/api/qa/restore",
+        json={
+            "category_name": "Toán học",
+            "essence_summary": "Giải tích cơ bản",
+            "domain_key": "math",
+            "items": [{"subtopic": "Tích phân", "question": "Định nghĩa tích phân giải tích?", "answer": "Giới hạn tổng Riemann.", "sources": []}],
+        },
+    )
+    assert qa_res.status_code == 200
+
+    # Tab 4: Finance transaction & debt
+    tx_res = client.post(
+        "/api/finance/transactions",
+        json={"tx_type": "expense_consumption", "amount": 45000, "description": "Ăn trưa cơm tấm", "tx_date": today_iso},
+    )
+    assert tx_res.status_code == 200
+
+    debt_res = client.post(
+        "/api/finance/transactions",
+        json={"tx_type": "lend", "amount": 500000, "counterparty": "Minh", "description": "Cho Minh mượn", "tx_date": today_iso},
+    )
+    assert debt_res.status_code == 200
+
+    # Accent-insensitive query: "giai tich" hits schedule, daily_note, knowledge, qa
+    q1 = client.get("/api/search?q=giai%20tich").json()
+    hit_types = {r["type"] for r in q1["results"]}
+    assert {"schedule", "daily_note", "knowledge", "qa"}.issubset(hit_types)
+    assert q1["counts"].get("schedule", 0) >= 1
+    assert q1["counts"].get("daily_note", 0) >= 1
+    assert q1["counts"].get("knowledge", 0) >= 1
+    assert q1["counts"].get("qa", 0) >= 1
+
+    # Accent-insensitive query: "an trua" hits finance_tx
+    q2 = client.get("/api/search?q=an%20trua").json()
+    assert any(r["type"] == "finance_tx" and r["amount"] == 45000 for r in q2["results"])
+
+    # Query "minh" hits both finance_tx and finance_debt
+    q3 = client.get("/api/search?q=minh").json()
+    assert any(r["type"] == "finance_debt" and r["title"] == "Minh" for r in q3["results"])
+    assert any(r["type"] == "finance_tx" for r in q3["results"])
+
+
+def test_auto_backup_rotation_max_5_and_full_relational_restore_roundtrip(isolated_app, tmp_path: Path) -> None:
+    client, _ctx, _tmp = isolated_app
+    today_iso = date.today().isoformat()
+
+    # 1. Seed rich relational data across all tables
+    g = client.post("/api/goals/items", json={"title": "Mục tiêu tuần: Đạt điểm A", "priority": 4, "scope": "week"}).json()
+    sched = client.post(
+        "/api/scheduler/items",
+        json={"title": "Học thuật toán đồ thị", "target_date": today_iso, "start_time": "09:00", "end_time": "10:30", "goal_id": g["id"]},
+    ).json()
+    assert sched["goal_id"] == g["id"]
+
+    client.post("/api/journal/daily-notes", json={"content": "Ghi chú quan trọng backup", "note_date": today_iso})
+    client.post(
+        "/api/journal/knowledge-review",
+        json={"content": "Dijkstra tìm đường đi ngắn nhất; Áp dụng bản đồ; Xem lại heap.", "target_date": today_iso, "use_gemini": False},
+    )
+
+    acc_fpt_res = client.post(
+        "/api/finance/accounts",
+        json={"name": "FPT", "account_group": "other_asset", "asset_subtype": "stock_vn", "stock_symbol": "FPT", "quantity": 100, "cost_price": 120000},
+    ).json()
+    acc_fpt = acc_fpt_res["account"]
+    assert acc_fpt["stock_symbol"] == "FPT"
+
+    dash_accs = client.get("/api/finance/dashboard").json()["accounts"]
+    bank_id = next(a["id"] for a in dash_accs if a["account_group"] == "bank")
+    client.post("/api/finance/transactions", json={"tx_type": "income", "amount": 10000000, "account_id": bank_id, "description": "Lương", "tx_date": today_iso})
+    client.post("/api/finance/transactions", json={"tx_type": "expense_consumption", "amount": 50000, "account_id": bank_id, "description": "Cà phê", "tx_date": today_iso})
+    client.post("/api/finance/transactions", json={"tx_type": "lend", "amount": 500000, "account_id": bank_id, "counterparty": "Lan", "description": "Cho Lan vay", "tx_date": today_iso})
+
+    orig_dash = client.get("/api/finance/dashboard").json()
+    orig_nav = orig_dash["summary"]["nav"]
+
+    # 2. Trigger 7 auto-backups -> rotating store must keep strictly <= 5 files without secrets
+    for _ in range(7):
+        res_b = client.post("/api/backup/auto-now")
+        assert res_b.status_code == 200
+        assert res_b.json()["created"] is True
+
+    backup_files = sorted((tmp_path / "backups").glob("auto_backup_*.json"))
+    assert len(backup_files) == 5
+    auto_list = client.get("/api/backup/auto-list").json()
+    assert auto_list["max_keep"] == 5
+    assert len(auto_list["backups"]) == 5
+    latest_text = backup_files[-1].read_text(encoding="utf-8")
+    assert "app_settings" not in latest_text
+
+    # Path traversal / invalid filename guard
+    assert client.post("/api/backup/auto-restore/..%2Ftest_update.db").status_code in (400, 404)
+    assert client.post("/api/backup/auto-restore/invalid.json").status_code == 400
+
+    # 3. Export & restore into a brand-new isolated SQLite DB in %TEMP%
+    exported = client.get("/api/backup/export").json()
+    assert "app_settings" not in exported["tables"]
+
+    fresh_dir = tmp_path / "fresh_restore"
+    fresh_cfg = AppConfig(
+        host="127.0.0.1",
+        port=8797,
+        db_path=fresh_dir / "assistant.db",
+        captures_dir=fresh_dir / "captures",
+        gemini_secret_path=fresh_dir / "gemini_secret.json",
+    )
+    fresh_app, _reg, _fresh_ctx = create_app(
+        fresh_cfg,
+        build_default_modules(enable_desktop_hotkey=False, enable_tray=False, send_os_toast=False),
+        start_backgrounds=False,
+    )
+    with TestClient(fresh_app) as fresh_client:
+        r1 = fresh_client.post("/api/backup/restore", json=exported)
+        assert r1.status_code == 200
+        assert r1.json()["ok"] is True
+
+        restored_tl = fresh_client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
+        restored_item = next(b for b in restored_tl["timeline"] if b["title"] == "Học thuật toán đồ thị")
+        restored_goals = fresh_client.get("/api/goals/context").json()["goals"]
+        assert any(g_row["id"] == restored_item["goal_id"] and g_row["title"] == "Mục tiêu tuần: Đạt điểm A" for g_row in restored_goals)
+
+        restored_notes = fresh_client.get("/api/journal/daily-notes").json()["items"]
+        assert any(n["content"] == "Ghi chú quan trọng backup" for n in restored_notes)
+
+        restored_kr = fresh_client.get(f"/api/journal/knowledge-review?target_date={today_iso}").json()
+        assert "Dijkstra" in restored_kr["condensed_text"]
+
+        restored_dash = fresh_client.get("/api/finance/dashboard").json()
+        assert restored_dash["summary"]["nav"] == orig_nav
+        assert any(a["stock_symbol"] == "FPT" and a["quantity"] == 100 for a in restored_dash["accounts"])
+        assert len(restored_dash["debts"]) == 1 and restored_dash["debts"][0]["counterparty"] == "Lan"
+        assert len(restored_dash["transactions"]) == 3
+
+        # 4. Second restore (idempotent check: zero duplicates created)
+        r2 = fresh_client.post("/api/backup/restore", json=exported)
+        assert r2.status_code == 200
+        assert len(fresh_client.get("/api/journal/daily-notes").json()["items"]) == 1
+        assert len(fresh_client.get("/api/finance/dashboard").json()["transactions"]) == 3
+
+
+def test_ux_polish_smart_cmd_palette_loading_and_clean_assets(isolated_app) -> None:
+    _client, _ctx, _tmp = isolated_app
+    root_dir = Path(__file__).resolve().parent.parent
+    index_html = (root_dir / "web" / "index.html").read_text(encoding="utf-8")
+    styles_css = (root_dir / "web" / "styles.css").read_text(encoding="utf-8")
+    app_js = (root_dir / "web" / "app.js").read_text(encoding="utf-8")
+
+    for html_id in (
+        'id="btn-prev-day"',
+        'id="btn-next-day"',
+        'id="quick-note-search"',
+        'id="kr-search-input"',
+        'id="btn-auto-backup-now"',
+        'id="auto-backup-list"',
+    ):
+        assert html_id in index_html
+
+    assert ".btn.is-loading" in styles_css
+    assert ".ruler-ticks-layer" in styles_css
+
+    for js_sym in ("withButtonBusy", "buildSmartPaletteActions", "jumpToDate", "finance-quick-modal"):
+        assert js_sym in app_js
+
+    for dead_sym in ("window.prompt(", "setupNotesHandlers", "setupQAHandlers", "switchRightPane"):
+        assert dead_sym not in app_js
+
+    for raw_emoji in ("🎯", "📸", "⚙️", "📎", "🔍", "📒", "🎤", "✨", "⚡", "🔒", "🔔"):
+        assert raw_emoji not in index_html
+        assert raw_emoji not in app_js

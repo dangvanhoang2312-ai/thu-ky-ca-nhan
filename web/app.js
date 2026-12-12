@@ -1,5 +1,41 @@
 /* Single-Screen Desktop Workspace Client (127.0.0.1 Local-Only) */
 
+function foldVn(str) {
+  return String(str || "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+async function withButtonBusy(btnOrEl, busyLabel, fn) {
+  const btn = typeof btnOrEl === "string" ? document.getElementById(btnOrEl) : btnOrEl;
+  if (!btn || !(btn instanceof HTMLElement)) return fn();
+  if (btn.dataset.busyLock === "1") return;
+  btn.dataset.busyLock = "1";
+  const wasDisabled = Boolean(btn.disabled);
+  const labelSpan = btn.querySelector("span:last-child");
+  const prevText = labelSpan ? labelSpan.textContent : btn.textContent;
+  btn.disabled = true;
+  btn.classList.add("is-loading");
+  if (busyLabel) {
+    if (labelSpan) labelSpan.textContent = busyLabel;
+    else btn.textContent = busyLabel;
+  }
+  try {
+    return await fn();
+  } finally {
+    delete btn.dataset.busyLock;
+    btn.disabled = wasDisabled;
+    btn.classList.remove("is-loading");
+    if (busyLabel) {
+      if (labelSpan) labelSpan.textContent = prevText;
+      else btn.textContent = prevText;
+    }
+  }
+}
+
 function getLocalDateStr(d = new Date()) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -99,9 +135,16 @@ const state = {
   notesById: {},
   quickEditTarget: null,
   lastAnalytics: null,
+  lastRulerDynamicKey: "",
   rulerEditingItemId: null,
   rulerEditingRoutine: null,
   rulerEditingActual: null,
+  dailyNoteSearchQuery: "",
+  krSearchQuery: "",
+  cmdSearchResults: [],
+  cmdSearchQuery: "",
+  cmdSearchTimer: null,
+  cmdSearchSeq: 0,
   uiZoomPct: 100,
   cameraZoom: { scale: 1, tx: 0, ty: 0 },
   rulerSaving: false,
@@ -416,6 +459,24 @@ async function redoLastAction() {
         pushUndoRecord({ kind: "actual_delete_undo", id: res.log.id, item: res.log, label: rec.label }, true);
       }
       applyProactiveDayRefresh(res);
+    } else if (rec.kind === "daily_note_created" && rec.id) {
+      await api(`/api/journal/daily-notes/${rec.id}`, { method: "DELETE" });
+      await loadDailyNotes();
+    } else if (rec.kind === "daily_note_deleted" && rec.item) {
+      const recreated = await api("/api/journal/daily-notes", {
+        method: "POST",
+        body: JSON.stringify({ content: rec.item.content, note_date: rec.item.note_date }),
+      });
+      if (recreated?.id) {
+        pushUndoRecord({ kind: "daily_note_created", id: recreated.id, label: rec.label }, true);
+      }
+      await loadDailyNotes();
+    } else if (rec.kind === "daily_note_patched" && rec.id && rec.patch) {
+      await api(`/api/journal/daily-notes/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      await loadDailyNotes();
     } else if (rec.kind === "finance_tx_deleted" && rec.tx) {
       const t = rec.tx;
       const recreated = await api("/api/finance/transactions", {
@@ -757,6 +818,30 @@ async function undoLastAction() {
         body: JSON.stringify(rec.item),
       });
       await loadKnowledgeReview();
+    } else if (rec.kind === "daily_note_created" && rec.id) {
+      const deletedRes = await api(`/api/journal/daily-notes/${rec.id}`, { method: "DELETE" });
+      if (deletedRes?.deleted) {
+        pushRedoRecord({ kind: "daily_note_deleted", item: deletedRes.deleted, label: rec.label });
+      }
+      await loadDailyNotes();
+    } else if (rec.kind === "daily_note_deleted" && rec.item) {
+      const recreated = await api("/api/journal/daily-notes", {
+        method: "POST",
+        body: JSON.stringify({ content: rec.item.content, note_date: rec.item.note_date }),
+      });
+      if (recreated?.id) {
+        pushRedoRecord({ kind: "daily_note_created", id: recreated.id, label: rec.label });
+      }
+      await loadDailyNotes();
+    } else if (rec.kind === "daily_note_patched" && rec.id && rec.patch) {
+      await api(`/api/journal/daily-notes/${rec.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(rec.patch),
+      });
+      if (rec.redo_patch) {
+        pushRedoRecord({ kind: "daily_note_patched", id: rec.id, patch: rec.redo_patch, redo_patch: rec.patch, label: rec.label });
+      }
+      await loadDailyNotes();
     }
     showBanner(`Đã hoàn tác: "${rec.label || "thao tác vừa rồi"}"`);
   } catch (err) {
@@ -1005,6 +1090,30 @@ function setTimelineDateToToday(reload = false) {
   if (reload) loadTimeline().catch(() => {});
 }
 
+async function jumpToDate(isoDate, { switchTab = null } = {}) {
+  const clean = String(isoDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return;
+  state.selectedDate = clean;
+  state.calPopoverMonth = clean;
+  const dateInput = document.getElementById("timeline-date");
+  if (dateInput) dateInput.value = clean;
+  updateTodayButtonVisibility();
+  if (switchTab) {
+    switchMainTab(switchTab);
+    return;
+  }
+  const activeTab = document.querySelector("[data-main-tab].active")?.dataset?.mainTab || "schedule";
+  if (activeTab === "schedule") {
+    await reloadCurrentScheduleScope();
+  } else if (activeTab === "analytics") {
+    await Promise.all([loadTimeline(), loadPeriodPerformance(state.perfScope || "day")]);
+  } else if (activeTab === "ai") {
+    await Promise.all([loadKnowledgeReview(), loadDailyNotes()]);
+  } else {
+    await loadTimeline();
+  }
+}
+
 function syncDateIfMidnightPassed() {
   const nowDay = getLocalDateStr();
   if (nowDay !== state.lastSystemDay) {
@@ -1054,8 +1163,21 @@ function openGoalsModal() { document.getElementById("goals-modal").classList.rem
 function closeGoalsModal() { document.getElementById("goals-modal").classList.add("hidden"); }
 function openQuickEditModal(target) {
   state.quickEditTarget = target;
-  document.getElementById("quick-edit-title").value = target.title || "";
+  const titleEl = document.getElementById("quick-edit-title");
   const contentEl = document.getElementById("quick-edit-content");
+  if (target.type === "daily_note") {
+    titleEl.value = `Ghi chú ngày ${formatDayMonth(target.note_date || state.selectedDate)}`;
+    titleEl.classList.add("hidden");
+    titleEl.required = false;
+    contentEl.classList.remove("hidden");
+    contentEl.value = target.content || "";
+    document.getElementById("quick-edit-modal")?.classList.remove("hidden");
+    setTimeout(() => { contentEl.focus(); contentEl.select(); }, 30);
+    return;
+  }
+  titleEl.classList.remove("hidden");
+  titleEl.required = true;
+  titleEl.value = target.title || "";
   if (target.type === "note") {
     contentEl.classList.remove("hidden");
     contentEl.value = target.content || target.summary || "";
@@ -1064,7 +1186,7 @@ function openQuickEditModal(target) {
     contentEl.value = "";
   }
   document.getElementById("quick-edit-modal")?.classList.remove("hidden");
-  setTimeout(() => document.getElementById("quick-edit-title").focus(), 30);
+  setTimeout(() => { titleEl.focus(); titleEl.select(); }, 30);
 }
 function closeQuickEditModal() {
   state.quickEditTarget = null;
@@ -1121,10 +1243,6 @@ function switchMainTab(tabName) {
   } else if (tabName === "finance") {
     loadFinanceDashboard();
   }
-}
-
-function switchRightPane(_paneName) {
-  switchMainTab("ai");
 }
 
 /* ==================== AUTH / PIN ==================== */
@@ -1184,6 +1302,40 @@ function setupModalsAndAuth() {
             method: "PATCH",
             body: JSON.stringify({ title: newTitle, content: newContent || newTitle }),
           });
+        } else if (target.type === "daily_note") {
+          const newContent = document.getElementById("quick-edit-content").value.trim();
+          if (!newContent) return showBanner("Nội dung ghi chú không được để trống.", true);
+          await api(`/api/journal/daily-notes/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ content: newContent }),
+          });
+          if (target.content && target.content !== newContent) {
+            pushUndoRecord({
+              kind: "daily_note_patched",
+              id: target.id,
+              patch: { content: target.content },
+              redo_patch: { content: newContent },
+              label: "Sửa ghi chú",
+            });
+          }
+          await loadDailyNotes();
+        } else if (target.type === "finance_account") {
+          const parsed = parseVnQuickAmount(newTitle);
+          if (!Number.isFinite(parsed) || parsed < 0) {
+            return showBanner("Nhập số tiền hợp lệ (>= 0).", true);
+          }
+          await api(`/api/finance/accounts/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ balance: parsed }),
+          });
+          pushUndoRecord({
+            kind: "finance_account_patch",
+            id: target.id,
+            patch: { balance: target.currentVal || 0 },
+            redo_patch: { balance: parsed },
+            label: "Cập nhật giá trị tài sản",
+          });
+          await loadFinanceDashboard();
         }
         closeQuickEditModal();
         showBanner("Đã cập nhật! (Ctrl+Z để hoàn tác)");
@@ -1198,10 +1350,6 @@ function setupModalsAndAuth() {
 
   document.querySelectorAll("[data-main-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchMainTab(btn.dataset.mainTab));
-  });
-
-  document.querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => switchRightPane(btn.dataset.pane));
   });
 
   document.getElementById("pin-login-form").addEventListener("submit", async (e) => {
@@ -2111,30 +2259,53 @@ function renderTimeAnalytics(data) {
       })
       .join("");
 
-    // Grid lines ONLY at 30-minute marks (00:00, 00:30, 01:00, ..., 24:00) for clean readability
-    let ticksHtml = "";
-    for (let m = 0; m <= 1440; m += 30) {
-      const topPct = (m / 1440) * 100;
-      const isMajor = m % 180 === 0;
-      const isHour = !isMajor && m % 60 === 0;
-      const tickCls = isMajor ? "major" : isHour ? "hour" : "half";
-      const hh = String(Math.floor(m / 60)).padStart(2, "0");
-      const mm = String(m % 60).padStart(2, "0");
-      ticksHtml += `<div class="ruler-tick ${tickCls}" style="top:${topPct.toFixed(2)}%;">${isMajor && m < 1440 ? `<span class="ruler-tick-lbl">${hh}:${mm}</span>` : ""}</div>`;
+    const ticksLayerHtml = (() => {
+      if (ruler.querySelector(".ruler-ticks-layer")) return null;
+      let ticksHtml = "";
+      for (let m = 0; m <= 1440; m += 30) {
+        const topPct = (m / 1440) * 100;
+        const isMajor = m % 180 === 0;
+        const isHour = !isMajor && m % 60 === 0;
+        const tickCls = isMajor ? "major" : isHour ? "hour" : "half";
+        const hh = String(Math.floor(m / 60)).padStart(2, "0");
+        const mm = String(m % 60).padStart(2, "0");
+        ticksHtml += `<div class="ruler-tick ${tickCls}" style="top:${topPct.toFixed(2)}%;">${isMajor && m < 1440 ? `<span class="ruler-tick-lbl">${hh}:${mm}</span>` : ""}</div>`;
+      }
+      return ticksHtml;
+    })();
+
+    let ticksLayer = ruler.querySelector(".ruler-ticks-layer");
+    let dynLayer = ruler.querySelector(".ruler-dynamic-layer");
+    if (!ticksLayer || !dynLayer) {
+      ruler.innerHTML = `<div class="ruler-ticks-layer">${ticksLayerHtml || ""}</div><div class="ruler-dynamic-layer"></div>`;
+      ticksLayer = ruler.querySelector(".ruler-ticks-layer");
+      dynLayer = ruler.querySelector(".ruler-dynamic-layer");
     }
 
     const nowMin = Math.max(0, Math.min(1440, Number(data.now_min || 0)));
-    const nowTopPct = (nowMin / 1440) * 100;
-    const nowBoxHtml = `
-      <div class="ruler-now-line" style="top:${nowTopPct.toFixed(2)}%;">
-        <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
-      </div>
-    `;
-    const marqueeHtml =
-      state.rulerSelection && state.rulerSelection.endMin > state.rulerSelection.startMin
-        ? `<div class="ruler-marquee-box" style="top:${((state.rulerSelection.startMin / 1440) * 100).toFixed(2)}%;height:${Math.max(1.04, ((state.rulerSelection.endMin - state.rulerSelection.startMin) / 1440) * 100).toFixed(2)}%;"></div>`
-        : "";
-    ruler.innerHTML = segsHtml + ticksHtml + marqueeHtml + hitsHtml + nowBoxHtml;
+    const selKey = state.rulerSelection
+      ? `${state.rulerSelection.startMin}-${state.rulerSelection.endMin}-${(state.rulerSelection.blockIndices || []).join(",")}`
+      : "";
+    const blkKey = (data.ruler_blocks || [])
+      .map((b) => `${b.kind}:${b.item_id || b.routine_key || b.actual_id || ""}:${b.start_min}-${b.end_min}:${b.category}:${b.title}`)
+      .join("|");
+    const segKey = (data.ruler_segments || []).map((s) => `${s.start_min}-${s.end_min}:${s.category}`).join("|");
+    const dynamicKey = `${data.date || state.selectedDate}#${nowMin}#${stepMin}#${dateLocked ? 1 : 0}#${segKey}#${blkKey}#${selKey}`;
+
+    if (state.lastRulerDynamicKey !== dynamicKey && dynLayer) {
+      state.lastRulerDynamicKey = dynamicKey;
+      const nowTopPct = (nowMin / 1440) * 100;
+      const nowBoxHtml = `
+        <div class="ruler-now-line" style="top:${nowTopPct.toFixed(2)}%;">
+          <span class="ruler-now-box">${esc(data.now_hhmm || "--:--")}</span>
+        </div>
+      `;
+      const marqueeHtml =
+        state.rulerSelection && state.rulerSelection.endMin > state.rulerSelection.startMin
+          ? `<div class="ruler-marquee-box" style="top:${((state.rulerSelection.startMin / 1440) * 100).toFixed(2)}%;height:${Math.max(1.04, ((state.rulerSelection.endMin - state.rulerSelection.startMin) / 1440) * 100).toFixed(2)}%;"></div>`
+          : "";
+      dynLayer.innerHTML = segsHtml + marqueeHtml + hitsHtml + nowBoxHtml;
+    }
     renderRulerSelectionToolbar();
   }
 }
@@ -2256,6 +2427,7 @@ function setupInteractiveRuler() {
   let endMin = 0;
   let cachedRect = null;
   let rafId = null;
+  let dragPreviewEl = null;
 
   const getRulerStep = () => Number(state.prefs?.ruler?.step_minutes || state.lastAnalytics?.ruler_step_minutes || 5);
 
@@ -2294,16 +2466,19 @@ function setupInteractiveRuler() {
   };
 
   const updatePreview = () => {
-    let prev = ruler.querySelector(".ruler-drag-preview");
     if (!dragging) {
-      prev?.remove();
+      if (dragPreviewEl) {
+        dragPreviewEl.remove();
+        dragPreviewEl = null;
+      }
       return;
     }
-    if (!prev) {
-      prev = document.createElement("div");
-      prev.className = "ruler-drag-preview";
-      ruler.appendChild(prev);
+    if (!dragPreviewEl || !dragPreviewEl.isConnected) {
+      dragPreviewEl = document.createElement("div");
+      dragPreviewEl.className = "ruler-drag-preview";
+      ruler.appendChild(dragPreviewEl);
     }
+    const prev = dragPreviewEl;
     if (dragMode !== "range" && dragBlock) {
       const win = computeDragWindow();
       if (win) {
@@ -3898,11 +4073,15 @@ function setupTimelineHandlers() {
     btn.addEventListener("click", () => switchScheduleScope(btn.dataset.scope));
   });
 
+  document.getElementById("btn-prev-day")?.addEventListener("click", () => {
+    jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), -1));
+  });
+  document.getElementById("btn-next-day")?.addEventListener("click", () => {
+    jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), 1));
+  });
+
   dateInput.addEventListener("change", () => {
-    state.selectedDate = dateInput.value || getLocalDateStr();
-    state.calPopoverMonth = state.selectedDate;
-    updateTodayButtonVisibility();
-    Promise.all([reloadCurrentScheduleScope(), loadKnowledgeReview()]);
+    jumpToDate(dateInput.value || getLocalDateStr());
   });
 
   const calBtn = document.getElementById("btn-open-cal-popover");
@@ -3981,79 +4160,82 @@ function setupTimelineHandlers() {
 
   document.getElementById("quick-task-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     let title = document.getElementById("qt-title").value.trim();
     if (!title) return;
-    const qtStart = document.getElementById("qt-start").value || null;
-    let qtEnd = document.getElementById("qt-end").value || null;
-    let parsedDur = null;
-    const durMatch = title.match(/\s+(\d{1,3})\s*(?:p|phút|m|min)\s*$/i);
-    if (durMatch) {
-      parsedDur = Math.max(5, Math.min(480, Number(durMatch[1])));
-      if (!qtEnd) {
-        title = title.slice(0, durMatch.index).trim() || title;
-        if (qtStart) {
-          const endM = Math.min(1439, hhmmToMin(qtStart) + parsedDur);
-          qtEnd = minToHHMM(endM);
+    await withButtonBusy(submitBtn, "Đang thêm...", async () => {
+      const qtStart = document.getElementById("qt-start").value || null;
+      let qtEnd = document.getElementById("qt-end").value || null;
+      let parsedDur = null;
+      const durMatch = title.match(/\s+(\d{1,3})\s*(?:p|phút|m|min)\s*$/i);
+      if (durMatch) {
+        parsedDur = Math.max(5, Math.min(480, Number(durMatch[1])));
+        if (!qtEnd) {
+          title = title.slice(0, durMatch.index).trim() || title;
+          if (qtStart) {
+            const endM = Math.min(1439, hhmmToMin(qtStart) + parsedDur);
+            qtEnd = minToHHMM(endM);
+          }
         }
       }
-    }
-    const qtGoalRaw = document.getElementById("qt-goal-id")?.value || "";
-    const payload = {
-      title,
-      target_date: state.selectedDate,
-      start_time: qtStart,
-      end_time: qtEnd,
-      ...(parsedDur ? { duration_minutes: parsedDur } : {}),
-      ...(qtGoalRaw ? { goal_id: Number(qtGoalRaw) } : {}),
-      item_type: "task",
-      priority: 3,
-    };
-    let saved;
-    try {
-      saved = await api("/api/scheduler/items", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-    } catch (err) {
-      showBanner(err.message, true);
-      return;
-    }
-    if (saved?.id) {
-      pushUndoRecord({
-        kind: "schedule_created",
-        id: saved.id,
-        shifted_routines: saved?.shifted_routines || [],
-        resolved_changes: saved?.resolved_changes || null,
-        label: title,
-      });
-    }
-    clearQuickTaskInputs();
-    await Promise.all([loadGoalsContext(), loadTimeline()]);
-    if (saved?.resolved_changes?.summary) {
-      showBanner(`Đã thêm "${title}" • ${saved.resolved_changes.summary} (Ctrl+Z để hoàn tác)`);
-    }
-    if (!qtStart || !qtEnd) {
-      const q = !qtStart && !qtEnd
-        ? `Với việc '${title}', bạn muốn bắt đầu lúc mấy giờ và dự kiến làm trong bao lâu?`
-        : !qtStart
-          ? `Với việc '${title}', bạn dự định bắt đầu lúc mấy giờ?`
-          : `Với việc '${title}' (bắt đầu ${qtStart}), bạn dự kiến thực hiện trong bao nhiêu phút?`;
-      renderClarificationOnlyCard({
+      const qtGoalRaw = document.getElementById("qt-goal-id")?.value || "";
+      const payload = {
+        title,
         target_date: state.selectedDate,
-        proposed_items: [{ temp_id: 1, title, start_time: qtStart, duration_minutes: saved.duration_minutes || 60, priority: 3 }],
-        clarification_questions: [{
-          temp_id: 1,
-          item_id: saved.id,
-          title,
-          missing_start: !qtStart,
-          missing_duration: !qtEnd,
-          suggested_start: qtStart || "",
-          suggested_duration: saved.duration_minutes || 60,
-          question: q,
-        }],
-      }, [saved.id]);
-    }
-    showBanner("Đã thêm vào lịch!");
+        start_time: qtStart,
+        end_time: qtEnd,
+        ...(parsedDur ? { duration_minutes: parsedDur } : {}),
+        ...(qtGoalRaw ? { goal_id: Number(qtGoalRaw) } : {}),
+        item_type: "task",
+        priority: 3,
+      };
+      let saved;
+      try {
+        saved = await api("/api/scheduler/items", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        showBanner(err.message, true);
+        return;
+      }
+      if (saved?.id) {
+        pushUndoRecord({
+          kind: "schedule_created",
+          id: saved.id,
+          shifted_routines: saved?.shifted_routines || [],
+          resolved_changes: saved?.resolved_changes || null,
+          label: title,
+        });
+      }
+      clearQuickTaskInputs();
+      await Promise.all([loadGoalsContext(), loadTimeline()]);
+      if (saved?.resolved_changes?.summary) {
+        showBanner(`Đã thêm "${title}" • ${saved.resolved_changes.summary} (Ctrl+Z để hoàn tác)`);
+      }
+      if (!qtStart || !qtEnd) {
+        const q = !qtStart && !qtEnd
+          ? `Với việc '${title}', bạn muốn bắt đầu lúc mấy giờ và dự kiến làm trong bao lâu?`
+          : !qtStart
+            ? `Với việc '${title}', bạn dự định bắt đầu lúc mấy giờ?`
+            : `Với việc '${title}' (bắt đầu ${qtStart}), bạn dự kiến thực hiện trong bao nhiêu phút?`;
+        renderClarificationOnlyCard({
+          target_date: state.selectedDate,
+          proposed_items: [{ temp_id: 1, title, start_time: qtStart, duration_minutes: saved.duration_minutes || 60, priority: 3 }],
+          clarification_questions: [{
+            temp_id: 1,
+            item_id: saved.id,
+            title,
+            missing_start: !qtStart,
+            missing_duration: !qtEnd,
+            suggested_start: qtStart || "",
+            suggested_duration: saved.duration_minutes || 60,
+            question: q,
+          }],
+        }, [saved.id]);
+      }
+      showBanner("Đã thêm vào lịch!");
+    });
   });
 
   document.getElementById("btn-daily-summary").addEventListener("click", generateAndShowDailySummary);
@@ -4094,8 +4276,8 @@ function buildKnowledgeCardHtml(item, isCurrent = true) {
     : locked
       ? `<span class="kr-lock-pill" title="Đã quá 3 ngày không sửa — khóa vĩnh viễn">${svgIcon("lock", true)} Khóa</span>`
       : `<div class="row-actions" style="margin-top:0;">
-           <button type="button" class="btn btn-secondary btn-sm" onclick="openKnowledgeEdit(${id})">Sửa</button>
-           <button type="button" class="btn btn-ghost btn-sm" onclick="deleteKnowledgeReviewItem(${id}, this)">Xóa</button>
+           <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openKnowledgeEdit(${id})">Sửa</button>
+           <button type="button" class="btn btn-ghost btn-sm" onclick="event.stopPropagation(); deleteKnowledgeReviewItem(${id}, this)">Xóa</button>
          </div>`;
 
   if (isEditing) {
@@ -4136,7 +4318,7 @@ function buildKnowledgeCardHtml(item, isCurrent = true) {
   }
 
   return `
-    <div class="kr-history-item">
+    <div class="kr-history-item" onclick="jumpToDate('${esc(item.review_date)}', { switchTab: 'ai' })" style="cursor:pointer;" title="Bấm để xem bản Review 5W1H ngày ${esc(formatDayMonth(item.review_date))}">
       <div class="section-row">
         <strong>${esc(formatDayMonth(item.review_date))}</strong>
         ${lockOrActions}
@@ -4150,12 +4332,14 @@ function renderKnowledgeReview(res, historyList = state.knowledgeReviews) {
   const box = document.getElementById("knowledge-review-output");
   const badge = document.getElementById("kr-engine-badge");
   if (!box) return;
+  if (res) state.lastKnowledgeReview = res;
 
   const engine = res?.source_engine || "none";
   if (badge) {
     badge.textContent = engine.startsWith("gemini:") ? engine.replace("gemini:", "") : engine === "local-condensed" ? "Cô đặc cục bộ" : "Gemini";
   }
 
+  const krQ = foldVn((state.krSearchQuery || "").trim());
   const sec = res?.sections || {};
   const pts = res?.core_points || [];
   let html = "";
@@ -4165,12 +4349,19 @@ function renderKnowledgeReview(res, historyList = state.knowledgeReviews) {
     html = buildKnowledgeCardHtml(res, true);
   }
 
-  const others = (historyList || []).filter((it) => it.review_date !== (res?.review_date || state.selectedDate));
+  const others = (historyList || []).filter((it) => {
+    if (it.review_date === (res?.review_date || state.selectedDate)) return false;
+    if (!krQ) return true;
+    const s = extractKnowledgeSections(it);
+    return foldVn(`${it.review_date} ${s.core} ${s.application} ${s.review_points}`).includes(krQ);
+  });
   if (others.length) {
     html += `<div class="kr-history-list"><span class="muted-xs">Các ngày đã lưu (${others.length})</span>${others
-      .slice(0, 8)
+      .slice(0, krQ ? 16 : 8)
       .map((it) => buildKnowledgeCardHtml(it, false))
       .join("")}</div>`;
+  } else if (krQ) {
+    html += `<div class="empty-state" style="margin-top:8px;">Không tìm thấy bản Review 5W1H khớp "${esc(state.krSearchQuery)}".</div>`;
   }
   box.innerHTML = html;
 }
@@ -4269,23 +4460,28 @@ function setupKnowledgeReviewHandlers() {
     });
   }
 
+  const krSearchInp = document.getElementById("kr-search-input");
+  krSearchInp?.addEventListener("input", () => {
+    state.krSearchQuery = krSearchInp.value || "";
+    renderKnowledgeReview(state.lastKnowledgeReview || { review_date: state.selectedDate }, state.knowledgeReviews);
+  });
+
   if (!btn) return;
   btn.addEventListener("click", async () => {
     const content = (inp?.value || "").trim();
-    btn.disabled = true;
-    try {
-      await api("/api/journal/knowledge-review", {
-        method: "POST",
-        body: JSON.stringify({ content, target_date: state.selectedDate, use_gemini: true }),
-      });
-      await loadKnowledgeReview();
-      if (inp) inp.value = "";
-      showBanner("Đã chắt lọc 3 ý & lưu!");
-    } catch (err) {
-      showBanner(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    await withButtonBusy(btn, "Đang lọc...", async () => {
+      try {
+        await api("/api/journal/knowledge-review", {
+          method: "POST",
+          body: JSON.stringify({ content, target_date: state.selectedDate, use_gemini: true }),
+        });
+        await loadKnowledgeReview();
+        if (inp) inp.value = "";
+        showBanner("Đã chắt lọc 3 ý & lưu!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
   });
 }
 
@@ -4549,7 +4745,7 @@ async function processPastedImageToNotes() {
     return;
   }
 
-  switchRightPane("feed");
+  switchMainTab("ai");
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
   liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang phân tích ${imgFiles.length} ảnh vừa dán &amp; lưu vào Kho ghi chú...</span></div>`;
@@ -4587,7 +4783,7 @@ async function processPastedImageToNotes() {
     }
 
     renderLatestCaptureHero(capRes, savedToNotes);
-    await Promise.all([loadRecentCaptures(), loadNotes()]);
+    await loadRecentCaptures();
     clearPendingPastedImages();
     document.getElementById("quick-command-input").value = "";
     showBanner(savedToNotes ? `Đã phân tích ${imgFiles.length} ảnh & lưu vào Kho ghi chú!` : `Đã phân tích ${imgFiles.length} ảnh!`);
@@ -4603,7 +4799,7 @@ async function executeQuickQA(questionOverride = null, imagesOverride = null, fo
   const imgFiles = imagesOverride !== null ? imagesOverride : [...state.pendingQAImages];
 
   state.lastQAAttempt = { question, imageFiles: imgFiles };
-  switchRightPane("feed");
+  switchMainTab("ai");
   const liveBox = document.getElementById("active-assistant-card");
   liveBox.classList.remove("hidden", "assistant-diag-box");
   liveBox.innerHTML = `<div class="muted icon-heading">${svgIcon("sparkles", true)} <span>Đang tra cứu Google &amp; phân tích${imgFiles.length ? ` (${imgFiles.length} ảnh)` : ""}...</span></div>`;
@@ -4690,7 +4886,7 @@ function setupQuickActionBar() {
   };
 
   const renderIntentClarificationCard = (info, text, hasImage) => {
-    switchRightPane("feed");
+    switchMainTab("ai");
     state.pendingIntentText = text;
     const liveBox = document.getElementById("active-assistant-card");
     liveBox.classList.remove("hidden", "assistant-diag-box");
@@ -4739,12 +4935,11 @@ function setupQuickActionBar() {
     }
     if (info?.intent === "note" && info.confident) {
       await api("/api/capture/notes", {
-        method: "POST",
-        body: JSON.stringify({ title: cleaned.slice(0, 60), content: cleaned, tags: "voice-note" }),
-      });
-      input.value = "";
-      await loadNotes();
-      showBanner("Đã lưu ghi chú nhanh!");
+      method: "POST",
+      body: JSON.stringify({ title: cleaned.slice(0, 60), content: cleaned, tags: "voice-note" }),
+    });
+    input.value = "";
+    showBanner("Đã lưu ghi chú nhanh!");
       return;
     }
     if ((info?.intent === "schedule" || info?.intent === "finance") && info.confident) {
@@ -4841,7 +5036,7 @@ function setupQuickActionBar() {
       const ico = refreshBtn.querySelector(".ico");
       if (ico) ico.classList.add("spin-icon");
       try {
-        await Promise.all([loadRecentCaptures(), loadNotes(), loadQACategories()]);
+        await loadRecentCaptures();
         showBanner("Đã làm mới danh sách phân tích!");
       } catch (err) {
         showBanner(`Không thể làm mới: ${err.message}`, true);
@@ -4878,7 +5073,7 @@ function renderClarificationQuestionsHtml(questions, proposedItems, appliedIds) 
 }
 
 function renderClarificationOnlyCard(p, appliedIds = []) {
-  switchRightPane("feed");
+  switchMainTab("ai");
   renderVoiceProposalInFeed(p, appliedIds);
 }
 
@@ -5023,7 +5218,6 @@ window.handleQARecovery = async (action, model) => {
         tags: "qa-draft",
       }),
     });
-    await loadNotes();
     showBanner("Đã lưu nháp câu hỏi vào Ghi chú!");
   }
 };
@@ -5108,131 +5302,10 @@ window.confirmCaptureAction = async (captureId, action) => {
     await loadTimeline();
   } else if (action === "save_note") {
     showBanner("Đã lưu vào Kho ghi chú!");
-    await loadNotes();
   }
   document.getElementById("active-assistant-card").classList.add("hidden");
   await loadRecentCaptures();
 };
-
-/* ==================== QUICK Q&A CATEGORIES PANE ==================== */
-async function loadQACategories() {
-  const countEl = document.getElementById("qa-count");
-  if (!countEl && !document.getElementById("qa-categories-list")) return;
-  state.qaCategories = await api("/api/qa/categories");
-  const totalItems = state.qaCategories.reduce((acc, c) => acc + (c.item_count || 0), 0);
-  if (countEl) countEl.textContent = totalItems;
-  renderQACategories();
-}
-
-function renderQACategories() {
-  const searchEl = document.getElementById("qa-search");
-  const container = document.getElementById("qa-categories-list");
-  if (!searchEl || !container) return;
-  const q = (searchEl.value || "").toLowerCase();
-  const filteredCats = state.qaCategories
-    .map((cat) => {
-      if (!q) return cat;
-      const catMatch = `${cat.name} ${cat.essence_summary}`.toLowerCase().includes(q);
-      const matchedItems = (cat.items || []).filter((it) =>
-        `${it.question} ${it.answer} ${it.subtopic}`.toLowerCase().includes(q)
-      );
-      if (catMatch) return cat;
-      if (matchedItems.length) return { ...cat, items: matchedItems };
-      return null;
-    })
-    .filter(Boolean);
-
-  if (!filteredCats.length) {
-    container.innerHTML = `<div class="empty-state">Chưa có câu hỏi nào. Nhập câu hỏi ở thanh trên và bấm <strong>Hỏi nhanh</strong>.</div>`;
-    return;
-  }
-
-  container.innerHTML = filteredCats
-    .map(
-      (cat, idx) => `
-      <details class="qa-cat-card" ${idx === 0 || q ? "open" : ""}>
-        <summary>
-          <span class="icon-heading">${svgIcon("folder", true)} ${esc(cat.name)} <span class="badge badge-info">${cat.items.length}</span></span>
-          <button type="button" class="btn-icon" onclick="event.preventDefault(); event.stopPropagation(); deleteQACategory(${cat.id}, this)" title="Xóa chủ đề">${svgIcon("x", true)}</button>
-        </summary>
-        ${cat.essence_summary ? `<div class="qa-cat-essence">${esc(cat.essence_summary)}</div>` : ""}
-        <div class="qa-items-stack">
-          ${cat.items
-            .map(
-              (it) => `
-              <div class="qa-item-box">
-                <div class="section-row">
-                  <div>
-                    ${it.subtopic ? `<span class="badge">${esc(it.subtopic)}</span>` : ""}
-                    <span class="muted-xs">${esc(formatDayMonth(it.created_at))}</span>
-                  </div>
-                  <button class="btn-icon" onclick="deleteQAItem(${it.id}, this)" title="Xóa câu hỏi">${svgIcon("x", true)}</button>
-                </div>
-                <strong>${esc(it.question)}</strong>
-                ${it.image_url ? `<img class="qa-inline-thumb" src="${esc(it.image_url)}" alt="Ảnh đính kèm" />` : ""}
-                <div class="qa-answer-text">${esc(it.answer)}</div>
-                ${
-                  it.sources?.length
-                    ? `<div class="qa-sources">${it.sources
-                        .map((s) => `<a class="source-chip" href="${esc(s.url)}" target="_blank" rel="noopener">${svgIcon("link", true)} ${esc(s.title)}</a>`)
-                        .join("")}</div>`
-                    : ""
-                }
-              </div>`
-            )
-            .join("")}
-        </div>
-      </details>
-    `
-    )
-    .join("");
-}
-
-window.deleteQAItem = (id, btnEl) => {
-  let snapshot = null;
-  for (const cat of state.qaCategories) {
-    const found = (cat.items || []).find((x) => x.id === id);
-    if (found) {
-      snapshot = {
-        category_name: cat.name,
-        essence_summary: cat.essence_summary || "",
-        domain_key: cat.domain_key || "",
-        items: [{ ...found, sources: found.sources || [] }],
-      };
-      break;
-    }
-  }
-  requestConfirmDelete(btnEl, async () => {
-    await api(`/api/qa/items/${id}`, { method: "DELETE" });
-    if (snapshot) {
-      pushUndoRecord({ kind: "qa_snapshot", snapshot, label: snapshot.items[0].question });
-    }
-    await loadQACategories();
-    showBanner(`Đã xóa câu hỏi • Nhấn Ctrl+Z để khôi phục.`);
-  });
-};
-window.deleteQACategory = (id, btnEl) => {
-  const cat = state.qaCategories.find((c) => c.id === id);
-  const snapshot = cat && cat.items?.length ? {
-    category_name: cat.name,
-    essence_summary: cat.essence_summary || "",
-    domain_key: cat.domain_key || "",
-    items: cat.items.map((x) => ({ ...x, sources: x.sources || [] })),
-  } : null;
-  requestConfirmDelete(btnEl, async () => {
-    await api(`/api/qa/categories/${id}`, { method: "DELETE" });
-    if (snapshot) {
-      pushUndoRecord({ kind: "qa_snapshot", snapshot, label: snapshot.category_name });
-    }
-    await loadQACategories();
-    showBanner(`Đã xóa chủ đề • Nhấn Ctrl+Z để khôi phục.`);
-  });
-};
-
-function setupQAHandlers() {
-  document.getElementById("qa-search")?.addEventListener("input", renderQACategories);
-  document.getElementById("btn-refresh-qa")?.addEventListener("click", loadQACategories);
-}
 
 /* ==================== GEMINI CONFIG ==================== */
 async function loadGeminiConfig() {
@@ -5287,111 +5360,46 @@ function setupGeminiHandlers() {
     inp.type = inp.type === "password" ? "text" : "password";
   });
 
-  document.getElementById("btn-save-gemini").addEventListener("click", async () => {
-    const rawKey = document.getElementById("gemini-api-key").value.trim();
-    const payload = {
-      model: document.getElementById("gemini-model-select").value,
-      enabled: document.getElementById("gemini-enabled-toggle").checked,
-    };
-    if (rawKey) payload.api_key = rawKey;
-    try {
-      await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify(payload) });
-      await loadGeminiConfig();
-      showBanner("Đã lưu Gemini API Key cục bộ!");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
-
-  document.getElementById("btn-test-gemini").addEventListener("click", async () => {
-    const rawKey = document.getElementById("gemini-api-key").value.trim();
-    const model = document.getElementById("gemini-model-select").value;
-    try {
-      if (rawKey) {
-        await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify({ api_key: rawKey, model, enabled: true }) });
+  document.getElementById("btn-save-gemini").addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
+      const rawKey = document.getElementById("gemini-api-key").value.trim();
+      const payload = {
+        model: document.getElementById("gemini-model-select").value,
+        enabled: document.getElementById("gemini-enabled-toggle").checked,
+      };
+      if (rawKey) payload.api_key = rawKey;
+      try {
+        await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify(payload) });
         await loadGeminiConfig();
+        showBanner("Đã lưu Gemini API Key cục bộ!");
+      } catch (err) {
+        showBanner(err.message, true);
       }
-      const res = await api("/api/capture/gemini-test", { method: "POST" });
-      showBanner(res.message || "Kết nối Gemini thành công!");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
+    })
+  );
+
+  document.getElementById("btn-test-gemini").addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang kiểm tra...", async () => {
+      const rawKey = document.getElementById("gemini-api-key").value.trim();
+      const model = document.getElementById("gemini-model-select").value;
+      try {
+        if (rawKey) {
+          await api("/api/capture/gemini-config", { method: "POST", body: JSON.stringify({ api_key: rawKey, model, enabled: true }) });
+          await loadGeminiConfig();
+        }
+        const res = await api("/api/capture/gemini-test", { method: "POST" });
+        showBanner(res.message || "Kết nối Gemini thành công!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 
   document.getElementById("btn-clear-gemini").addEventListener("click", async () => {
     await api("/api/capture/gemini-config", { method: "DELETE" });
     await loadGeminiConfig();
     showBanner("Đã xóa Gemini API Key.");
   });
-}
-
-/* ==================== NOTES ==================== */
-async function loadNotes() {
-  const countEl = document.getElementById("notes-count");
-  if (!countEl && !document.getElementById("notes-list")) return;
-  state.notes = await api("/api/capture/notes");
-  state.notesById = {};
-  for (const n of state.notes) state.notesById[n.id] = n;
-  if (countEl) countEl.textContent = state.notes.length;
-  renderNotes();
-}
-
-function renderNotes() {
-  const searchEl = document.getElementById("notes-search");
-  const el = document.getElementById("notes-list");
-  if (!searchEl || !el) return;
-  const q = (searchEl.value || "").toLowerCase();
-  const filtered = state.notes.filter((n) => `${n.title} ${n.summary} ${n.content} ${n.tags}`.toLowerCase().includes(q));
-  if (!filtered.length) {
-    el.innerHTML = `<div class="empty-state">Chưa có ghi chú nào.</div>`;
-    return;
-  }
-  el.innerHTML = filtered
-    .map(
-      (n) => `
-    <div class="note-card" data-ctx-type="note" data-ctx-id="${n.id}">
-      <div class="section-row">
-        <strong>${esc(n.title)}</strong>
-        <button class="btn-icon" onclick="deleteNote(${n.id}, this)" title="Xóa">${svgIcon("x", true)}</button>
-      </div>
-      <div class="muted">${esc(n.summary || n.content)}</div>
-      <div class="muted-xs">${esc(n.tags)} • ${esc(formatDayMonth(n.created_at))}</div>
-    </div>`
-    )
-    .join("");
-}
-
-window.deleteNote = (id, btnEl) => {
-  const found = state.notes.find((x) => x.id === id);
-  const snapshot = found ? { ...found } : null;
-  requestConfirmDelete(btnEl, async () => {
-    await api(`/api/capture/notes/${id}`, { method: "DELETE" });
-    if (snapshot) {
-      pushUndoRecord({ kind: "note", item: snapshot, label: snapshot.title });
-    }
-    await loadNotes();
-    showBanner(`Đã xóa ghi chú "${snapshot?.title || ""}" • Nhấn Ctrl+Z để khôi phục.`);
-  });
-};
-
-function setupNotesHandlers() {
-  document.getElementById("manual-note-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    await api("/api/capture/notes", {
-      method: "POST",
-      body: JSON.stringify({
-        title: document.getElementById("note-title").value,
-        content: document.getElementById("note-content").value,
-        tags: document.getElementById("note-tags").value,
-      }),
-    });
-    document.getElementById("note-title").value = "";
-    document.getElementById("note-content").value = "";
-    document.getElementById("note-tags").value = "";
-    await loadNotes();
-    showBanner("Đã lưu ghi chú!");
-  });
-  document.getElementById("notes-search")?.addEventListener("input", renderNotes);
 }
 
 /* ==================== RIGHT-CLICK CONTEXT MENU & BOOTSTRAP ==================== */
@@ -5505,7 +5513,6 @@ function setupRightClickContextMenu() {
       } else if (action === "delete") {
         if (type === "schedule") window.deleteScheduleItem(id, card);
         else if (type === "goal") window.deleteGoalItem(id, card);
-        else if (type === "note") window.deleteNote(id, card);
         else if (type === "draft_goal") window.removeDraftGoal(id, card);
       }
     } catch (err) {
@@ -5641,10 +5648,22 @@ function getCommandPaletteCommands() {
       },
     },
     { id: "go_today", label: "Quay về ngày Hôm nay", hint: "Lịch", run: () => setTimelineDateToToday(true) && reloadCurrentScheduleScope() },
+    { id: "go_prev_day", label: "Xem ngày hôm qua / lùi 1 ngày", hint: "Phím [", run: () => jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), -1)) },
+    { id: "go_next_day", label: "Xem ngày mai / tiến 1 ngày", hint: "Phím ]", run: () => jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), 1)) },
     { id: "daily_summary", label: "Mở Tổng kết ngày", hint: "Báo cáo", run: () => generateAndShowDailySummary() },
     { id: "open_goals", label: "Mở cài đặt Mục tiêu", hint: "Mục tiêu", run: () => openGoalsModal() },
     { id: "open_settings", label: "Mở Cài đặt & Tùy chỉnh giao diện", hint: "Cài đặt", run: () => openSettingsModal("customize") },
     { id: "export_backup", label: "Sao lưu dữ liệu ra file JSON (Backup)", hint: "An toàn", run: () => exportBackupJson() },
+    {
+      id: "auto_backup_now",
+      label: "Tạo bản sao lưu tự động ngay (xoay vòng 5 bản)",
+      hint: "Backup",
+      run: async () => {
+        await api("/api/backup/auto-now", { method: "POST" });
+        await loadAutoBackups();
+        showBanner("Đã tạo bản sao lưu tự động JSON!");
+      },
+    },
     {
       id: "cycle_ruler_step",
       label: "Đổi bậc chia trục 24h (5p ↔ 15p ↔ 30p ↔ 60p)",
@@ -5662,26 +5681,266 @@ function getCommandPaletteCommands() {
   ];
 }
 
+function parsePaletteDateToken(raw) {
+  const s = foldVn(raw).trim();
+  const today = getLocalDateStr();
+  if (!s) return null;
+  if (s === "hom nay" || s === "today") return { date: today, label: `Hôm nay (${formatDayMonth(today)})` };
+  if (s === "hom qua" || s === "yesterday") {
+    const d = shiftIsoDate(today, -1);
+    return { date: d, label: `Hôm qua (${formatDayMonth(d)})` };
+  }
+  if (s === "ngay mai" || s === "mai" || s === "tomorrow") {
+    const d = shiftIsoDate(today, 1);
+    return { date: d, label: `Ngày mai (${formatDayMonth(d)})` };
+  }
+  if (s === "ngay kia") {
+    const d = shiftIsoDate(today, 2);
+    return { date: d, label: `Ngày kia (${formatDayMonth(d)})` };
+  }
+  const isoM = s.match(/^(?:ngay\s+)?(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoM) {
+    const iso = `${isoM[1]}-${isoM[2].padStart(2, "0")}-${isoM[3].padStart(2, "0")}`;
+    return { date: iso, label: `Ngày ${formatDayMonth(iso)}` };
+  }
+  const vnM = s.match(/^(?:ngay\s+)?(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?$/);
+  if (vnM) {
+    const dd = Number(vnM[1]);
+    const mm = Number(vnM[2]);
+    const yyyy = vnM[3] ? Number(vnM[3]) : new Date().getFullYear();
+    if (dd >= 1 && dd <= 31 && mm >= 1 && mm <= 12) {
+      const iso = `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+      return { date: iso, label: `Ngày ${formatDayMonth(iso)}` };
+    }
+  }
+  return null;
+}
+
+function buildSmartPaletteActions(rawQuery) {
+  const q = String(rawQuery || "").trim();
+  if (!q) return [];
+  const actions = [];
+  const qFold = foldVn(q);
+
+  const dateHit = parsePaletteDateToken(q);
+  if (dateHit) {
+    actions.push({
+      id: `smart_jump_${dateHit.date}`,
+      group: "Hành động thông minh",
+      label: `Nhảy tới ${dateHit.label}`,
+      hint: "Nhảy ngày",
+      run: () => jumpToDate(dateHit.date),
+    });
+  }
+
+  const taskMatch = q.match(/^(?:\+\s*|việc\s+|viec\s+|thêm\s+|them\s+)(.+)$/i);
+  if (taskMatch && taskMatch[1].trim()) {
+    let rawTask = taskMatch[1].trim();
+    let startTime = null;
+    let endTime = null;
+    let durMin = 60;
+    const durMatch = rawTask.match(/\s+(\d{1,3})\s*(?:p|phút|phut|m|min)\b/i);
+    if (durMatch) {
+      durMin = Math.max(5, Math.min(480, Number(durMatch[1])));
+      rawTask = (rawTask.slice(0, durMatch.index) + rawTask.slice(durMatch.index + durMatch[0].length)).trim();
+    }
+    const timeMatch = rawTask.match(/(?:lúc|luc|từ|tu)?\s*(\d{1,2})(?::(\d{2})|h(\d{2})?)\b/i);
+    if (timeMatch) {
+      const hh = Number(timeMatch[1]);
+      const mm = Number(timeMatch[2] || timeMatch[3] || 0);
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        startTime = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+        const endM = Math.min(1439, hh * 60 + mm + durMin);
+        endTime = minToHHMM(endM);
+        rawTask = (rawTask.slice(0, timeMatch.index) + rawTask.slice(timeMatch.index + timeMatch[0].length)).trim();
+      }
+    }
+    const cleanTitle = rawTask || taskMatch[1].trim();
+    const targetDate = state.selectedDate || getLocalDateStr();
+    actions.push({
+      id: "smart_add_task",
+      group: "Hành động thông minh",
+      label: `Thêm việc: "${cleanTitle}"${startTime ? ` (${startTime}–${endTime})` : ` (${durMin}p)`}`,
+      hint: formatDayMonth(targetDate),
+      run: async () => {
+        const saved = await api("/api/scheduler/items", {
+          method: "POST",
+          body: JSON.stringify({
+            title: cleanTitle,
+            target_date: targetDate,
+            start_time: startTime,
+            end_time: endTime,
+            duration_minutes: durMin,
+            item_type: "task",
+            priority: 3,
+          }),
+        });
+        if (saved?.id) pushUndoRecord({ kind: "schedule_created", id: saved.id, label: cleanTitle });
+        await reloadCurrentScheduleScope();
+        showBanner(`Đã thêm việc "${cleanTitle}" (Ctrl+Z hoàn tác).`);
+      },
+    });
+  }
+
+  const finPrefix = /^(chi|thu|mua|vay|cho vay|chuyen|chuyển)\b/i.test(qFold);
+  const hasMoneyToken = /\d+\s*(k|nghin|nghìn|tr|trieu|triệu|cu|củ|d|đ|000)\b/i.test(qFold) || /\b\d{4,}\b/.test(qFold);
+  if (finPrefix && hasMoneyToken) {
+    actions.push({
+      id: "smart_add_finance",
+      group: "Hành động thông minh",
+      label: `Ghi nhanh tài chính: "${q}"`,
+      hint: "Tài chính",
+      run: async () => {
+        const parsed = await api("/api/finance/parse", {
+          method: "POST",
+          body: JSON.stringify({ transcript: q, default_date: getLocalDateStr() }),
+        });
+        const fit = (parsed?.finance_items || [])[0];
+        if (!fit) {
+          openFinanceQuickModal();
+          return;
+        }
+        const res = await api("/api/finance/transactions", {
+          method: "POST",
+          body: JSON.stringify({
+            tx_type: fit.tx_type,
+            amount: fit.amount,
+            account_id: fit.account_id || null,
+            target_account_id: fit.target_account_id || null,
+            counterparty: fit.counterparty || "",
+            stock_quantity: fit.stock_quantity || 0,
+            description: fit.description || q,
+            tx_date: fit.tx_date || getLocalDateStr(),
+            source: "cmd_palette",
+          }),
+        });
+        if (res?.transaction?.id) {
+          pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: fit.description || q });
+        }
+        if (document.querySelector('[data-tab-panel="finance"].active')) {
+          await loadFinanceDashboard();
+        }
+        notifyFinanceBudgetAlerts(res?.budget_alerts);
+        showBanner(`Đã ghi ${fit.tx_label || "giao dịch"}: ${fit.description || q} (Ctrl+Z hoàn tác).`);
+      },
+    });
+  }
+
+  const noteMatch = q.match(/^(?:ghi\s+chú|ghi\s+chu|ghi|note)\s+(.+)$/i);
+  if (noteMatch && noteMatch[1].trim()) {
+    const content = noteMatch[1].trim();
+    const targetDate = state.selectedDate || getLocalDateStr();
+    actions.push({
+      id: "smart_add_note",
+      group: "Hành động thông minh",
+      label: `Lưu ghi chú: "${content}"`,
+      hint: formatDayMonth(targetDate),
+      run: async () => {
+        const created = await api("/api/journal/daily-notes", {
+          method: "POST",
+          body: JSON.stringify({ content, note_date: targetDate }),
+        });
+        if (created?.id) {
+          pushUndoRecord({ kind: "daily_note_created", id: created.id, label: content.slice(0, 40) });
+        }
+        if (document.querySelector('[data-tab-panel="ai"].active')) {
+          await loadDailyNotes();
+        }
+        showBanner(`Đã lưu ghi chú ngày ${formatDayMonth(targetDate)} (Ctrl+Z hoàn tác).`);
+      },
+    });
+  }
+  return actions;
+}
+
+const SEARCH_TYPE_LABELS = {
+  schedule: "Lịch trình",
+  daily_note: "Ghi chú",
+  note: "Kho ghi chú",
+  knowledge: "5W1H",
+  qa: "Hỏi đáp",
+  finance_tx: "Tài chính",
+  finance_debt: "Sổ nợ",
+};
+
+function navigateToSearchResult(item) {
+  if (!item) return;
+  if (item.tab === "schedule") {
+    jumpToDate(item.date || getLocalDateStr(), { switchTab: "schedule" });
+    return;
+  }
+  if (item.tab === "finance") {
+    switchMainTab("finance");
+    return;
+  }
+  if (item.type === "knowledge" && item.date) {
+    jumpToDate(item.date, { switchTab: "ai" });
+    return;
+  }
+  if (item.type === "daily_note") {
+    const filterInp = document.getElementById("quick-note-filter-date");
+    const clearBtn = document.getElementById("btn-clear-note-filter");
+    state.dailyNoteFilterDate = item.date || "";
+    if (filterInp) filterInp.value = state.dailyNoteFilterDate;
+    clearBtn?.classList.toggle("hidden", !state.dailyNoteFilterDate);
+    switchMainTab("ai");
+    return;
+  }
+  switchMainTab("ai");
+}
+
 function renderCommandPalette(query = "") {
   const listEl = document.getElementById("cmd-palette-list");
   if (!listEl) return;
-  const q = (query || "").trim().toLowerCase();
-  const items = getCommandPaletteCommands().filter((c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
+  const rawQ = String(query || "").trim();
+  const qFold = foldVn(rawQ);
+  const smartItems = buildSmartPaletteActions(rawQ);
+  const cmdItems = getCommandPaletteCommands()
+    .filter((c) => !qFold || foldVn(`${c.label} ${c.hint}`).includes(qFold))
+    .map((c) => ({ ...c, group: "Lệnh nhanh" }));
+
+  const searchItems = (rawQ.length >= 2 && state.cmdSearchQuery === rawQ ? state.cmdSearchResults || [] : []).map((r) => {
+    const typeLbl = SEARCH_TYPE_LABELS[r.type] || r.type;
+    const amtText = typeof r.amount === "number" ? ` • ${formatMoneyVnd(r.amount)}` : "";
+    const dateText = r.date ? formatDayMonth(r.date) : "";
+    const snippet = [dateText, r.snippet].filter(Boolean).join(" • ") + amtText;
+    return {
+      id: `search_${r.type}_${r.id}`,
+      group: "Tìm kiếm xuyên app",
+      label: r.title || typeLbl,
+      snippet,
+      hint: typeLbl,
+      run: () => navigateToSearchResult(r),
+    };
+  });
+
+  const items = [...smartItems, ...cmdItems, ...searchItems];
   window.__cmdFiltered = items;
   if (state.cmdPaletteIndex >= items.length) state.cmdPaletteIndex = 0;
   if (!items.length) {
-    listEl.innerHTML = `<div class="muted-xs" style="padding:8px;">Không tìm thấy lệnh phù hợp.</div>`;
+    listEl.innerHTML = `<div class="muted-xs" style="padding:8px;">Không tìm thấy lệnh hoặc dữ liệu phù hợp.</div>`;
     return;
   }
+
+  let lastGroup = "";
   listEl.innerHTML = items
-    .map(
-      (c, idx) => `
-      <button type="button" class="cmd-palette-item ${idx === state.cmdPaletteIndex ? "active" : ""}" onclick="runCommandPaletteItem(${idx})">
-        <span>${esc(c.label)}</span>
-        <kbd class="kbd-chip">${esc(c.hint)}</kbd>
-      </button>
-    `
-    )
+    .map((c, idx) => {
+      const grpHead =
+        c.group && c.group !== lastGroup
+          ? `<div class="cmd-palette-group-label">${esc(c.group)}</div>`
+          : "";
+      lastGroup = c.group || lastGroup;
+      return `
+        ${grpHead}
+        <button type="button" class="cmd-palette-item ${idx === state.cmdPaletteIndex ? "active" : ""}" onclick="runCommandPaletteItem(${idx})">
+          <div class="cmd-palette-item-main">
+            <span>${esc(c.label)}</span>
+            ${c.snippet ? `<span class="cmd-palette-snippet">${esc(c.snippet)}</span>` : ""}
+          </div>
+          <kbd class="kbd-chip cmd-palette-badge">${esc(c.hint)}</kbd>
+        </button>
+      `;
+    })
     .join("");
 }
 
@@ -5696,6 +5955,8 @@ function openCommandPalette() {
   const inp = document.getElementById("cmd-palette-input");
   if (!modal || !inp) return;
   state.cmdPaletteIndex = 0;
+  state.cmdSearchResults = [];
+  state.cmdSearchQuery = "";
   inp.value = "";
   renderCommandPalette("");
   modal.classList.remove("hidden");
@@ -5703,6 +5964,10 @@ function openCommandPalette() {
 }
 
 function closeCommandPalette() {
+  if (state.cmdSearchTimer) {
+    clearTimeout(state.cmdSearchTimer);
+    state.cmdSearchTimer = null;
+  }
   document.getElementById("cmd-palette-modal")?.classList.add("hidden");
 }
 
@@ -5728,8 +5993,25 @@ function setupPhase2Enhancements() {
     if (e.target === cmdModal) closeCommandPalette();
   });
   cmdInp?.addEventListener("input", () => {
+    const q = (cmdInp.value || "").trim();
     state.cmdPaletteIndex = 0;
-    renderCommandPalette(cmdInp.value);
+    renderCommandPalette(q);
+    if (state.cmdSearchTimer) clearTimeout(state.cmdSearchTimer);
+    if (q.length < 2) {
+      state.cmdSearchResults = [];
+      state.cmdSearchQuery = "";
+      return;
+    }
+    const reqSeq = ++state.cmdSearchSeq;
+    state.cmdSearchTimer = setTimeout(async () => {
+      try {
+        const res = await api(`/api/search?q=${encodeURIComponent(q)}&limit=18`);
+        if (reqSeq !== state.cmdSearchSeq) return;
+        state.cmdSearchQuery = q;
+        state.cmdSearchResults = Array.isArray(res?.results) ? res.results : [];
+        renderCommandPalette(cmdInp.value);
+      } catch (_) {}
+    }, 160);
   });
   cmdInp?.addEventListener("keydown", (e) => {
     const items = window.__cmdFiltered || [];
@@ -5854,6 +6136,9 @@ function switchSettingsTab(tabName) {
   document.querySelectorAll("#settings-modal .settings-pane").forEach((p) => {
     p.classList.toggle("active", p.dataset.spane === tabName);
   });
+  if (tabName === "rules") {
+    loadAutoBackups();
+  }
 }
 
 function applyPreferencesToUI(prefs) {
@@ -6148,6 +6433,52 @@ async function loadPreferences() {
   } catch (_) {}
 }
 
+async function loadAutoBackups() {
+  const box = document.getElementById("auto-backup-list");
+  if (!box) return;
+  try {
+    const res = await api("/api/backup/auto-list");
+    const list = Array.isArray(res?.backups) ? res.backups : [];
+    if (!list.length) {
+      box.innerHTML = `<div class="muted-xs">Chưa có bản sao lưu tự động nào.</div>`;
+      return;
+    }
+    box.innerHTML = list
+      .map((b) => {
+        const kb = Math.max(1, Math.round(Number(b.size_bytes || 0) / 1024));
+        const ts = formatDayMonth(b.created_at);
+        return `
+          <div class="auto-backup-row">
+            <span class="muted-xs"><strong>${esc(b.filename)}</strong> (${kb} KB • ${esc(ts)})</span>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="restoreAutoBackupFile('${esc(b.filename)}', this)">Khôi phục</button>
+          </div>
+        `;
+      })
+      .join("");
+  } catch (_) {
+    box.innerHTML = `<div class="muted-xs">Không tải được danh sách sao lưu tự động.</div>`;
+  }
+}
+
+window.restoreAutoBackupFile = async (filename, btnEl) => {
+  await withButtonBusy(btnEl, "Đang khôi phục...", async () => {
+    try {
+      const res = await api(`/api/backup/auto-restore/${encodeURIComponent(filename)}`, { method: "POST" });
+      if (res.preferences) {
+        state.prefs = res.preferences;
+        applyPreferencesToUI(res.preferences);
+        populatePreferencesForm(res.preferences);
+      }
+      await loadAllInitialData();
+      const msgEl = document.getElementById("backup-status-msg");
+      if (msgEl) msgEl.textContent = `Đã khôi phục từ ${filename} (+${res.total_restored || 0} bản ghi, giữ nguyên dữ liệu cũ).`;
+      showBanner(`Khôi phục bản sao lưu ${filename} thành công!`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+};
+
 async function exportBackupJson() {
   try {
     const data = await api("/api/backup/export");
@@ -6204,12 +6535,14 @@ function setupPreferencesHandlers() {
     }
   };
 
-  document.getElementById("btn-save-prefs")?.addEventListener("click", handleSavePrefs);
-  document.getElementById("btn-save-prefs-rules")?.addEventListener("click", handleSavePrefs);
-  document.getElementById("btn-save-prefs-proactive")?.addEventListener("click", async () => {
-    await handleSavePrefs();
-    await pollProactivePrompt(false);
-  });
+  document.getElementById("btn-save-prefs")?.addEventListener("click", (e) => withButtonBusy(e.currentTarget, "Đang lưu...", handleSavePrefs));
+  document.getElementById("btn-save-prefs-rules")?.addEventListener("click", (e) => withButtonBusy(e.currentTarget, "Đang lưu...", handleSavePrefs));
+  document.getElementById("btn-save-prefs-proactive")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
+      await handleSavePrefs();
+      await pollProactivePrompt(false);
+    })
+  );
   document.getElementById("pref-windows-startup")?.addEventListener("change", async (e) => {
     const chkEl = e.currentTarget;
     const enabled = Boolean(chkEl?.checked);
@@ -6232,29 +6565,46 @@ function setupPreferencesHandlers() {
     state.proactiveCollapsed = false;
     await pollProactivePrompt(true);
   });
-  document.getElementById("btn-trigger-proactive-toast")?.addEventListener("click", async () => {
-    try {
-      const res = await api("/api/proactive/dispatch-toast?force=true", { method: "POST" });
-      showBanner(res.sent ? "Đã gửi Windows Toast 3 nút tương tác!" : "Chưa gửi được Toast.");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
+  document.getElementById("btn-trigger-proactive-toast")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang gửi...", async () => {
+      try {
+        const res = await api("/api/proactive/dispatch-toast?force=true", { method: "POST" });
+        showBanner(res.sent ? "Đã gửi Windows Toast 3 nút tương tác!" : "Chưa gửi được Toast.");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 
-  document.getElementById("btn-reset-prefs")?.addEventListener("click", async () => {
-    try {
-      const defaults = await api("/api/preferences/reset", { method: "POST" });
-      state.prefs = defaults;
-      applyPreferencesToUI(defaults);
-      populatePreferencesForm(defaults);
-      await reloadCurrentScheduleScope();
-      showBanner("Đã khôi phục cài đặt giao diện & quy tắc mặc định (giữ nguyên 100% dữ liệu)!");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
+  document.getElementById("btn-reset-prefs")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang đặt lại...", async () => {
+      try {
+        const defaults = await api("/api/preferences/reset", { method: "POST" });
+        state.prefs = defaults;
+        applyPreferencesToUI(defaults);
+        populatePreferencesForm(defaults);
+        await reloadCurrentScheduleScope();
+        showBanner("Đã khôi phục cài đặt giao diện & quy tắc mặc định (giữ nguyên 100% dữ liệu)!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 
-  document.getElementById("btn-export-backup")?.addEventListener("click", exportBackupJson);
+  document.getElementById("btn-export-backup")?.addEventListener("click", (e) => withButtonBusy(e.currentTarget, "Đang xuất...", exportBackupJson));
+  document.getElementById("btn-auto-backup-now")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
+      try {
+        const res = await api("/api/backup/auto-now", { method: "POST" });
+        await loadAutoBackups();
+        const msgEl = document.getElementById("backup-status-msg");
+        if (msgEl) msgEl.textContent = `Đã tạo ${res.filename || "bản sao lưu"} (tự xoay vòng tối đa 5 bản).`;
+        showBanner("Đã tạo bản sao lưu tự động JSON!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
   const fileInp = document.getElementById("backup-file-input");
   document.getElementById("btn-import-backup")?.addEventListener("click", () => fileInp?.click());
   fileInp?.addEventListener("change", async () => {
@@ -7500,9 +7850,18 @@ async function loadDailyNotes() {
 function renderDailyNotes() {
   const listEl = document.getElementById("quick-notes-list");
   if (!listEl) return;
-  const groups = state.dailyNotesGrouped || [];
+  const qFold = foldVn((state.dailyNoteSearchQuery || "").trim());
+  const groups = (state.dailyNotesGrouped || [])
+    .map((grp) => {
+      if (!qFold) return grp;
+      const filtered = (grp.notes || []).filter((n) => foldVn(`${grp.note_date} ${n.content}`).includes(qFold));
+      return filtered.length ? { ...grp, notes: filtered } : null;
+    })
+    .filter(Boolean);
   if (!groups.length) {
-    listEl.innerHTML = `<div class="empty-state">Chưa có ghi chú nào.</div>`;
+    listEl.innerHTML = qFold
+      ? `<div class="empty-state">Không tìm thấy ghi chú khớp "${esc(state.dailyNoteSearchQuery)}".</div>`
+      : `<div class="empty-state">Chưa có ghi chú nào.</div>`;
     return;
   }
   listEl.innerHTML = groups
@@ -7537,47 +7896,50 @@ function renderDailyNotes() {
 
 async function saveQuickDailyNote() {
   const inp = document.getElementById("quick-note-input");
+  const btn = document.getElementById("btn-save-quick-note");
   if (!inp) return;
   const content = (inp.value || "").trim();
   if (!content) return;
-  try {
-    const fd = state.dailyNoteFilterDate || getLocalDateStr();
-    await api("/api/journal/daily-notes", {
-      method: "POST",
-      body: JSON.stringify({ content, note_date: fd }),
-    });
-    inp.value = "";
-    await loadDailyNotes();
-    showBanner(`Đã lưu ghi chú ngày ${formatDayMonth(fd)}`);
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+  await withButtonBusy(btn, "Đang lưu...", async () => {
+    try {
+      const fd = state.dailyNoteFilterDate || getLocalDateStr();
+      const created = await api("/api/journal/daily-notes", {
+        method: "POST",
+        body: JSON.stringify({ content, note_date: fd }),
+      });
+      if (created?.id) {
+        pushUndoRecord({ kind: "daily_note_created", id: created.id, label: content.slice(0, 40) });
+      }
+      inp.value = "";
+      await loadDailyNotes();
+      showBanner(`Đã lưu ghi chú ngày ${formatDayMonth(fd)} (Ctrl+Z hoàn tác)`);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
 }
 
-window.editQuickDailyNote = async (noteId) => {
+window.editQuickDailyNote = (noteId) => {
   const found = (state.dailyNotes || []).find((n) => Number(n.id) === Number(noteId));
   if (!found) return;
-  const next = window.prompt("Sửa nội dung ghi chú:", found.content || "");
-  if (next === null) return;
-  const clean = next.trim();
-  if (!clean) return;
-  try {
-    await api(`/api/journal/daily-notes/${noteId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ content: clean }),
-    });
-    await loadDailyNotes();
-    showBanner("Đã cập nhật ghi chú.");
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+  openQuickEditModal({
+    type: "daily_note",
+    id: found.id,
+    note_date: found.note_date,
+    content: found.content || "",
+  });
 };
 
 window.deleteQuickDailyNote = (noteId, btnEl) => {
+  const found = (state.dailyNotes || []).find((n) => Number(n.id) === Number(noteId));
   requestConfirmDelete(btnEl, async () => {
-    await api(`/api/journal/daily-notes/${noteId}`, { method: "DELETE" });
+    const res = await api(`/api/journal/daily-notes/${noteId}`, { method: "DELETE" });
+    const backup = res?.deleted || found;
+    if (backup) {
+      pushUndoRecord({ kind: "daily_note_deleted", item: backup, label: (backup.content || "").slice(0, 40) });
+    }
     await loadDailyNotes();
-    showBanner("Đã xóa ghi chú.");
+    showBanner("Đã xóa ghi chú (Ctrl+Z hoàn tác).");
   });
 };
 
@@ -7589,6 +7951,11 @@ function setupQuickNotesHandlers() {
       saveQuickDailyNote();
     }
   });
+  const searchInp = document.getElementById("quick-note-search");
+  searchInp?.addEventListener("input", () => {
+    state.dailyNoteSearchQuery = searchInp.value || "";
+    renderDailyNotes();
+  });
   const filterInp = document.getElementById("quick-note-filter-date");
   const clearBtn = document.getElementById("btn-clear-note-filter");
   filterInp?.addEventListener("change", async () => {
@@ -7598,7 +7965,9 @@ function setupQuickNotesHandlers() {
   });
   clearBtn?.addEventListener("click", async () => {
     state.dailyNoteFilterDate = "";
+    state.dailyNoteSearchQuery = "";
     if (filterInp) filterInp.value = "";
+    if (searchInp) searchInp.value = "";
     clearBtn.classList.add("hidden");
     await loadDailyNotes();
   });
@@ -7618,7 +7987,7 @@ function _getKeyboardNavScope() {
   const conflictM = document.getElementById("conflict-confirm-modal");
   if (conflictM && !conflictM.classList.contains("hidden")) return conflictM;
 
-  const modalIds = ["quick-edit-modal", "settings-modal", "goals-modal", "summary-modal", "onboarding-modal", "pin-lock-screen"];
+  const modalIds = ["quick-edit-modal", "finance-quick-modal", "settings-modal", "goals-modal", "summary-modal", "pin-lock-screen"];
   for (const id of modalIds) {
     const m = document.getElementById(id);
     if (m && !m.classList.contains("hidden")) return m;
@@ -7631,12 +8000,16 @@ function _collectNavItems(scope) {
     "button",
     ".main-nav-tab",
     ".scope-tab",
+    ".scope-btn",
     ".perf-scope-tab",
     ".settings-tab",
     ".tl-item[tabindex]",
     ".editor-row[tabindex]",
     ".zigzag-node[tabindex]",
     ".quick-note-item[tabindex]",
+    ".fin-acc-row[tabindex]",
+    ".fin-debt-row[tabindex]",
+    ".fin-tx-row[tabindex]",
     ".mood-group-btn",
     ".mood-word-btn",
     ".mood-intensity-btn",
@@ -7879,9 +8252,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupTimelineHandlers();
   setupQuickActionBar();
   setupKnowledgeReviewHandlers();
-  setupQAHandlers();
   setupGeminiHandlers();
-  setupNotesHandlers();
   setupQuickNotesHandlers();
   setupRightClickContextMenu();
   setupPhase2Enhancements();
@@ -8091,6 +8462,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (e.key === "2") return switchMainTab("analytics");
       if (e.key === "3") return switchMainTab("ai");
       if (e.key === "4") return switchMainTab("finance");
+      if (e.key === "[") {
+        e.preventDefault();
+        jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), -1));
+        return;
+      }
+      if (e.key === "]") {
+        e.preventDefault();
+        jumpToDate(shiftIsoDate(state.selectedDate || getLocalDateStr(), 1));
+        return;
+      }
       if (e.key.toLowerCase() === "t") {
         e.preventDefault();
         switchMainTab("schedule");
@@ -8109,7 +8490,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const isEditingText =
         active &&
         (active.tagName === "TEXTAREA" ||
-          (active.tagName === "INPUT" && ["text", "search", "password"].includes(active.type)));
+          (active.tagName === "INPUT" && ["text", "search", "password", "number", "date", "time"].includes(active.type)));
       if (isEditingText && active.value) return;
       if (!state.undoStack.length) return;
       e.preventDefault();
@@ -8126,7 +8507,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   setInterval(() => {
     syncDateIfMidnightPassed();
-    loadTimeAnalytics();
+    if (!document.hidden && document.querySelector('[data-tab-panel="analytics"].active, [data-tab-panel="schedule"].active')) {
+      loadTimeAnalytics();
+    }
   }, 30000);
 });
 
@@ -8351,7 +8734,7 @@ function renderFinanceAccounts(accounts) {
               editBtn = `<button type="button" class="btn btn-ghost btn-xs" onclick="promptUpdateAssetBalance(${a.id}, ${Number(a.market_value || 0)})" title="Cập nhật giá trị tay">Sửa giá trị</button>`;
             }
             return `
-              <div class="fin-acc-row">
+              <div class="fin-acc-row" tabindex="0">
                 <div class="fin-acc-main">
                   <strong>${esc(a.name)}</strong>
                   ${subMeta ? `<span class="muted-xs">${esc(subMeta)}</span>` : ""}
@@ -8380,7 +8763,7 @@ function renderFinanceAccounts(accounts) {
             <span><strong>${esc(a.name)}</strong> <span class="muted-xs">(${grpLbl}${a.stock_symbol ? ` • ${esc(a.stock_symbol)} x${a.quantity}` : ""})</span></span>
             <div class="row-actions" style="margin:0;gap:5px;">
               <span class="muted-xs">${formatMoneyVnd(a.market_value)}</span>
-              <button type="button" class="btn-icon" onclick="deleteFinanceAccount(${a.id}, '${esc(a.name)}')" title="Xóa / Ẩn">${svgIcon("x", true)}</button>
+              <button type="button" class="btn-icon" onclick="deleteFinanceAccount(${a.id}, '${esc(a.name)}', this)" title="Xóa / Ẩn">${svgIcon("x", true)}</button>
             </div>
           </div>
         `;
@@ -8408,7 +8791,7 @@ function renderFinanceDebts(debts, summary) {
       const typeLbl = isBorrow ? "Đi vay" : "Cho vay";
       const actLbl = isBorrow ? "Trả hết" : "Đã thu";
       return `
-        <div class="fin-debt-row">
+        <div class="fin-debt-row" tabindex="0">
           <div class="fin-acc-main">
             <div><span class="fin-tx-badge ${badgeCls}">${typeLbl}</span> <strong>${esc(d.counterparty)}</strong></div>
             <span class="muted-xs">${esc(formatDayMonth(d.debt_date))}${d.account_name ? ` • ${esc(d.account_name)}` : ""}</span>
@@ -8441,7 +8824,7 @@ function renderFinanceTransactions(transactions) {
       const badgeCls = t.tx_type === "income" || t.tx_type === "expense_asset" ? "fin-badge-fin" : (isNeg ? "fin-badge-neg" : "");
       const route = t.target_account_name ? `${t.account_name || ""} → ${t.target_account_name}` : (t.account_name || "");
       return `
-        <div class="fin-tx-row">
+        <div class="fin-tx-row" tabindex="0">
           <div class="fin-tx-main">
             <div><span class="fin-tx-badge ${badgeCls}">${esc(lbl)}</span> <strong>${esc(t.description || lbl)}</strong></div>
             <span class="muted-xs">${esc(formatDayMonth(t.tx_date))} • ${esc(route)}${t.counterparty ? ` • ${esc(t.counterparty)}` : ""}</span>
@@ -8529,37 +8912,21 @@ async function loadFinanceDashboard() {
   }
 }
 
-window.promptUpdateAssetBalance = async (accountId, currentVal) => {
-  const input = window.prompt("Nhập giá trị hiện tại mới cho tài sản (VNĐ):", String(Math.round(currentVal || 0)));
-  if (input === null) return;
-  const parsed = parseVnQuickAmount(input);
-  try {
-    await api(`/api/finance/accounts/${accountId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ balance: parsed }),
-    });
-    pushUndoRecord({
-      kind: "finance_account_patch",
-      id: accountId,
-      patch: { balance: currentVal },
-      redo_patch: { balance: parsed },
-      label: "Cập nhật giá trị tài sản",
-    });
-    await loadFinanceDashboard();
-    showBanner("Đã cập nhật giá trị tài sản (Ctrl+Z hoàn tác).");
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+window.promptUpdateAssetBalance = (accountId, currentVal) => {
+  openQuickEditModal({
+    type: "finance_account",
+    id: accountId,
+    title: String(Math.round(currentVal || 0)),
+    currentVal: Number(currentVal || 0),
+  });
 };
 
-window.deleteFinanceAccount = async (accountId, name) => {
-  try {
+window.deleteFinanceAccount = (accountId, name, btnEl) => {
+  requestConfirmDelete(btnEl, async () => {
     await api(`/api/finance/accounts/${accountId}`, { method: "DELETE" });
     await loadFinanceDashboard();
     showBanner(`Đã gỡ ví/tài sản "${name}".`);
-  } catch (err) {
-    showBanner(err.message, true);
-  }
+  });
 };
 
 window.settleFinanceDebt = async (debtId) => {
@@ -8620,22 +8987,21 @@ function setupFinanceHandlers() {
     } catch (_) {}
   });
 
-  document.getElementById("btn-fin-refresh-stocks")?.addEventListener("click", async () => {
-    const btn = document.getElementById("btn-fin-refresh-stocks");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await api("/api/finance/stocks/refresh", { method: "POST" });
-      await loadFinanceDashboard();
-      showBanner(res.message || "Đã làm mới giá cổ phiếu.", Boolean(res.offline));
-    } catch (err) {
-      showBanner(err.message, true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
+  document.getElementById("btn-fin-refresh-stocks")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang tải...", async () => {
+      try {
+        const res = await api("/api/finance/stocks/refresh", { method: "POST" });
+        await loadFinanceDashboard();
+        showBanner(res.message || "Đã làm mới giá cổ phiếu.", Boolean(res.offline));
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 
   document.getElementById("finance-quick-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     const tx_type = document.getElementById("fq-tx-type")?.value || "expense_consumption";
     const amount = parseVnQuickAmount(document.getElementById("fq-amount")?.value || "");
     if (!amount || amount <= 0) return showBanner("Nhập số tiền hợp lệ (> 0).", true);
@@ -8647,31 +9013,33 @@ function setupFinanceHandlers() {
     const description = (document.getElementById("fq-desc")?.value || "").trim();
     const tx_date = document.getElementById("fq-date")?.value || getLocalDateStr();
 
-    try {
-      const res = await api("/api/finance/transactions", {
-        method: "POST",
-        body: JSON.stringify({
-          tx_type,
-          amount,
-          account_id,
-          target_account_id,
-          stock_quantity,
-          counterparty,
-          description,
-          tx_date,
-          source: "quick_modal",
-        }),
-      });
-      if (res?.transaction?.id) {
-        pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: description || FIN_TX_LABELS[tx_type] });
+    await withButtonBusy(submitBtn, "Đang lưu...", async () => {
+      try {
+        const res = await api("/api/finance/transactions", {
+          method: "POST",
+          body: JSON.stringify({
+            tx_type,
+            amount,
+            account_id,
+            target_account_id,
+            stock_quantity,
+            counterparty,
+            description,
+            tx_date,
+            source: "quick_modal",
+          }),
+        });
+        if (res?.transaction?.id) {
+          pushUndoRecord({ kind: "finance_tx_created", id: res.transaction.id, label: description || FIN_TX_LABELS[tx_type] });
+        }
+        closeFinanceQuickModal();
+        await loadFinanceDashboard();
+        notifyFinanceBudgetAlerts(res?.budget_alerts);
+        showBanner("Đã lưu giao dịch tài chính (Ctrl+Z hoàn tác).");
+      } catch (err) {
+        showBanner(err.message, true);
       }
-      closeFinanceQuickModal();
-      await loadFinanceDashboard();
-      notifyFinanceBudgetAlerts(res?.budget_alerts);
-      showBanner("Đã lưu giao dịch tài chính (Ctrl+Z hoàn tác).");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
+    });
   });
 
   document.getElementById("fin-acc-subtype")?.addEventListener("change", (e) => {
@@ -8681,6 +9049,8 @@ function setupFinanceHandlers() {
 
   document.getElementById("fin-add-account-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const formEl = e.currentTarget;
+    const submitBtn = formEl.querySelector('button[type="submit"]');
     const name = (document.getElementById("fin-acc-name")?.value || "").trim();
     const account_group = document.getElementById("fin-acc-group")?.value || "bank";
     const asset_subtype = document.getElementById("fin-acc-subtype")?.value || "general";
@@ -8689,38 +9059,42 @@ function setupFinanceHandlers() {
     const quantity = Number(document.getElementById("fin-acc-qty")?.value || 0) || 0;
     const cost_price = Number(document.getElementById("fin-acc-cost")?.value || 0) || 0;
 
-    try {
-      await api("/api/finance/accounts", {
-        method: "POST",
-        body: JSON.stringify({ name, account_group, asset_subtype, balance, stock_symbol, quantity, cost_price }),
-      });
-      e.target.reset();
-      document.getElementById("fin-stock-fields")?.classList.add("hidden");
-      await loadFinanceDashboard();
-      showBanner(`Đã thêm ví / tài sản "${name}".`);
-    } catch (err) {
-      showBanner(err.message, true);
-    }
+    await withButtonBusy(submitBtn, "Đang thêm...", async () => {
+      try {
+        await api("/api/finance/accounts", {
+          method: "POST",
+          body: JSON.stringify({ name, account_group, asset_subtype, balance, stock_symbol, quantity, cost_price }),
+        });
+        formEl.reset();
+        document.getElementById("fin-stock-fields")?.classList.add("hidden");
+        await loadFinanceDashboard();
+        showBanner(`Đã thêm ví / tài sản "${name}".`);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
   });
 
-  document.getElementById("btn-save-fin-budgets")?.addEventListener("click", async () => {
-    const cons = Math.max(0, Number(document.getElementById("pref-budget-consumption")?.value || 0) || 0);
-    const liab = Math.max(0, Number(document.getElementById("pref-budget-liability")?.value || 0) || 0);
-    try {
-      const updated = await api("/api/preferences", {
-        method: "PATCH",
-        body: JSON.stringify({
-          finance: {
-            hide_amounts: Boolean(state.financeHideAmounts),
-            monthly_budget: { expense_consumption: cons, expense_liability: liab },
-          },
-        }),
-      });
-      state.prefs = updated;
-      await loadFinanceDashboard();
-      showBanner("Đã lưu trần chi tiêu hàng tháng!");
-    } catch (err) {
-      showBanner(err.message, true);
-    }
-  });
+  document.getElementById("btn-save-fin-budgets")?.addEventListener("click", (e) =>
+    withButtonBusy(e.currentTarget, "Đang lưu...", async () => {
+      const cons = Math.max(0, Number(document.getElementById("pref-budget-consumption")?.value || 0) || 0);
+      const liab = Math.max(0, Number(document.getElementById("pref-budget-liability")?.value || 0) || 0);
+      try {
+        const updated = await api("/api/preferences", {
+          method: "PATCH",
+          body: JSON.stringify({
+            finance: {
+              hide_amounts: Boolean(state.financeHideAmounts),
+              monthly_budget: { expense_consumption: cons, expense_liability: liab },
+            },
+          }),
+        });
+        state.prefs = updated;
+        await loadFinanceDashboard();
+        showBanner("Đã lưu trần chi tiêu hàng tháng!");
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    })
+  );
 }

@@ -13,7 +13,8 @@ from pydantic import BaseModel, Field
 from core.config import ALLOWED_HOST, AppConfig
 from core.database import DatabaseManager
 from core.plugin_manager import AppContext, BaseModule, ModuleRegistry
-from core.preferences import PreferencesManager
+from core.preferences import AUTO_BACKUP_MAX_FILES, PreferencesManager
+from core.search import global_search
 from core.security import SESSION_COOKIE_NAME, LocalhostAndAuthMiddleware, SecurityManager
 from core.startup import is_windows_startup_enabled, set_windows_startup
 
@@ -124,6 +125,34 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/backup/auto-list")
+    def list_auto_backups() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return {
+            "backups": prefs_mgr.list_auto_backups(),
+            "max_keep": AUTO_BACKUP_MAX_FILES,
+        }
+
+    @router.post("/backup/auto-now")
+    def create_auto_backup_now() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        return prefs_mgr.create_auto_backup(max_keep=AUTO_BACKUP_MAX_FILES, min_interval_seconds=0)
+
+    @router.post("/backup/auto-restore/{filename}")
+    def restore_auto_backup(filename: str) -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        try:
+            return prefs_mgr.restore_auto_backup(filename)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/search")
+    def search_all(q: str = "", limit: int = 24, types: str = "") -> dict[str, Any]:
+        type_list = [t.strip() for t in str(types or "").split(",") if t.strip()] or None
+        return global_search(context.db, q, limit=limit, types=type_list)
+
     @router.get("/system/startup")
     def get_startup_status() -> dict[str, Any]:
         prefs_mgr: PreferencesManager = context.get_service("preferences")
@@ -169,6 +198,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_backgrounds:
+            try:
+                prefs_mgr.create_auto_backup(max_keep=AUTO_BACKUP_MAX_FILES, min_interval_seconds=6 * 3600)
+            except Exception:
+                pass
             registry.start_all_backgrounds()
         try:
             yield

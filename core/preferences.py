@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any
 
@@ -11,6 +14,8 @@ from core.database import DatabaseManager, utc_now_iso
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$")
+AUTO_BACKUP_MAX_FILES = 5
+AUTO_BACKUP_FILENAME_RE = re.compile(r"^auto_backup_\d{8}_\d{6}(?:_\d+)?\.json$")
 
 DEFAULT_PREFERENCES: dict[str, Any] = {
     "urgency_tiers": {
@@ -384,42 +389,428 @@ class PreferencesManager:
         }
 
     def restore_backup(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Safely merge-restore backup JSON without ever deleting existing user records."""
+        """Safely merge-restore backup JSON with full FK remapping and idempotency (never deletes existing data)."""
         if not isinstance(payload, dict) or not isinstance(payload.get("tables"), dict):
             raise ValueError("Tệp sao lưu JSON không đúng định dạng (thiếu trường 'tables').")
 
         tables_in: dict[str, Any] = payload["tables"]
-        restored_counts: dict[str, int] = {}
+        restored_counts: dict[str, int] = {tbl: 0 for tbl in BACKUP_TABLES}
+
+        goal_id_map: dict[int, int] = {}
+        schedule_id_map: dict[int, int] = {}
+        qa_cat_id_map: dict[int, int] = {}
+        fin_acc_id_map: dict[int, int] = {}
+        fin_debt_id_map: dict[int, int] = {}
+
+        def _valid_cols(conn: Any, tbl: str) -> set[str]:
+            return {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+
+        def _insert_row(conn: Any, tbl: str, rec: dict[str, Any], valid_cols: set[str], verb: str = "INSERT OR IGNORE") -> int | None:
+            cols = [k for k in rec.keys() if k in valid_cols]
+            if not cols:
+                return None
+            placeholders = ", ".join("?" for _ in cols)
+            col_sql = ", ".join(cols)
+            cur = conn.execute(
+                f"{verb} INTO {tbl} ({col_sql}) VALUES ({placeholders})",
+                [rec[c] for c in cols],
+            )
+            if cur.rowcount > 0:
+                return int(cur.lastrowid) if cur.lastrowid else 0
+            return None
 
         with self.db.session() as conn:
-            for tbl in BACKUP_TABLES:
+            # 1. goals (parent of free_time_activities & schedule_items)
+            vcols = _valid_cols(conn, "goals")
+            for rec in (tables_in.get("goals") or []):
+                if not isinstance(rec, dict):
+                    continue
+                old_id = rec.get("id")
+                existing = conn.execute(
+                    "SELECT id FROM goals WHERE title = ? AND scope = ? AND created_at = ?",
+                    (str(rec.get("title") or ""), str(rec.get("scope") or "day"), str(rec.get("created_at") or "")),
+                ).fetchone()
+                if existing:
+                    if old_id is not None:
+                        goal_id_map[int(old_id)] = int(existing["id"])
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                try:
+                    new_id = _insert_row(conn, "goals", filtered, vcols, "INSERT")
+                    if new_id:
+                        restored_counts["goals"] += 1
+                        if old_id is not None:
+                            goal_id_map[int(old_id)] = int(new_id)
+                except Exception:
+                    continue
+
+            # 2. free_time_activities
+            vcols = _valid_cols(conn, "free_time_activities")
+            for rec in (tables_in.get("free_time_activities") or []):
+                if not isinstance(rec, dict):
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM free_time_activities WHERE title = ? AND est_minutes = ? AND created_at = ?",
+                    (str(rec.get("title") or ""), int(rec.get("est_minutes") or 30), str(rec.get("created_at") or "")),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                raw_gid = filtered.get("goal_id")
+                if raw_gid is not None:
+                    filtered["goal_id"] = goal_id_map.get(int(raw_gid))
+                try:
+                    if _insert_row(conn, "free_time_activities", filtered, vcols, "INSERT") is not None:
+                        restored_counts["free_time_activities"] += 1
+                except Exception:
+                    continue
+
+            # 3. schedule_items (parent of actual_time_logs & discipline_events)
+            vcols = _valid_cols(conn, "schedule_items")
+            for rec in (tables_in.get("schedule_items") or []):
+                if not isinstance(rec, dict):
+                    continue
+                old_id = rec.get("id")
+                fp = rec.get("fingerprint")
+                existing = None
+                if fp:
+                    existing = conn.execute("SELECT id FROM schedule_items WHERE fingerprint = ?", (fp,)).fetchone()
+                if not existing:
+                    existing = conn.execute(
+                        """
+                        SELECT id FROM schedule_items
+                        WHERE title = ? AND target_date = ?
+                          AND COALESCE(start_time, '') = ? AND COALESCE(end_time, '') = ?
+                          AND created_at = ?
+                        """,
+                        (
+                            str(rec.get("title") or ""),
+                            str(rec.get("target_date") or ""),
+                            str(rec.get("start_time") or ""),
+                            str(rec.get("end_time") or ""),
+                            str(rec.get("created_at") or ""),
+                        ),
+                    ).fetchone()
+                if existing:
+                    if old_id is not None:
+                        schedule_id_map[int(old_id)] = int(existing["id"])
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                raw_gid = filtered.get("goal_id")
+                if raw_gid is not None:
+                    filtered["goal_id"] = goal_id_map.get(int(raw_gid))
+                try:
+                    new_id = _insert_row(conn, "schedule_items", filtered, vcols, "INSERT OR IGNORE")
+                    if new_id:
+                        restored_counts["schedule_items"] += 1
+                        if old_id is not None:
+                            schedule_id_map[int(old_id)] = int(new_id)
+                except Exception:
+                    continue
+
+            # 4. qa_categories & qa_items
+            vcols = _valid_cols(conn, "qa_categories")
+            for rec in (tables_in.get("qa_categories") or []):
+                if not isinstance(rec, dict):
+                    continue
+                old_id = rec.get("id")
+                name = str(rec.get("name") or "")
+                existing = conn.execute("SELECT id FROM qa_categories WHERE name = ?", (name,)).fetchone()
+                if existing:
+                    if old_id is not None:
+                        qa_cat_id_map[int(old_id)] = int(existing["id"])
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                try:
+                    new_id = _insert_row(conn, "qa_categories", filtered, vcols, "INSERT OR IGNORE")
+                    if new_id:
+                        restored_counts["qa_categories"] += 1
+                        if old_id is not None:
+                            qa_cat_id_map[int(old_id)] = int(new_id)
+                except Exception:
+                    continue
+
+            vcols = _valid_cols(conn, "qa_items")
+            for rec in (tables_in.get("qa_items") or []):
+                if not isinstance(rec, dict):
+                    continue
+                raw_cid = rec.get("category_id")
+                mapped_cid = qa_cat_id_map.get(int(raw_cid)) if raw_cid is not None else None
+                if mapped_cid is None:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM qa_items WHERE category_id = ? AND question = ? AND created_at = ?",
+                    (mapped_cid, str(rec.get("question") or ""), str(rec.get("created_at") or "")),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                filtered["category_id"] = mapped_cid
+                try:
+                    if _insert_row(conn, "qa_items", filtered, vcols, "INSERT") is not None:
+                        restored_counts["qa_items"] += 1
+                except Exception:
+                    continue
+
+            # 5. finance_accounts (merge cleanly with seeded empty defaults if target DB is fresh)
+            vcols = _valid_cols(conn, "finance_accounts")
+            for rec in (tables_in.get("finance_accounts") or []):
+                if not isinstance(rec, dict):
+                    continue
+                old_id = rec.get("id")
+                name = str(rec.get("name") or "").strip()
+                if not name:
+                    continue
+                existing = conn.execute(
+                    "SELECT * FROM finance_accounts WHERE LOWER(name) = LOWER(?)",
+                    (name,),
+                ).fetchone()
+                if existing:
+                    ex_id = int(existing["id"])
+                    if old_id is not None:
+                        fin_acc_id_map[int(old_id)] = ex_id
+                    # If target account is a blank seeded default with no transactions, hydrate its values from backup
+                    tx_cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM finance_transactions WHERE account_id = ? OR target_account_id = ?",
+                        (ex_id, ex_id),
+                    ).fetchone()["c"]
+                    debt_cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM finance_debts WHERE account_id = ?",
+                        (ex_id,),
+                    ).fetchone()["c"]
+                    is_blank = (
+                        float(existing["balance"] or 0.0) == 0.0
+                        and float(existing["quantity"] or 0.0) == 0.0
+                        and tx_cnt == 0
+                        and debt_cnt == 0
+                    )
+                    if is_blank and (
+                        float(rec.get("balance") or 0.0) != 0.0
+                        or float(rec.get("quantity") or 0.0) != 0.0
+                        or int(rec.get("is_active", 1)) != int(existing["is_active"])
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE finance_accounts
+                            SET account_group = ?, asset_subtype = ?, balance = ?,
+                                stock_symbol = ?, quantity = ?, cost_price = ?, current_price = ?,
+                                last_price_at = ?, is_active = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                str(rec.get("account_group") or existing["account_group"]),
+                                str(rec.get("asset_subtype") or existing["asset_subtype"]),
+                                float(rec.get("balance") or 0.0),
+                                str(rec.get("stock_symbol") or ""),
+                                float(rec.get("quantity") or 0.0),
+                                float(rec.get("cost_price") or 0.0),
+                                float(rec.get("current_price") or 0.0),
+                                str(rec.get("last_price_at") or ""),
+                                int(rec.get("is_active", 1)),
+                                str(rec.get("updated_at") or utc_now_iso()),
+                                ex_id,
+                            ),
+                        )
+                        restored_counts["finance_accounts"] += 1
+                    continue
+
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                try:
+                    new_id = _insert_row(conn, "finance_accounts", filtered, vcols, "INSERT")
+                    if new_id:
+                        restored_counts["finance_accounts"] += 1
+                        if old_id is not None:
+                            fin_acc_id_map[int(old_id)] = int(new_id)
+                except Exception:
+                    continue
+
+            # 6. finance_debts
+            vcols = _valid_cols(conn, "finance_debts")
+            for rec in (tables_in.get("finance_debts") or []):
+                if not isinstance(rec, dict):
+                    continue
+                old_id = rec.get("id")
+                existing = conn.execute(
+                    """
+                    SELECT id FROM finance_debts
+                    WHERE debt_type = ? AND counterparty = ? AND principal = ? AND debt_date = ? AND created_at = ?
+                    """,
+                    (
+                        str(rec.get("debt_type") or ""),
+                        str(rec.get("counterparty") or ""),
+                        float(rec.get("principal") or 0.0),
+                        str(rec.get("debt_date") or ""),
+                        str(rec.get("created_at") or ""),
+                    ),
+                ).fetchone()
+                if existing:
+                    if old_id is not None:
+                        fin_debt_id_map[int(old_id)] = int(existing["id"])
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                raw_aid = filtered.get("account_id")
+                if raw_aid is not None:
+                    filtered["account_id"] = fin_acc_id_map.get(int(raw_aid))
+                try:
+                    new_id = _insert_row(conn, "finance_debts", filtered, vcols, "INSERT")
+                    if new_id:
+                        restored_counts["finance_debts"] += 1
+                        if old_id is not None:
+                            fin_debt_id_map[int(old_id)] = int(new_id)
+                except Exception:
+                    continue
+
+            # 7. finance_transactions (remap account_id, target_account_id, debt_id & undo_meta_json)
+            vcols = _valid_cols(conn, "finance_transactions")
+            for rec in (tables_in.get("finance_transactions") or []):
+                if not isinstance(rec, dict):
+                    continue
+                existing = conn.execute(
+                    """
+                    SELECT id FROM finance_transactions
+                    WHERE tx_date = ? AND tx_type = ? AND amount = ? AND description = ? AND created_at = ?
+                    """,
+                    (
+                        str(rec.get("tx_date") or ""),
+                        str(rec.get("tx_type") or ""),
+                        float(rec.get("amount") or 0.0),
+                        str(rec.get("description") or ""),
+                        str(rec.get("created_at") or ""),
+                    ),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                if filtered.get("account_id") is not None:
+                    filtered["account_id"] = fin_acc_id_map.get(int(filtered["account_id"]))
+                if filtered.get("target_account_id") is not None:
+                    filtered["target_account_id"] = fin_acc_id_map.get(int(filtered["target_account_id"]))
+                if filtered.get("debt_id") is not None:
+                    filtered["debt_id"] = fin_debt_id_map.get(int(filtered["debt_id"]))
+                raw_meta = filtered.get("undo_meta_json")
+                if isinstance(raw_meta, str) and raw_meta.strip():
+                    try:
+                        meta = json.loads(raw_meta)
+                        if isinstance(meta, dict):
+                            if isinstance(meta.get("src"), dict) and meta["src"].get("id") in fin_acc_id_map:
+                                meta["src"]["id"] = fin_acc_id_map[meta["src"]["id"]]
+                            if isinstance(meta.get("tgt"), dict) and meta["tgt"].get("id") in fin_acc_id_map:
+                                meta["tgt"]["id"] = fin_acc_id_map[meta["tgt"]["id"]]
+                            if meta.get("created_debt_id") in fin_debt_id_map:
+                                meta["created_debt_id"] = fin_debt_id_map[meta["created_debt_id"]]
+                            if isinstance(meta.get("prev_debt"), dict) and meta["prev_debt"].get("id") in fin_debt_id_map:
+                                meta["prev_debt"]["id"] = fin_debt_id_map[meta["prev_debt"]["id"]]
+                            filtered["undo_meta_json"] = json.dumps(meta, ensure_ascii=False)
+                    except Exception:
+                        pass
+                try:
+                    if _insert_row(conn, "finance_transactions", filtered, vcols, "INSERT") is not None:
+                        restored_counts["finance_transactions"] += 1
+                except Exception:
+                    continue
+
+            # 8. Tables referencing schedule_items (actual_time_logs, discipline_events)
+            vcols = _valid_cols(conn, "actual_time_logs")
+            for rec in (tables_in.get("actual_time_logs") or []):
+                if not isinstance(rec, dict):
+                    continue
+                existing = conn.execute(
+                    """
+                    SELECT id FROM actual_time_logs
+                    WHERE log_date = ? AND start_min = ? AND end_min = ? AND category = ? AND created_at = ?
+                    """,
+                    (
+                        str(rec.get("log_date") or ""),
+                        int(rec.get("start_min") or 0),
+                        int(rec.get("end_min") or 0),
+                        str(rec.get("category") or ""),
+                        str(rec.get("created_at") or ""),
+                    ),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                if filtered.get("task_id") is not None:
+                    filtered["task_id"] = schedule_id_map.get(int(filtered["task_id"]))
+                try:
+                    if _insert_row(conn, "actual_time_logs", filtered, vcols, "INSERT") is not None:
+                        restored_counts["actual_time_logs"] += 1
+                except Exception:
+                    continue
+
+            vcols = _valid_cols(conn, "discipline_events")
+            for rec in (tables_in.get("discipline_events") or []):
+                if not isinstance(rec, dict):
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM discipline_events WHERE event_date = ? AND event_type = ? AND title = ? AND created_at = ?",
+                    (
+                        str(rec.get("event_date") or ""),
+                        str(rec.get("event_type") or ""),
+                        str(rec.get("title") or ""),
+                        str(rec.get("created_at") or ""),
+                    ),
+                ).fetchone()
+                if existing:
+                    continue
+                filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                if filtered.get("task_id") is not None:
+                    filtered["task_id"] = schedule_id_map.get(int(filtered["task_id"]))
+                try:
+                    if _insert_row(conn, "discipline_events", filtered, vcols, "INSERT") is not None:
+                        restored_counts["discipline_events"] += 1
+                except Exception:
+                    continue
+
+            # 9. Natural-key deduped tables without UNIQUE constraints
+            natural_dedup_specs: dict[str, tuple[str, tuple[str, ...]]] = {
+                "fixed_routines": ("title = ? AND start_time = ? AND end_time = ? AND created_at = ?", ("title", "start_time", "end_time", "created_at")),
+                "notes": ("title = ? AND created_at = ?", ("title", "created_at")),
+                "daily_notes": ("note_date = ? AND content = ? AND created_at = ?", ("note_date", "content", "created_at")),
+                "time_checkins": ("log_date = ? AND checkin_time = ? AND category = ? AND created_at = ?", ("log_date", "checkin_time", "category", "created_at")),
+                "mood_entries": ("entry_date = ? AND entry_time = ? AND compact_note = ? AND created_at = ?", ("entry_date", "entry_time", "compact_note", "created_at")),
+                "proactive_pings": ("ping_date = ? AND ping_time = ? AND ping_min = ? AND created_at = ?", ("ping_date", "ping_time", "ping_min", "created_at")),
+            }
+            for tbl, (where_sql, key_cols) in natural_dedup_specs.items():
+                vcols = _valid_cols(conn, tbl)
+                for rec in (tables_in.get(tbl) or []):
+                    if not isinstance(rec, dict):
+                        continue
+                    vals = [rec.get(c, "") for c in key_cols]
+                    if conn.execute(f"SELECT id FROM {tbl} WHERE {where_sql}", vals).fetchone():
+                        continue
+                    filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
+                    try:
+                        if _insert_row(conn, tbl, filtered, vcols, "INSERT") is not None:
+                            restored_counts[tbl] += 1
+                    except Exception:
+                        continue
+
+            # 10. Remaining tables with UNIQUE/PK keys
+            keyed_tables = (
+                "daily_routine_overrides",
+                "daily_knowledge_reviews",
+                "daily_summaries",
+                "daily_morning_logs",
+                "voice_lexicon",
+                "finance_nav_snapshots",
+                "user_preferences",
+            )
+            for tbl in keyed_tables:
                 rows = tables_in.get(tbl)
                 if not isinstance(rows, list) or not rows:
-                    restored_counts[tbl] = 0
                     continue
-                valid_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                inserted = 0
+                vcols = _valid_cols(conn, tbl)
+                verb = "INSERT OR REPLACE" if tbl in ("user_preferences", "finance_nav_snapshots") else "INSERT OR IGNORE"
                 for rec in rows:
                     if not isinstance(rec, dict):
                         continue
-                    # Drop auto-increment id on non-keyed merges so existing IDs never collide/overwrite
-                    filtered = {k: v for k, v in rec.items() if k in valid_cols and (k != "id" or tbl == "qa_categories")}
-                    if not filtered:
-                        continue
-                    cols = list(filtered.keys())
-                    placeholders = ", ".join("?" for _ in cols)
-                    col_sql = ", ".join(cols)
-                    verb = "INSERT OR REPLACE" if tbl == "user_preferences" else "INSERT OR IGNORE"
+                    filtered = {k: v for k, v in rec.items() if k in vcols and k != "id"}
                     try:
-                        cur = conn.execute(
-                            f"{verb} INTO {tbl} ({col_sql}) VALUES ({placeholders})",
-                            [filtered[c] for c in cols],
-                        )
-                        if cur.rowcount > 0:
-                            inserted += 1
+                        if _insert_row(conn, tbl, filtered, vcols, verb) is not None:
+                            restored_counts[tbl] += 1
                     except Exception:
                         continue
-                restored_counts[tbl] = inserted
 
         if isinstance(payload.get("preferences"), dict):
             self.update(payload["preferences"])
@@ -431,3 +822,99 @@ class PreferencesManager:
             "total_restored": sum(restored_counts.values()),
             "preferences": self.get_all(),
         }
+
+    def get_auto_backup_dir(self) -> Path:
+        """Return local backup directory next to the active SQLite file (e.g. data/backups or %TEMP%/.../backups)."""
+        return self.db.db_path.parent / "backups"
+
+    def list_auto_backups(self) -> list[dict[str, Any]]:
+        """List rotating JSON auto-backups sorted newest-first (max 5 kept)."""
+        bdir = self.get_auto_backup_dir()
+        if not bdir.exists():
+            return []
+        files = sorted(
+            (p for p in bdir.iterdir() if p.is_file() and AUTO_BACKUP_FILENAME_RE.match(p.name)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        out: list[dict[str, Any]] = []
+        for p in files:
+            st = p.stat()
+            out.append({
+                "filename": p.name,
+                "size_bytes": int(st.st_size),
+                "created_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+            })
+        return out
+
+    def create_auto_backup(
+        self,
+        max_keep: int = AUTO_BACKUP_MAX_FILES,
+        min_interval_seconds: int = 0,
+    ) -> dict[str, Any]:
+        """Write an atomic rotating JSON auto-backup and keep at most `max_keep` newest files."""
+        bdir = self.get_auto_backup_dir()
+        bdir.mkdir(parents=True, exist_ok=True)
+        now_dt = datetime.now()
+        existing = self.list_auto_backups()
+        if min_interval_seconds > 0 and existing:
+            newest_path = bdir / existing[0]["filename"]
+            age_s = now_dt.timestamp() - newest_path.stat().st_mtime
+            if age_s < float(min_interval_seconds):
+                return {
+                    "ok": True,
+                    "created": False,
+                    "skipped": True,
+                    "filename": existing[0]["filename"],
+                    "backups": existing,
+                }
+
+        payload = self.export_backup()
+        stamp = now_dt.strftime("%Y%m%d_%H%M%S")
+        target = bdir / f"auto_backup_{stamp}.json"
+        suffix = 1
+        while target.exists():
+            target = bdir / f"auto_backup_{stamp}_{suffix}.json"
+            suffix += 1
+        tmp_path = bdir / f".{target.name}.tmp"
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+
+        keep_limit = max(1, int(max_keep or AUTO_BACKUP_MAX_FILES))
+        all_files = sorted(
+            (p for p in bdir.iterdir() if p.is_file() and AUTO_BACKUP_FILENAME_RE.match(p.name)),
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        removed: list[str] = []
+        for old_file in all_files[keep_limit:]:
+            try:
+                old_file.unlink()
+                removed.append(old_file.name)
+            except OSError:
+                continue
+
+        return {
+            "ok": True,
+            "created": True,
+            "skipped": False,
+            "filename": target.name,
+            "removed": removed,
+            "backups": self.list_auto_backups(),
+        }
+
+    def restore_auto_backup(self, filename: str) -> dict[str, Any]:
+        """Validate filename strictly and restore from a rotating auto-backup JSON file."""
+        clean_name = str(filename or "").strip()
+        if not AUTO_BACKUP_FILENAME_RE.match(clean_name):
+            raise ValueError("Tên tệp sao lưu tự động không hợp lệ.")
+        target = self.get_auto_backup_dir() / clean_name
+        if not target.is_file():
+            raise FileNotFoundError(f"Không tìm thấy bản sao lưu '{clean_name}'.")
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Không đọc được tệp sao lưu JSON: {exc}") from exc
+        res = self.restore_backup(payload)
+        res["filename"] = clean_name
+        return res

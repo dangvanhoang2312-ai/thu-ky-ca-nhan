@@ -319,9 +319,11 @@
           <div class="settings-actions">
             <button type="button" id="btn-export-backup" class="btn btn-secondary btn-sm">Tải bản sao lưu (.json)</button>
             <button type="button" id="btn-import-backup" class="btn btn-secondary btn-sm">Khôi phục từ file (.json)</button>
+            <button type="button" id="btn-auto-backup-now" class="btn btn-secondary btn-sm">Sao lưu tự động ngay</button>
             <input type="file" id="backup-file-input" accept="application/json,.json" class="hidden" />
           </div>
           <div id="backup-status-msg" class="muted-xs" style="margin-top:4px;"></div>
+          <div id="auto-backup-list" class="auto-backup-list"></div>
         </div>
 
         <div class="divider"></div>
@@ -530,7 +532,7 @@
           <span class="muted-xs">Mô tả tự do</span>
           <input type="text" id="fq-desc" placeholder="VD: Ăn trưa, Nạp HPG, Lương tháng..." maxlength="300" />
         </label>
-        <button type="submit" class="btn btn-primary btn-block">Lưu giao dịch</button>
+        <button type="submit" class="btn btn-primary btn-block" data-kbd-confirm="true">Lưu giao dịch</button>
       </form>
     </div>
   </div>
@@ -838,7 +840,9 @@
             <div class="panel-head-right">
               <span class="mini-stats" id="mini-stats">0 việc • 0p rảnh</span>
               <div class="date-picker-wrap" id="timeline-date-wrap">
+                <button type="button" id="btn-prev-day" class="btn-day-step" title="Ngày trước (Phím [)" aria-label="Ngày trước">‹</button>
                 <input type="date" id="timeline-date" class="date-pill" title="Ngày xem lịch" />
+                <button type="button" id="btn-next-day" class="btn-day-step" title="Ngày sau (Phím ])" aria-label="Ngày sau">›</button>
                 <button type="button" id="btn-open-cal-popover" class="btn-cal-trigger" title="Chọn lịch hiện đại">
                   <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
                 </button>
@@ -953,6 +957,7 @@
                 <span id="quick-note-today-badge" class="mini-stats">--/--</span>
               </div>
               <div class="quick-note-filter-wrap">
+                <input type="search" id="quick-note-search" class="mini-search-input" placeholder="Tìm ghi chú..." autocomplete="off" />
                 <input type="date" id="quick-note-filter-date" class="date-pill" title="Lọc ghi chú theo ngày" />
                 <button type="button" id="btn-clear-note-filter" class="btn-link hidden">Tất cả</button>
               </div>
@@ -972,7 +977,10 @@
               <div class="panel-title-group">
                 <h3>Review kiến thức trong ngày</h3>
               </div>
-              <span id="kr-engine-badge" class="badge badge-info">Gemini</span>
+              <div class="quick-note-filter-wrap">
+                <input type="search" id="kr-search-input" class="mini-search-input" placeholder="Tìm 5W1H..." autocomplete="off" />
+                <span id="kr-engine-badge" class="badge badge-info">Gemini</span>
+              </div>
             </div>
             <div class="kr-compose">
               <div class="kr-input-row">
@@ -1100,7 +1108,7 @@
     <div class="modal-card cmd-palette-card">
       <div class="cmd-palette-search-row">
         <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input type="text" id="cmd-palette-input" placeholder="Gõ lệnh nhanh (chuyển tab, tập trung 25p, tổng kết ngày, thêm việc)..." autocomplete="off" />
+        <input type="text" id="cmd-palette-input" placeholder="Tìm xuyên app, nhảy ngày (mai, 15/12), + việc, chi 45k..., ghi..." autocomplete="off" />
         <kbd class="kbd-chip">Esc</kbd>
       </div>
       <div id="cmd-palette-list" class="cmd-palette-list"></div>

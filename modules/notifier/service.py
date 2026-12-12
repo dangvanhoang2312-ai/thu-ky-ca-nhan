@@ -427,6 +427,12 @@ class NotifierService:
                 self.check_and_notify_once()
             except Exception:
                 pass
+            try:
+                prefs_mgr = self.ctx.get_service("preferences")
+                if prefs_mgr is not None:
+                    prefs_mgr.create_auto_backup(max_keep=5, min_interval_seconds=6 * 3600)
+            except Exception:
+                pass
             self._stop_event.wait(60.0)
 
 

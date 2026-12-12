@@ -245,7 +245,8 @@ def test_notifier_dedup_and_timeline_actions(client_and_ctx):
     client, ctx, _tmp = client_and_ctx
     client.post("/api/goals/onboarding", json=get_mock_onboarding_bundle())
 
-    fixed_now = datetime(2026, 12, 5, 9, 55)
+    today_d = date.today()
+    fixed_now = datetime(today_d.year, today_d.month, today_d.day, 9, 55)
     today_str = fixed_now.strftime("%Y-%m-%d")
 
     client.post(
@@ -864,12 +865,16 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     client, ctx, _tmp = client_and_ctx
     voice_service = ctx.get_service("voice")
 
+    today_d = date.today()
+    today_iso = today_d.isoformat()
+    now_1410 = datetime(today_d.year, today_d.month, today_d.day, 14, 10)
+
     # 1. Hesitation & pause fragments stitched into one coherent task
     hesitant = "tối hôm nay... ừm... , đọc sách... ờ... 45 phút"
     plan_hesitant = voice_service.plan_from_transcript(
         hesitant,
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 14, 10),
+        target_date=today_iso,
+        now_dt=now_1410,
     )
     assert len(plan_hesitant["proposed_items"]) == 1
     assert "Đọc sách" in plan_hesitant["proposed_items"][0]["title"]
@@ -884,8 +889,8 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     # 2. Missing both start time & duration -> clarification question generated
     plan_missing_both = voice_service.plan_from_transcript(
         "Ôn từ vựng tiếng Anh",
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 14, 10),
+        target_date=today_iso,
+        now_dt=now_1410,
     )
     assert plan_missing_both["needs_clarification"] is True
     q_both = plan_missing_both["clarification_questions"][0]
@@ -896,8 +901,8 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
     # Explicit start + duration -> NO clarification needed
     plan_exact = voice_service.plan_from_transcript(
         "Họp nhóm từ 19h đến 20h",
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 14, 10),
+        target_date=today_iso,
+        now_dt=now_1410,
     )
     assert plan_exact["needs_clarification"] is False
     assert plan_exact["clarification_questions"] == []
@@ -907,13 +912,13 @@ def test_hesitation_stitching_time_clarification_priority_labels_and_delete_undo
         "/api/scheduler/items",
         json={
             "title": "Làm bài tập SQL",
-            "target_date": "2026-12-05",
+            "target_date": today_iso,
             "start_time": "16:00",
             "end_time": "17:00",
             "priority": 4,
         },
     )
-    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    summary = client.post("/api/journal/summary", json={"target_date": today_iso}).json()
     assert "Em nhắc anh" in summary["summary_text"] or "Cứ từ từ" in summary["summary_text"]
     assert "[P" not in summary["summary_text"]
 
@@ -1028,11 +1033,14 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     voice_svc = ctx.get_service("voice")
     journal_svc = ctx.get_service("journal")
 
+    today_d = date.today()
+    today_iso = today_d.isoformat()
+
     # 1. One utterance = strictly 1 task (exact user example -> 21:00 - 22:30)
     ex = voice_svc.plan_from_transcript(
         "Tối nay làm bài kiểm tra khai thác đội tàu từ 9h đến 10h30 tối",
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 15, 0),
+        target_date=today_iso,
+        now_dt=datetime(today_d.year, today_d.month, today_d.day, 15, 0),
     )
     assert len(ex["proposed_items"]) == 1
     assert ex["proposed_items"][0]["start_time"] == "21:00"
@@ -1041,8 +1049,8 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     # Multi-clause spoken sentence MUST NOT be split into multiple tasks
     no_split = voice_svc.plan_from_transcript(
         "Chiều nay làm báo cáo rồi đọc tài liệu và kiểm tra mail lúc 16h đến 17h",
-        target_date="2026-12-05",
-        now_dt=datetime(2026, 12, 5, 14, 0),
+        target_date=today_iso,
+        now_dt=datetime(today_d.year, today_d.month, today_d.day, 14, 0),
     )
     assert len(no_split["proposed_items"]) == 1
 
@@ -1061,24 +1069,24 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert list((tmp / "captures").rglob("*.png")) == []
 
     # 4. 8-8-8 analytics (default 8h sleep - 8h work - 8h free, sleep input, +30/+60/+90p, completed task)
-    s_res = client.post("/api/journal/sleep-hours", json={"sleep_hours": 7.5, "target_date": "2026-12-05"}).json()
+    s_res = client.post("/api/journal/sleep-hours", json={"sleep_hours": 7.5, "target_date": today_iso}).json()
     assert s_res["sleep_hours"] == 7.5
     assert s_res["analytics"]["sleep_minutes"] == 450
     assert s_res["analytics"]["work_minutes"] == 0
     assert s_res["analytics"]["free_minutes"] == 1440 - 450
 
-    w_res = client.post("/api/journal/checkin", json={"status": "work", "duration_minutes": 60, "target_date": "2026-12-05"}).json()
+    w_res = client.post("/api/journal/checkin", json={"status": "work", "duration_minutes": 60, "target_date": today_iso}).json()
     assert w_res["analytics"]["quick_work_minutes"] == 60
     assert w_res["analytics"]["work_minutes"] == 60
 
     t_s, t_e = ("09:00", "11:00") if 13 <= datetime.now().hour <= 17 else ("14:00", "16:00")
     task_res = client.post(
         "/api/scheduler/items",
-        json={"title": "Học môn Khai thác đội tàu", "target_date": "2026-12-05", "start_time": t_s, "end_time": t_e, "item_type": "task", "priority": 4},
+        json={"title": "Học môn Khai thác đội tàu", "target_date": today_iso, "start_time": t_s, "end_time": t_e, "item_type": "task", "priority": 4},
     ).json()
     # Tick completed -> automatically adds 120m to work_minutes (60 + 120 = 180m)
     client.patch(f"/api/scheduler/items/{task_res['id']}", json={"status": "done"})
-    a888 = journal_svc.compute_daily_time_analytics(target_date="2026-12-05")
+    a888 = journal_svc.compute_daily_time_analytics(target_date=today_iso)
     assert a888["model"] == "8-8-8"
     assert a888["sleep_minutes"] == 450
     assert a888["completed_task_minutes"] == 120
@@ -1088,10 +1096,10 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     # 5. Today / Week / Month views + Goals scope + Right-click quick edit APIs
     client.post("/api/goals/items", json={"title": "Mục tiêu tuần: Xong đồ án", "priority": 4, "scope": "week"})
     client.post("/api/goals/items", json={"title": "Mục tiêu tháng: Đạt IELTS", "priority": 3, "scope": "month"})
-    wk = client.get("/api/scheduler/period?scope=week&target_date=2026-12-05").json()
+    wk = client.get(f"/api/scheduler/period?scope=week&target_date={today_iso}").json()
     assert len(wk["goals"]) == 1 and "tuần" in wk["goals"][0]["title"]
     assert len(wk["items"]) >= 1
-    mo = client.get("/api/scheduler/period?scope=month&target_date=2026-12-05").json()
+    mo = client.get(f"/api/scheduler/period?scope=month&target_date={today_iso}").json()
     assert len(mo["goals"]) == 1 and "tháng" in mo["goals"][0]["title"]
 
     # Right-click edit note endpoint
@@ -1099,7 +1107,7 @@ def test_single_task_rule_3col_analytics_morning_checkin_and_60_40_summary(clien
     assert patched_note["title"] == "Ý chính đã sửa"
 
     # 6. End-of-day 8-8-8 percentage summary
-    summary = client.post("/api/journal/summary", json={"target_date": "2026-12-05"}).json()
+    summary = client.post("/api/journal/summary", json={"target_date": today_iso}).json()
     assert "8-8-8" in summary["summary_text"]
     assert "type_percentages" in summary["details"]
     assert "time_analytics" in summary["details"]
@@ -1210,49 +1218,53 @@ def test_clockwise_pie_no_year_calendar_grids_colors_birthday_and_chart_summary(
 
 def test_universal_ctrl_z_interactive_ruler_chronological_order_year_scope_and_clean_ui(client_and_ctx):
     client, _ctx, _tmp = client_and_ctx
+    today_d = date.today()
+    today_iso = today_d.isoformat()
+    year_str = str(today_d.year)
+    future_exam_iso = (today_d + timedelta(days=5)).isoformat() if today_d.month < 12 or today_d.day <= 25 else today_iso
 
     # 1. Universal Ctrl+Z backend primitives: DELETE /api/journal/checkin/{id} & sleep_start/sleep_end
     chk = client.post(
         "/api/journal/checkin",
-        json={"status": "work", "duration_minutes": 60, "target_date": "2026-12-05"},
+        json={"status": "work", "duration_minutes": 60, "target_date": today_iso},
     ).json()
     assert chk["analytics"]["quick_work_minutes"] == 60
     cid = chk["checkin"]["id"]
 
-    undone_chk = client.delete(f"/api/journal/checkin/{cid}?target_date=2026-12-05").json()
+    undone_chk = client.delete(f"/api/journal/checkin/{cid}?target_date={today_iso}").json()
     assert undone_chk["deleted"] is True
     assert undone_chk["analytics"]["quick_work_minutes"] == 0
 
     slp = client.post(
         "/api/journal/sleep-hours",
-        json={"sleep_hours": 6.5, "target_date": "2026-12-05", "sleep_start": "00:30", "sleep_end": "07:00"},
+        json={"sleep_hours": 6.5, "target_date": today_iso, "sleep_start": "00:30", "sleep_end": "07:00"},
     ).json()
     assert slp["sleep_hours"] == 6.5
     assert any(seg["start_min"] == 30 and seg["end_min"] == 420 and seg["category"] == "hygiene" for seg in slp["analytics"]["ruler_segments"])
 
     # 2. Year scope ('Năm này') API & Goals scope='year'
-    yg = client.post("/api/goals/items", json={"title": "Mục tiêu năm 2026: Tốt nghiệp", "priority": 4, "scope": "year"})
+    yg = client.post("/api/goals/items", json={"title": f"Mục tiêu năm {year_str}: Tốt nghiệp", "priority": 4, "scope": "year"})
     assert yg.status_code == 200
     client.post(
         "/api/scheduler/items",
-        json={"title": "Bảo vệ đồ án", "target_date": "2026-12-20", "start_time": "08:30", "end_time": "10:30", "priority": 4, "item_type": "exam"},
+        json={"title": "Bảo vệ đồ án", "target_date": future_exam_iso, "start_time": "08:30", "end_time": "10:30", "priority": 4, "item_type": "exam"},
     )
-    yr_view = client.get("/api/scheduler/period?scope=year&target_date=2026-12-05").json()
-    assert yr_view["start_date"] == "2026-01-01"
-    assert yr_view["end_date"] == "2026-12-31"
+    yr_view = client.get(f"/api/scheduler/period?scope=year&target_date={today_iso}").json()
+    assert yr_view["start_date"] == f"{year_str}-01-01"
+    assert yr_view["end_date"] == f"{year_str}-12-31"
     assert any("Tốt nghiệp" in g["title"] for g in yr_view["goals"])
     assert any(it["title"] == "Bảo vệ đồ án" for it in yr_view["items"])
 
     # 3. Chronological ordering from 00:00 downwards
     client.post(
         "/api/scheduler/items",
-        json={"title": "Việc tối", "target_date": "2026-12-05", "start_time": "21:00", "end_time": "22:00", "priority": 2, "item_type": "task"},
+        json={"title": "Việc tối", "target_date": today_iso, "start_time": "21:00", "end_time": "22:00", "priority": 2, "item_type": "task"},
     )
     client.post(
         "/api/scheduler/items",
-        json={"title": "Việc sáng", "target_date": "2026-12-05", "start_time": "07:30", "end_time": "08:30", "priority": 3, "item_type": "task"},
+        json={"title": "Việc sáng", "target_date": today_iso, "start_time": "07:30", "end_time": "08:30", "priority": 3, "item_type": "task"},
     )
-    tl = client.get("/api/scheduler/timeline?target_date=2026-12-05").json()["timeline"]
+    tl = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["timeline"]
     starts = [b["start_min"] for b in tl]
     assert starts == sorted(starts)
 
@@ -1346,9 +1358,12 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
             )
         return httpx.Response(404, json={})
 
+    today_iso = date.today().isoformat()
+    yday_iso = (date.today() - timedelta(days=1)).isoformat()
+
     kr = journal_svc.generate_knowledge_review(
         content="Hôm nay học về SQLite WAL và FastAPI chỉ bind loopback 127.0.0.1.",
-        target_date="2026-12-05",
+        target_date=today_iso,
         use_gemini=True,
         transport=httpx.MockTransport(_mock_kr),
     )
@@ -1356,14 +1371,14 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     assert kr["source_engine"].startswith("gemini:")
     assert len(kr["core_points"]) == 3
 
-    fetched_kr = client.get("/api/journal/knowledge-review?target_date=2026-12-05").json()
+    fetched_kr = client.get(f"/api/journal/knowledge-review?target_date={today_iso}").json()
     assert fetched_kr["core_points"] == kr["core_points"]
 
     # Local fallback test via API with Gemini disabled
     client.post("/api/capture/gemini-config", json={"enabled": False})
     kr_local = client.post(
         "/api/journal/knowledge-review",
-        json={"content": "Học quy trình CI/CD; Ôn cấu trúc dữ liệu hàng đợi.", "target_date": "2026-12-04", "use_gemini": False},
+        json={"content": "Học quy trình CI/CD; Ôn cấu trúc dữ liệu hàng đợi.", "target_date": yday_iso, "use_gemini": False},
     )
     assert kr_local.status_code == 200
     assert kr_local.json()["source_engine"] == "local-condensed"
@@ -1371,17 +1386,17 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
     # 2. Upgraded summary includes knowledge_review & /api/journal/progress returns progress table
     t_res = client.post(
         "/api/scheduler/items",
-        json={"title": "Hoàn thiện module Knowledge", "target_date": "2026-12-05", "start_time": "14:00", "end_time": "15:30", "priority": 3},
+        json={"title": "Hoàn thiện module Knowledge", "target_date": today_iso, "start_time": "14:00", "end_time": "15:30", "priority": 3},
     ).json()
     client.patch(f"/api/scheduler/items/{t_res['id']}", json={"status": "done"})
-    client.post("/api/journal/summary", json={"target_date": "2026-12-05"})
-    summary = client.get("/api/journal/summaries/2026-12-05").json()
+    client.post("/api/journal/summary", json={"target_date": today_iso})
+    summary = client.get(f"/api/journal/summaries/{today_iso}").json()
     assert len(summary["details"]["knowledge_review"]["core_points"]) == 3
     assert "Kiến thức cốt lõi" in summary["summary_text"]
     assert "ai_commentary" in summary["details"]
     assert summary["total_completed_minutes"] == 90
 
-    prog = client.get("/api/journal/progress?target_date=2026-12-05").json()
+    prog = client.get(f"/api/journal/progress?target_date={today_iso}").json()
     assert len(prog["rows"]) >= 1
     assert prog["rows"][0]["knowledge_count"] == 3
     assert prog["week_summary"]["total_minutes"] >= 90
@@ -1418,6 +1433,7 @@ def test_silent_shortcuts_hieu_suat_zigzag_calendar_nav_and_split_knowledge_revi
 def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1h_commentary(client_and_ctx):
     client, ctx, _tmp = client_and_ctx
     journal_svc = ctx.get_service("journal")
+    today_iso = date.today().isoformat()
 
     # 1. Sleep is UNLOCKED (flexible recurring daily block that auto-carves cleanly without HTTP 409),
     # while explicit allow_routine_override=False still guards non-sleep fixed routines if requested!
@@ -1425,7 +1441,7 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
         "/api/scheduler/items",
         json={
             "title": "Làm bài lúc nửa đêm",
-            "target_date": "2026-12-06",
+            "target_date": today_iso,
             "start_time": "02:00",
             "end_time": "03:00",
             "item_type": "task",
@@ -1443,12 +1459,12 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     assert r_sleep.status_code == 200
     voice_ok = client.post(
         "/api/voice/apply",
-        json={"items": [{"title": "Đọc sách khuya", "target_date": "2026-12-06", "start_time": "01:00", "end_time": "02:00", "duration_minutes": 60}]},
+        json={"items": [{"title": "Đọc sách khuya", "target_date": today_iso, "start_time": "01:00", "end_time": "02:00", "duration_minutes": 60}]},
     ).json()
     assert voice_ok["saved_count"] == 1
     assert len(voice_ok["blocked_conflicts"]) == 0
     sleep_blocks = [
-        b for b in client.get("/api/scheduler/timeline?target_date=2026-12-06").json()["timeline"]
+        b for b in client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()["timeline"]
         if b["title"] == "Ngủ cố định"
     ]
     assert any(b["start_time"] == "00:00" and b["end_time"] == "01:00" for b in sleep_blocks)
@@ -1462,13 +1478,13 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     assert wg.status_code == 200
     assert wg.json()["est_minutes"] == 90
 
-    tl = client.get("/api/scheduler/timeline?target_date=2026-12-06").json()
+    tl = client.get(f"/api/scheduler/timeline?target_date={today_iso}").json()
     assert all("Dành " not in b["title"] for b in tl["timeline"])
     assert all("Dành " not in (f.get("suggestion") or {}).get("title", "") for f in tl["free_slots"])
 
     task = client.post(
         "/api/scheduler/items",
-        json={"title": "Lịch học quan trọng", "target_date": "2026-12-06", "start_time": "09:00", "end_time": "10:30", "item_type": "task"},
+        json={"title": "Lịch học quan trọng", "target_date": today_iso, "start_time": "09:00", "end_time": "10:30", "item_type": "task"},
     ).json()
     purple = client.patch(f"/api/scheduler/items/{task['id']}", json={"item_type": "fixed_class"}).json()
     assert purple["item_type"] == "fixed_class"
@@ -1478,7 +1494,7 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
         "/api/journal/knowledge-review",
         json={
             "content": "Mô hình 8-8-8 giúp tối ưu 8h ngủ, 8h học/làm, 8h rảnh; Áp dụng vào quản lý đồ án; Cần xem lại công thức tính ma sát.",
-            "target_date": "2026-12-06",
+            "target_date": today_iso,
             "use_gemini": False,
         },
     ).json()
@@ -1487,7 +1503,7 @@ def test_square_dnd_zigzag_5050_weekly_goals_fixed_conflict_guard_purple_and_5w1
     assert kr["sections"]["review_points"]
     assert len(kr["core_points"]) == 3
 
-    sm = journal_svc.generate_daily_summary(target_date="2026-12-06")
+    sm = journal_svc.generate_daily_summary(target_date=today_iso)
     assert sm["details"]["ai_commentary"]
     assert "Nhận xét cuối ngày" in sm["summary_text"]
 
