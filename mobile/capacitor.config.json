@@ -1,6 +1,6 @@
 {
-  "appId": "com.hoang.thuky",
-  "appName": "Thư ký của Hoàng",
+  "appId": "com.thuky.canhan",
+  "appName": "Thư ký cá nhân",
   "webDir": "www",
   "bundledWebRuntime": false,
   "server": {

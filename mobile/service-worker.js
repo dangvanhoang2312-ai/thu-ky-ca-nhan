@@ -1,5 +1,5 @@
-/* Offline-first Service Worker for Thư ký của Hoàng Mobile PWA (iOS & Android) */
-const CACHE_NAME = "thuky-andromeda-pwa-v2";
+/* Offline-first Service Worker for Thư ký cá nhân Mobile PWA (iOS & Android) */
+const CACHE_NAME = "thuky-andromeda-pwa-v3";
 const APP_SHELL_ASSETS = [
   "./",
   "./index.html",

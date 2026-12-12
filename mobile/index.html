@@ -9,11 +9,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Thư ký" />
   <meta name="format-detection" content="telephone=no" />
-  <title>Thư ký của Hoàng</title>
-  <link rel="manifest" href="./manifest.json?v=andromeda2" />
-  <link rel="icon" type="image/png" href="./icons/icon-192.png?v=andromeda2" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=andromeda2" />
-  <link rel="stylesheet" href="./styles.css?v=andromeda2" />
+  <title>Thư ký cá nhân</title>
+  <link rel="manifest" href="./manifest.json?v=andromeda3" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png?v=andromeda3" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=andromeda3" />
+  <link rel="stylesheet" href="./styles.css?v=andromeda3" />
 </head>
 <body>
   <div id="m-toast" class="m-toast hidden" role="status" aria-live="polite"></div>
@@ -22,8 +22,8 @@
     <!-- Top Header with Andromeda Logo -->
     <header class="m-topbar">
       <div class="m-brand">
-        <img src="./icons/icon-192.png?v=andromeda2" class="m-logo" alt="Thiên hà Andromeda" />
-        <span id="m-app-title" class="m-title">Thư ký của Hoàng</span>
+        <img src="./icons/icon-192.png?v=andromeda3" class="m-logo" alt="Thiên hà Andromeda" />
+        <span id="m-app-title" class="m-title">Thư ký cá nhân</span>
       </div>
       <div class="m-top-actions">
         <button type="button" id="btn-m-undo" class="m-btn m-icon-btn" title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác">↶</button>
@@ -323,6 +323,33 @@
         </div>
         <button type="button" id="btn-save-profile" class="m-btn m-btn-primary">Lưu hồ sơ</button>
       </div>
+    </div>
+  </div>
+
+  <!-- First-Run Welcome Onboarding Modal -->
+  <div id="m-welcome-modal" class="m-modal-overlay hidden" role="dialog" aria-label="Thiết lập lần đầu">
+    <div class="m-modal-sheet m-stack">
+      <div class="m-card-head">
+        <h3 class="m-card-title" style="font-size:16px;">✨ Chào mừng đến với Thư ký cá nhân</h3>
+      </div>
+      <div class="m-muted">Nhập Tên, Xưng hô &amp; Gemini API Key (tùy chọn) để bắt đầu. Dữ liệu chỉ lưu trên máy của bạn.</div>
+      <form id="m-welcome-form" class="m-stack">
+        <div class="m-form-row">
+          <input type="text" id="m-welcome-name" placeholder="Tên của bạn (VD: Minh, Lan...)" maxlength="40" />
+          <input type="text" id="m-welcome-pronoun" value="bạn" placeholder="Xưng hô (anh, chị, bạn...)" maxlength="32" />
+        </div>
+        <div class="m-chips" id="m-welcome-pronoun-chips">
+          <button type="button" class="m-btn m-btn-xs" data-mw-pronoun="anh">anh</button>
+          <button type="button" class="m-btn m-btn-xs" data-mw-pronoun="chị">chị</button>
+          <button type="button" class="m-btn m-btn-xs" data-mw-pronoun="bạn">bạn</button>
+          <button type="button" class="m-btn m-btn-xs" data-mw-pronoun="sếp">sếp</button>
+        </div>
+        <input type="password" id="m-welcome-gemini-key" placeholder="Gemini API Key (AIza..., bỏ trống nếu dùng Offline)" autocomplete="off" />
+        <div class="m-form-row">
+          <button type="button" id="btn-m-welcome-skip" class="m-btn">Để sau</button>
+          <button type="submit" id="btn-m-welcome-save" class="m-btn m-btn-primary">Bắt đầu</button>
+        </div>
+      </form>
     </div>
   </div>
 

@@ -29,3 +29,9 @@ Thumbs.db
 mobile/node_modules/
 mobile/www/
 mobile/android/
+
+# Release & PyInstaller build artifacts (NEVER commit)
+release/
+build/
+dist/
+*.spec

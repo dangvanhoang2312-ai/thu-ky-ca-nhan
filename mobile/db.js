@@ -72,7 +72,7 @@
       mood_every_n_pings: 4
     },
     system: { run_on_windows_startup: false },
-    profile: { user_name: "Hoàng", gender: "male" },
+    profile: { user_name: "Bạn", gender: "male", pronoun: "bạn", setup_completed: false },
     finance: {
       hide_amounts: false,
       monthly_budget: { expense_consumption: 0.0, expense_liability: 0.0 }

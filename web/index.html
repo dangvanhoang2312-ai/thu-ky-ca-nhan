@@ -1399,6 +1399,45 @@
     </div>
   </div>
 
+  <!-- First-Run Welcome Onboarding Modal (Tên, Xưng hô & Gemini API Key) -->
+  <div id="welcome-setup-modal" class="overlay hidden" role="dialog" aria-label="Thiết lập lần đầu">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>Chào mừng bạn đến với Thư ký cá nhân</h3>
+          <p class="muted">Thiết lập nhanh để cá nhân hóa xưng hô và bật trợ lý AI riêng trên máy của bạn.</p>
+        </div>
+      </div>
+      <form id="welcome-setup-form" class="stack-form">
+        <label class="field-label">
+          <span>Tên của bạn</span>
+          <input type="text" id="welcome-user-name" placeholder="VD: Minh, Lan, An..." maxlength="40" />
+        </label>
+        <div class="field-label">
+          <span>Cách thư ký xưng hô với bạn</span>
+          <input type="text" id="welcome-user-pronoun" value="bạn" placeholder="VD: bạn, anh, chị, sếp..." maxlength="32" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;" id="welcome-pronoun-chips">
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="anh">anh</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="chị">chị</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="bạn">bạn</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="sếp">sếp</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="cô">cô</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-welcome-pronoun="chú">chú</button>
+          </div>
+        </div>
+        <label class="field-label">
+          <span>Gemini API Key (Tùy chọn)</span>
+          <input type="password" id="welcome-gemini-key" placeholder="Dán khóa AIza... (hoặc để trống)" autocomplete="off" />
+          <span class="muted-xs">Tùy chọn — lấy miễn phí tại aistudio.google.com/apikey; bỏ trống vẫn chạy 100% offline.</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" id="btn-welcome-skip" class="btn btn-ghost">Để sau</button>
+          <button type="submit" id="btn-welcome-save" class="btn btn-primary" data-kbd-confirm="true">Bắt đầu sử dụng</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Right-Click Context Menu -->
   <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
 

@@ -86,10 +86,11 @@ def main() -> None:
     preliminary = load_config(port=args.port)
     chosen_port = _find_free_loopback_port(preliminary.port)
     config = load_config(port=chosen_port)
-    try:
-        sync_andromeda_icons(BASE_DIR, only_if_needed=True)
-    except Exception:
-        pass
+    if not getattr(sys, "frozen", False):
+        try:
+            sync_andromeda_icons(BASE_DIR, only_if_needed=True)
+        except Exception:
+            pass
     # Must be called before any window/tray handle is created so Windows Taskbar uses our custom icon
     set_process_app_user_model_id(APP_USER_MODEL_ID)
 
@@ -907,11 +908,12 @@ def main() -> None:
     ico_path = config.assets_dir / "icon.ico"
     icon_arg = str(ico_path) if ico_path.exists() else None
     pythonw_exe = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
-    relaunch_cmd = (
-        f'"{pythonw_exe}" "{BASE_DIR / "main.py"}"'
-        if pythonw_exe.exists()
-        else f'"{sys.executable}" "{BASE_DIR / "main.py"}"'
-    )
+    if getattr(sys, "frozen", False):
+        relaunch_cmd = f'"{sys.executable}"'
+    elif pythonw_exe.exists():
+        relaunch_cmd = f'"{pythonw_exe}" "{BASE_DIR / "main.py"}"'
+    else:
+        relaunch_cmd = f'"{sys.executable}" "{BASE_DIR / "main.py"}"'
 
     def _apply_native_icon(*_args) -> None:
         native = getattr(window, "native", None)

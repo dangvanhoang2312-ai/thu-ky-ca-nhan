@@ -53,16 +53,17 @@
 
   function getAddressing() {
     const prof = state.snap?.preferences?.profile || {};
-    const name = String(prof.user_name || "Hoàng").trim() || "Hoàng";
+    const rawName = String(prof.user_name || "Bạn").trim() || "Bạn";
     const isFemale = prof.gender === "female";
-    const pronoun = String(prof.pronoun || "").trim() || (isFemale ? "chị" : "anh");
+    const pronoun = String(prof.pronoun || "").trim() || (isFemale ? "chị" : "bạn");
     const pronounCap = pronoun.charAt(0).toUpperCase() + pronoun.slice(1);
+    const title = rawName === "Bạn" ? "Thư ký cá nhân" : `Thư ký của ${rawName}`;
     return {
-      name,
+      name: rawName,
       pronoun,
       pronounCap,
-      full: `${pronoun} ${name}`,
-      title: `Thư ký của ${name}`
+      full: `${pronoun} ${rawName}`,
+      title
     };
   }
 
@@ -679,7 +680,7 @@ Trả về JSON:
 
     const openSettings = () => {
       const prof = state.snap.preferences.profile || {};
-      document.getElementById("m-user-name").value = prof.user_name || "Hoàng";
+      document.getElementById("m-user-name").value = prof.user_name || "Bạn";
       const prEl = document.getElementById("m-user-pronoun");
       if (prEl) prEl.value = getAddressing().pronoun;
       document.getElementById("m-gemini-key").value = state.secrets.gemini_api_key || "";
@@ -974,10 +975,10 @@ Trả về JSON: {"core": "...", "apply": "...", "review": "..."}`
       });
     });
     document.getElementById("btn-save-profile")?.addEventListener("click", async () => {
-      const name = document.getElementById("m-user-name").value.trim() || "Hoàng";
-      const pronoun = (document.getElementById("m-user-pronoun")?.value || "anh").trim() || "anh";
+      const name = document.getElementById("m-user-name").value.trim() || "Bạn";
+      const pronoun = (document.getElementById("m-user-pronoun")?.value || "bạn").trim() || "bạn";
       const gender = ["chị", "chi", "cô", "co", "dì", "di", "bà", "ba"].includes(pronoun.toLowerCase()) ? "female" : "male";
-      state.snap.preferences.profile = { user_name: name, gender, pronoun };
+      state.snap.preferences.profile = { user_name: name, gender, pronoun, setup_completed: true };
       state.snap.preferences.urgency_tiers.tier_4.label = `Em nhắc ${pronoun}`;
       await store.saveSnapshot(state.snap);
       renderAll();
@@ -1037,6 +1038,48 @@ Trả về JSON: {"core": "...", "apply": "...", "review": "..."}`
         e.target.value = "";
       }
     });
+    // First-run welcome onboarding modal
+    document.querySelectorAll("#m-welcome-pronoun-chips [data-mw-pronoun]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const el = document.getElementById("m-welcome-pronoun");
+        if (el) el.value = btn.dataset.mwPronoun || "bạn";
+      });
+    });
+
+    const finishMobileWelcome = async (saveInputs) => {
+      const rawName = (document.getElementById("m-welcome-name")?.value || "").trim();
+      const rawPronoun = (document.getElementById("m-welcome-pronoun")?.value || "").trim() || "bạn";
+      const apiKey = (document.getElementById("m-welcome-gemini-key")?.value || "").trim();
+      const name = saveInputs && rawName ? rawName : "Bạn";
+      const pronoun = saveInputs ? rawPronoun : "bạn";
+      const gender = ["chị", "chi", "cô", "co", "dì", "di", "bà", "ba"].includes(pronoun.toLowerCase()) ? "female" : "male";
+      state.snap.preferences.profile = { user_name: name, gender, pronoun, setup_completed: true };
+      state.snap.preferences.urgency_tiers.tier_4.label = `Em nhắc ${pronoun}`;
+      await store.saveSnapshot(state.snap);
+      if (saveInputs && apiKey) {
+        state.secrets = await store.saveSecrets({ gemini_api_key: apiKey, gemini_model: state.secrets.gemini_model || "gemini-3.5-flash-lite" });
+      }
+      document.getElementById("m-welcome-modal")?.classList.add("hidden");
+      renderAll();
+      showToast(saveInputs ? `Xin chào ${getAddressing().full}!` : "Đã sẵn sàng sử dụng!");
+    };
+
+    document.getElementById("m-welcome-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await finishMobileWelcome(true);
+    });
+    document.getElementById("btn-m-welcome-skip")?.addEventListener("click", async () => {
+      await finishMobileWelcome(false);
+    });
+  }
+
+  function needsMobileFirstRunSetup() {
+    const prof = state.snap?.preferences?.profile || {};
+    if (prof.setup_completed) return false;
+    const hasGoals = (state.snap?.tables?.goals || []).length > 0;
+    const hasSched = (state.snap?.tables?.schedule_items || []).length > 0;
+    const hasKey = Boolean((state.secrets?.gemini_api_key || "").trim());
+    return !hasGoals && !hasSched && !hasKey;
   }
 
   async function boot() {
@@ -1044,6 +1087,9 @@ Trả về JSON: {"core": "...", "apply": "...", "review": "..."}`
     state.secrets = await store.loadSecrets();
     wireEvents();
     renderAll();
+    if (needsMobileFirstRunSetup()) {
+      document.getElementById("m-welcome-modal")?.classList.remove("hidden");
+    }
     if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
       navigator.serviceWorker.register("./service-worker.js").catch(() => {});
     }

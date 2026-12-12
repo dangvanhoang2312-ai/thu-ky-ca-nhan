@@ -129,6 +129,7 @@ const state = {
   undoStack: [],
   pendingDeleteFn: null,
   scheduleScope: "day",
+  welcomeSetupPending: false,
   goalsByScope: { day: [], week: [], month: [], year: [] },
   periodItemsById: {},
   goalsById: {},
@@ -1474,7 +1475,7 @@ async function loadGoalsContext() {
   renderDayGoalsStrip();
   renderWeeklyGoalsCard();
   renderGoalNudgeStrip();
-  if (!ctx.onboarding_completed) openGoalsModal();
+  if (!ctx.onboarding_completed && !state.welcomeSetupPending) openGoalsModal();
 }
 
 function renderGoalNudgeStrip() {
@@ -5598,9 +5599,77 @@ function setupRightClickContextMenu() {
   };
 }
 
+async function checkFirstRunOnboarding() {
+  try {
+    const res = await api("/api/first-run-status");
+    if (res && res.needs_setup) {
+      state.welcomeSetupPending = true;
+      document.getElementById("welcome-setup-modal")?.classList.remove("hidden");
+    }
+  } catch (_) {}
+}
+
+function setupWelcomeHandlers() {
+  const modal = document.getElementById("welcome-setup-modal");
+  if (!modal) return;
+  document.querySelectorAll("#welcome-pronoun-chips [data-welcome-pronoun]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const inp = document.getElementById("welcome-user-pronoun");
+      if (inp) inp.value = btn.dataset.welcomePronoun || "bạn";
+    });
+  });
+
+  const finishSetup = async (saveInputs) => {
+    const rawName = (document.getElementById("welcome-user-name")?.value || "").trim();
+    const rawPronoun = (document.getElementById("welcome-user-pronoun")?.value || "").trim() || "bạn";
+    const apiKey = (document.getElementById("welcome-gemini-key")?.value || "").trim();
+    const profilePatch = {
+      user_name: (saveInputs && rawName) ? rawName : "Bạn",
+      pronoun: saveInputs ? rawPronoun : "bạn",
+      gender: ["chị", "chi", "cô", "co", "dì", "di", "bà", "ba"].includes(rawPronoun.toLowerCase()) ? "female" : "male",
+    };
+    await api("/api/preferences", {
+      method: "PATCH",
+      body: JSON.stringify({ profile: profilePatch }),
+    });
+    if (saveInputs && apiKey) {
+      await api("/api/capture/gemini-config", {
+        method: "POST",
+        body: JSON.stringify({ api_key: apiKey, enabled: true }),
+      });
+    }
+    state.welcomeSetupPending = false;
+    modal.classList.add("hidden");
+    await loadPreferences();
+    await loadGeminiConfig();
+    if (state.goalsContext && !state.goalsContext.onboarding_completed) {
+      openGoalsModal();
+    }
+    showBanner(saveInputs ? `Xin chào ${getUserAddressing().full}!` : "Đã sẵn sàng sử dụng!");
+  };
+
+  document.getElementById("welcome-setup-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await finishSetup(true);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-welcome-skip")?.addEventListener("click", async () => {
+    try {
+      await finishSetup(false);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  });
+}
+
 async function loadAllInitialData() {
   syncDateIfMidnightPassed();
   await loadPreferences();
+  await checkFirstRunOnboarding();
   await loadGoalsContext();
   await Promise.all([loadTimeline(), loadRecentCaptures(), loadKnowledgeReview(), loadDailyNotes(), loadGeminiConfig()]);
 }
@@ -8535,6 +8604,7 @@ function setupProactiveAssistant() {
 
 document.addEventListener("DOMContentLoaded", async () => {
   setupModalsAndAuth();
+  setupWelcomeHandlers();
   setupGoalsHandlers();
   setup888AnalyticsHandlers();
   setupTimelineHandlers();

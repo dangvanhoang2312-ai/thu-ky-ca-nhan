@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-ASSETS_DIR = BASE_DIR / "assets"
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+if IS_FROZEN:
+    BASE_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    BUNDLE_DIR = BASE_DIR
+
+ASSETS_DIR = BUNDLE_DIR / "assets"
+WEB_DIR = BUNDLE_DIR / "web"
 DATA_DIR = BASE_DIR / "data"
 CAPTURES_DIR = DATA_DIR / "captures"
-WEB_DIR = BASE_DIR / "web"
 DEFAULT_DB_PATH = DATA_DIR / "assistant.db"
 DEFAULT_GEMINI_SECRET_PATH = DATA_DIR / "gemini_secret.json"
 

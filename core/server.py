@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -44,6 +45,33 @@ def _create_auth_router(security: SecurityManager, registry: ModuleRegistry, con
             "app_birthday": getattr(context.config, "app_birthday", "05/12/2026"),
             "modules": [m.health() for m in registry.modules],
         }
+
+    @router.get("/first-run-status")
+    def first_run_status() -> dict[str, Any]:
+        prefs_mgr: PreferencesManager = context.get_service("preferences")
+        has_prefs = False
+        goals_cnt = 0
+        sched_cnt = 0
+        with context.db.session() as conn:
+            pref_row = conn.execute(
+                "SELECT 1 FROM user_preferences WHERE pref_key = ? LIMIT 1",
+                (prefs_mgr.PREF_KEY,),
+            ).fetchone()
+            has_prefs = pref_row is not None
+            goals_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM goals").fetchone()["c"])
+            sched_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM schedule_items").fetchone()["c"])
+
+        has_gemini_key = False
+        sec_path = context.config.gemini_secret_path
+        if sec_path.exists():
+            try:
+                sec_data = json.loads(sec_path.read_text(encoding="utf-8"))
+                has_gemini_key = bool(str(sec_data.get("api_key") or "").strip())
+            except Exception:
+                has_gemini_key = False
+
+        needs_setup = (not has_prefs) and (goals_cnt == 0) and (sched_cnt == 0) and (not has_gemini_key)
+        return {"needs_setup": needs_setup}
 
     @router.get("/auth/status")
     def auth_status(request: Request) -> dict[str, Any]:
